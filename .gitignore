@@ -15,6 +15,10 @@ fuzz/corpus/pe/*
 !fuzz/corpus/pe/section-vaddr-overflow
 **/*.rs.bk
 *.pdb
+# Synthetic PDB fixtures for the round-60 unit test are tracked
+# deliberately (like the other parityNN fixtures); the *.pdb rule
+# above exists to keep build/proprietary debug databases out.
+!tests/fixtures/parity60/*.pdb
 .DS_Store
 __pycache__/
 
