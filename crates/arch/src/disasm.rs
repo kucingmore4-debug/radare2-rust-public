@@ -668,9 +668,14 @@ fn build_capstone(arch: Arch, endian: Endian) -> Option<Capstone> {
         // The reference evm plugin is capstone's EVM disassembler.
         Arch::Evm => builder.evm().mode(evm::ArchMode::Default).build(),
         // The reference sh_cs plugin opens capstone with mode 0
-        // (little-endian, no CPU bits), so use the raw constructor
-        // with exactly that mode.
-        Arch::Sh => Capstone::new_raw(CsArch::SH, CsMode::Default, NO_EXTRA_MODE, Some(cs_endian)),
+        // (little-endian, no CPU bits) regardless of arch.endian,
+        // so use the raw constructor with exactly that mode.
+        Arch::ShCs => Capstone::new_raw(
+            CsArch::SH,
+            CsMode::Default,
+            NO_EXTRA_MODE,
+            Some(CsEndian::Little),
+        ),
         // The reference tricore_cs plugin defaults to the TC162 CPU
         // when no cpu is set.
         Arch::TriCore => builder
@@ -826,7 +831,12 @@ impl Disassembler {
         let mut out = Vec::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
-            let insn = fallback::decode_one(self.arch, &bytes[offset..], base + offset as u64)?;
+            let insn = fallback::decode_one_endian(
+                self.arch,
+                &bytes[offset..],
+                base + offset as u64,
+                self.endian,
+            )?;
             offset += insn.size();
             out.push(insn);
         }
@@ -854,7 +864,12 @@ impl Disassembler {
         let mut out = Vec::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
-            match fallback::decode_one(self.arch, &bytes[offset..], base + offset as u64) {
+            match fallback::decode_one_endian(
+                self.arch,
+                &bytes[offset..],
+                base + offset as u64,
+                self.endian,
+            ) {
                 Ok(insn) => {
                     offset += insn.size();
                     out.push(insn);
@@ -884,7 +899,9 @@ impl Disassembler {
             Arch::M68000 | Arch::XCore => 2,
             Arch::Tms320 => 2,
             Arch::Bpf => 8,
-            Arch::Sh | Arch::TriCore => 2,
+            Arch::Sh | Arch::ShCs | Arch::TriCore => 2,
+            Arch::Sbpf => 8,
+            Arch::LoongArch => 4,
             Arch::Sparc | Arch::Sparc64 | Arch::PowerPc | Arch::PowerPc64 | Arch::PpcNz => 4,
             _ => 1,
         }
@@ -1087,7 +1104,12 @@ impl Disassembler {
         let mut out = Vec::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
-            match fallback::decode_one(self.arch, &bytes[offset..], base + offset as u64) {
+            match fallback::decode_one_endian(
+                self.arch,
+                &bytes[offset..],
+                base + offset as u64,
+                self.endian,
+            ) {
                 Ok(insn) => {
                     offset += insn.size();
                     out.push(short_from_instruction(&insn));
@@ -1131,7 +1153,12 @@ impl Disassembler {
             ))));
         }
         if self.arch.fallback_supported() {
-            return Ok(Some(fallback::decode_one(self.arch, bytes, base)?));
+            return Ok(Some(fallback::decode_one_endian(
+                self.arch,
+                bytes,
+                base,
+                self.endian,
+            )?));
         }
         Err(Error::Truncated { offset: 0 })
     }
@@ -1160,7 +1187,7 @@ impl Disassembler {
             return Ok(Some(short_from_capstone(self.arch, &insn)));
         }
         if self.arch.fallback_supported() {
-            let insn = fallback::decode_one(self.arch, bytes, base)?;
+            let insn = fallback::decode_one_endian(self.arch, bytes, base, self.endian)?;
             return Ok(Some(short_from_instruction(&insn)));
         }
         Err(Error::Truncated { offset: 0 })
@@ -1190,7 +1217,7 @@ impl Disassembler {
             return Ok(Some(flow_from_capstone(self.arch, &insn)));
         }
         if self.arch.fallback_supported() {
-            let insn = fallback::decode_one(self.arch, bytes, base)?;
+            let insn = fallback::decode_one_endian(self.arch, bytes, base, self.endian)?;
             return Ok(Some(flow_from_instruction(&insn)));
         }
         Err(Error::Truncated { offset: 0 })
@@ -1346,7 +1373,7 @@ fn from_capstone(arch: Arch, endian: Endian, insn: &capstone::Insn) -> Instructi
         }
         // The reference sh_cs plugin deletes every `#` and rewrites
         // `,` as `, ` in the whole line.
-        Arch::Sh => {
+        Arch::ShCs => {
             let line = join_mnemonic(&mnemonic, &operands)
                 .replace(',', ", ")
                 .replace('#', "");
@@ -1433,7 +1460,7 @@ mod tests {
         // nop; mov #0, r0; add #47, r6; bra +4. The reference sh_cs
         // plugin deletes `#` and rewrites `,` as `, `.
         let bytes = [0x09, 0x00, 0x00, 0xe0, 0x2f, 0x76, 0x00, 0xa0];
-        let insns = disassemble(Arch::Sh, &bytes, 0).unwrap();
+        let insns = disassemble(Arch::ShCs, &bytes, 0).unwrap();
         assert_eq!(insns.len(), 4);
         assert_eq!(insns[0].mnemonic, "nop");
         assert_eq!(insns[1].mnemonic, "mov");

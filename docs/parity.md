@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-301 / 558 done.
+304 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 76 / 90 done
+- Architectures: 79 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -109,7 +109,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] lanai (round 43; lanai-opc table pre-sorted by reference compare_opcodes, zero-padded 4-byte decode, unmatched word as hex; diff_probe.py 232161/232161 with vax/s390_gnu)
 - [x] lh5801
 - [x] lm32
-- [ ] loongarch
+- [x] loongarch (round 46; ASE tables in loongarch_ASEs order with hash-start scan, word always LE, branch ` #`, operand chunk dropped at 32-byte printed text; diff_probe.py 220234/220234)
 - [x] lua (round 39; default cpu 5.3 table decoder incl. extraarg pairs, truncated/invalid sizes; diff_probe.py 26709/26709 with ptx/s1c88)
 - [x] m680x_cs
 - [x] m68k_cs
@@ -139,9 +139,9 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] s1c88 (round 39; three 256-entry tables incl. ce/cf prefixes, banked relative targets; diff_probe.py 26709/26709)
 - [x] s390
 - [x] s390_gnu (round 43; s390-opc.tab best-match scan from first major-opcode entry, zarch mode, <6-byte input one-byte invalid, unknown two-byte invalid; diff_probe.py 232161/232161)
-- [ ] sbpf_cs
-- [ ] sh
-- [x] sh_cs
+- [x] sbpf_cs (round 46; default cpu sbpfv0, capstone eBPF forms + plugin overrides with LE imm for call/mod64/syscall, v0/v1 custom switch past r10, truncated one invalid; diff_probe.py 220234/220234)
+- [x] sh (round 46; GNU sh-opc table, plugin endian inverted vs config, pc-relative load invalid advancing one byte past the 16-byte plugin buffer, unmatched `.word`; diff_probe.py 220234/220234)
+- [x] sh_cs (capstone SH split out as `sh.cs` in round 46; plugin opens capstone mode 0, so config endian is ignored)
 - [x] sm5xx (round 31; SM500-only decode as in plugin, second byte never read, regs; diff_probe.py 64/64)
 - [x] snes
 - [x] sparc

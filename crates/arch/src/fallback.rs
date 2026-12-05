@@ -6,6 +6,15 @@ use crate::error::{Error, Result};
 use crate::{Arch, InsnType, Instruction};
 
 pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
+    decode_one_endian(arch, bytes, base, crate::Endian::Little)
+}
+
+pub fn decode_one_endian(
+    arch: Arch,
+    bytes: &[u8],
+    base: u64,
+    endian: crate::Endian,
+) -> Result<Instruction> {
     match arch {
         Arch::X86_64 | Arch::X86Nasm => decode_x86_64(bytes, base),
         Arch::Aarch64 => decode_aarch64(bytes, base),
@@ -60,6 +69,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Vax => decode_vax(bytes, base),
         Arch::S390Gnu => decode_s390_gnu(bytes, base),
         Arch::Alpha => decode_alpha(bytes, base),
+        Arch::Sh => decode_sh(bytes, base, endian),
+        Arch::LoongArch => decode_loongarch(bytes, base),
+        Arch::Sbpf => decode_sbpf(bytes, base, endian),
         Arch::Hppa => decode_hppa(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
@@ -22633,9 +22645,1397 @@ fn decode_hppa(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(split_insn(base, bytes, 4, text))
 }
 
+// ---- sh (libr/arch/p/sh/plugin.c + gnu/sh-dis.c, sh-opc.h table) ----
+// The plugin's endian handling is inverted twice: a little-endian
+// config selects print_insn_shl, big-endian print_insn_shb. A
+// pc-relative load whose target lies at or past the 16-byte decode
+// buffer fails the GNU read and prints "invalid" (mova exempt).
+fn decode_sh(bytes: &[u8], base: u64, endian: crate::Endian) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let nibs: [u8; 4] = match endian {
+        crate::Endian::Little => [bytes[1] >> 4, bytes[1] & 0xf, bytes[0] >> 4, bytes[0] & 0xf],
+        crate::Endian::Big => [bytes[0] >> 4, bytes[0] & 0xf, bytes[1] >> 4, bytes[1] & 0xf],
+    };
+    for (name, args, op_nibs) in SH_OPS {
+        let (mut imm, mut rn, mut rm, mut rb) = (0i32, 0u8, 0u8, 0u8);
+        let (mut disp_pc, mut relmask) = (false, u64::MAX);
+        let mut ok = false;
+        let mut fail = false;
+        for n in 0..4 {
+            let i = op_nibs[n];
+            if i < 16 {
+                if nibs[n] != i {
+                    fail = true;
+                    break;
+                }
+                continue;
+            }
+            match i {
+                22 => {
+                    imm = ((nibs[1] as i32) << 8) | ((nibs[2] as i32) << 4) | nibs[3] as i32;
+                    if imm & 0x800 != 0 {
+                        imm |= !0xfff;
+                    }
+                    imm = imm * 2 + 4;
+                    ok = true;
+                    break;
+                }
+                23 => {
+                    imm = ((nibs[2] as i32) << 4) | nibs[3] as i32;
+                    if imm & 0x80 != 0 {
+                        imm |= !0xff;
+                    }
+                    imm = imm * 2 + 4;
+                    ok = true;
+                    break;
+                }
+                24 | 31 => {
+                    imm = ((nibs[2] as i32) << 4) | nibs[3] as i32;
+                    ok = true;
+                    break;
+                }
+                25 | 26 => {
+                    imm = nibs[3] as i32;
+                    ok = true;
+                    break;
+                }
+                27 => {
+                    imm = (nibs[3] as i32) << 1;
+                    ok = true;
+                    break;
+                }
+                28 => {
+                    imm = (nibs[3] as i32) << 2;
+                    ok = true;
+                    break;
+                }
+                29 => {
+                    imm = (((nibs[2] as i32) << 4) | nibs[3] as i32) << 1;
+                    relmask = !1;
+                    ok = true;
+                    break;
+                }
+                30 => {
+                    imm = (((nibs[2] as i32) << 4) | nibs[3] as i32) << 2;
+                    relmask = !3;
+                    ok = true;
+                    break;
+                }
+                32 => {
+                    imm = (((nibs[2] as i32) << 4) | nibs[3] as i32) << 1;
+                    ok = true;
+                    break;
+                }
+                33 => {
+                    imm = (((nibs[2] as i32) << 4) | nibs[3] as i32) << 2;
+                    ok = true;
+                    break;
+                }
+                16 => rn = nibs[n],
+                17 => rm = nibs[n],
+                18 => {
+                    rn = (nibs[n] & 0xc) >> 2;
+                    rm = nibs[n] & 0x3;
+                }
+                19 => rb = nibs[n] & 0x07,
+                20 => {
+                    if nibs[n] & 1 != 0 {
+                        fail = true;
+                        break;
+                    }
+                    rn = nibs[n];
+                }
+                21 => {
+                    if nibs[n] & 0x3 != 1 {
+                        fail = true;
+                        break;
+                    }
+                    rn = (nibs[n] & 0xc) >> 2;
+                }
+                _ => {
+                    fail = true;
+                    break;
+                }
+            }
+        }
+        if fail || (!ok && op_nibs[3] >= 16) {
+            continue;
+        }
+        let mut text = name.to_string();
+        for n in 0..3 {
+            let a = args[n];
+            if a == 0 {
+                break;
+            }
+            if n > 0 && args[1] != 0 {
+                text.push(',');
+            }
+            match a {
+                1 | 2 => text.push_str(&format!(" 0x{:08x}", base.wrapping_add(imm as i64 as u64))),
+                3 => text.push_str(&format!(" @-r{rm}")),
+                4 => text.push_str(&format!(" @-r{rn}")),
+                5 => text.push_str(&format!(" @(0x{imm:x},gbr)")),
+                6 => {
+                    disp_pc = true;
+                    text.push_str(&format!(" @(0x{imm:x},pc)"));
+                }
+                7 => text.push_str(&format!(" @(0x{imm:x},r{rm})")),
+                8 => text.push_str(&format!(" @(0x{imm:x},r{rn})")),
+                9 => text.push_str(" gbr"),
+                10 => text.push_str(&format!(" 0x{:02X}", imm as u8)),
+                11 => text.push_str(&format!(" @r{rm}+")),
+                12 => text.push_str(&format!(" @r{rn}+")),
+                13 => text.push_str(&format!(" @r{rm}")),
+                14 => text.push_str(&format!(" @r{rn}")),
+                15 => text.push_str(&format!(" @(r0,r{rm})")),
+                16 => text.push_str(&format!(" @(r0,r{rn})")),
+                17 => text.push_str(" mach"),
+                18 => text.push_str(" macl"),
+                19 => text.push_str(" pr"),
+                20 => text.push_str(" r0"),
+                21 => text.push_str(" @(r0,gbr)"),
+                22 => text.push_str(&format!(" r{rm}")),
+                23 => text.push_str(&format!(" r{rn}")),
+                24 => text.push_str(&format!(" r{rb}_bank")),
+                25 => text.push_str(" sr"),
+                26 => text.push_str(" vbr"),
+                27 => text.push_str(" ssr"),
+                28 => text.push_str(" spc"),
+                29 => text.push_str(" sgr"),
+                30 => text.push_str(" dbr"),
+                31 => text.push_str(&format!(" fr{rn}")),
+                32 => text.push_str(&format!(" fr{rm}")),
+                33 => text.push_str(&format!(" dr{rn}")),
+                34 => text.push_str(&format!(" dr{rm}")),
+                37 => {
+                    if rn & 1 != 0 {
+                        text.push_str(&format!(" xd{}", rn & !1));
+                    } else {
+                        text.push_str(&format!(" dr{rn}"));
+                    }
+                }
+                38 => {
+                    if rm & 1 != 0 {
+                        text.push_str(&format!(" xd{}", rm & !1));
+                    } else {
+                        text.push_str(&format!(" dr{rm}"));
+                    }
+                }
+                39 => text.push_str(&format!(" fv{}", rn * 4)),
+                40 => text.push_str(&format!(" fv{}", rm * 4)),
+                41 => text.push_str(&format!(" fr{rn}")),
+                42 => text.push_str(" xmtrx"),
+                43 => text.push_str(" fr0"),
+                44 | 45 => text.push_str(" fpul"),
+                46 | 47 => text.push_str(" fpscr"),
+                _ => {}
+            }
+        }
+        if disp_pc && *name != "mova" {
+            let disp_addr = (imm as i64 as u64)
+                .wrapping_add(4)
+                .wrapping_add(base & relmask);
+            let delta = disp_addr.wrapping_sub(base) as i64;
+            if !(0..16).contains(&delta) {
+                // op->size stays -1 from the failed GNU print, so
+                // sequential decoding advances one byte.
+                return Ok(invalid_insn(base, bytes, 1));
+            }
+        }
+        return Ok(split_insn(base, bytes, 2, text));
+    }
+    Ok(split_insn(
+        base,
+        bytes,
+        2,
+        format!(
+            ".word 0x{:02x}{:02x}{:02x}{:02x}",
+            nibs[0], nibs[1], nibs[2], nibs[3]
+        ),
+    ))
+}
+
+// ---- loongarch (libr/arch/p/loongarch/{plugin,loongarch-dis,
+// loongarch-opc,loongarch-coder}.c) ----
+// ASE tables are scanned in loongarch_ASEs order, each starting at
+// the first non-macro entry with the instruction's top nibble (the
+// opc_htab), so earlier entries in a table never match. The word is
+// always read little-endian. Unmatched words print as hex.
+const LOONG_R: [&str; 32] = [
+    "zero", "ra", "tp", "sp", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t0", "t1", "t2",
+    "t3", "t4", "t5", "t6", "t7", "t8", "x", "fp", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+    "s8",
+];
+fn loong_decode_imm(bit_field: &str, insn: u32, signed: bool) -> i32 {
+    let mut ret: i32 = 0;
+    let mut len = 0i32;
+    let mut rest = bit_field;
+    while let Some(colon) = rest.find(':') {
+        let Ok(b_start) = rest[..colon].parse::<u32>() else {
+            break;
+        };
+        let after = &rest[colon + 1..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        let Ok(width) = after[..digits].parse::<u32>() else {
+            break;
+        };
+        len += width as i32;
+        let t = (insn << (32 - width - b_start)) >> (32 - width);
+        ret = (ret << width) | t as i32;
+        rest = &after[digits..];
+        if let Some(r) = rest.strip_prefix('|') {
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    if let Some(r) = rest.strip_prefix("<<") {
+        let width: i32 = r.parse().unwrap_or(0);
+        ret <<= width;
+        len += width;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        ret += r.parse::<i32>().unwrap_or(0);
+    }
+    if signed && len < 32 {
+        let sv0 = 32 - len;
+        let mask = u32::MAX >> sv0;
+        ret = (((ret as u32 & mask) << sv0) as i32) >> sv0;
+    }
+    ret
+}
+fn decode_loongarch(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 4 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let insn = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let top = insn >> 28;
+    let mut found = None;
+    for table in LOONG_TABLES {
+        let Some(start) = table.iter().position(|e| e.1 != 0 && (e.0 >> 28) == top) else {
+            continue;
+        };
+        if let Some(e) = table[start..]
+            .iter()
+            .find(|e| e.1 != 0 && insn & e.1 == e.0)
+        {
+            found = Some(e);
+            break;
+        }
+    }
+    let Some((_, _, name, format)) = found else {
+        return Ok(split_insn(base, bytes, 4, format!("0x{insn:08x}")));
+    };
+    let mut text = name.to_string();
+    if !format.is_empty() {
+        text.push(' ');
+        let mut need_comma = false;
+        for arg in format.split(',') {
+            let esc1 = arg.as_bytes()[0] as char;
+            let (esc2, bit_field) = if arg.len() > 1 && arg.as_bytes()[1].is_ascii_alphabetic() {
+                (arg.as_bytes()[1] as char, &arg[2..])
+            } else {
+                ('\0', &arg[1..])
+            };
+            if need_comma {
+                text.push(',');
+            }
+            need_comma = true;
+            let imm = loong_decode_imm(bit_field, insn, true);
+            let u_imm = loong_decode_imm(bit_field, insn, false);
+            match esc1 {
+                'r' => text.push_str(&format!(" {}", LOONG_R[u_imm as usize & 31])),
+                'f' => text.push_str(&format!(" f{}", u_imm & 31)),
+                'c' => {
+                    if esc2 == 'r' {
+                        text.push_str(&format!(" scr{}", u_imm & 3));
+                    } else {
+                        text.push_str(&format!(" fcc{}", u_imm & 7));
+                    }
+                }
+                'v' => text.push_str(&format!(" vr{}", u_imm & 31)),
+                'x' => text.push_str(&format!(" xr{}", u_imm & 31)),
+                'u' => text.push_str(&format!(" 0x{u_imm:x}")),
+                's' => {
+                    if imm == 0 {
+                        text.push_str(" 0");
+                    } else if imm < 0 {
+                        text.push_str(&format!(" -0x{:x}", imm.unsigned_abs()));
+                    } else {
+                        text.push_str(&format!(" 0x{imm:x}"));
+                    }
+                    if esc2 == 'b' {
+                        text.push_str(" #");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if text.len() >= 32 {
+        // Reference drops the whole operand chunk when the printed
+        // text would reach 32 bytes (e.g. bstrpick.d with long
+        // register/immediate spellings), leaving "name ".
+        text = format!("{name} ");
+    }
+    Ok(split_insn(base, bytes, 4, text))
+}
+
+// ---- sbpf (libr/arch/p/sbpf_cs/plugin.c, default cpu sbpfv0) ----
+// Capstone eBPF text with the plugin's overrides (jump/call targets,
+// mod32, callx, exit, syscall names); when capstone rejects a word
+// (register fields past r10 and friends) the v0/v1 custom switch
+// prints its own forms, otherwise "invalid" at size 8.
+const SBPF_SYSCALLS: &[(u32, &str)] = &[
+    (0xb6fc1a11, "abort"),
+    (0x686093bb, "sol_panic_"),
+    (0x207559bd, "sol_log_"),
+    (0x5c2a3178, "sol_log_64_"),
+    (0x52ba5096, "sol_log_compute_units_"),
+    (0x7ef088ca, "sol_log_pubkey"),
+    (0x9377323c, "sol_create_program_address"),
+    (0x48504a38, "sol_try_find_program_address"),
+    (0x11f49d86, "sol_sha256"),
+    (0xd7793abb, "sol_keccak256"),
+    (0x17e40350, "sol_secp256k1_recover"),
+    (0x174c5122, "sol_blake3"),
+    (0xaa2607ca, "sol_curve_validate_point"),
+    (0xdd1c41a6, "sol_curve_group_op"),
+    (0xd56b5fe9, "sol_get_clock_sysvar"),
+    (0x23a29a61, "sol_get_epoch_schedule_sysvar"),
+    (0xbf7188f6, "sol_get_rent_sysvar"),
+    (0x717cc4a3, "sol_memcpy_"),
+    (0x434371f8, "sol_memmove_"),
+    (0x5fdcde31, "sol_memcmp_"),
+    (0x3770fb22, "sol_memset_"),
+    (0xa22b9c85, "sol_invoke_signed_c"),
+    (0xd7449092, "sol_invoke_signed_rust"),
+    (0x83f00e8f, "sol_alloc_free_"),
+    (0xa226d3eb, "sol_set_return_data"),
+    (0x5d2245e4, "sol_get_return_data"),
+    (0x7317b434, "sol_log_data"),
+    (0xadb8efc8, "sol_get_processed_sibling_instruction"),
+];
+fn decode_sbpf(bytes: &[u8], base: u64, endian: crate::Endian) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 8 {
+        return Ok(invalid_insn(base, bytes, 8));
+    }
+    let op = bytes[0];
+    let dst = bytes[1] & 0x0f;
+    let src = bytes[1] >> 4;
+    // Capstone fields follow the configured endian; the plugin's
+    // custom switch always reads little-endian.
+    let (off, imm) = match endian {
+        crate::Endian::Little => (
+            i16::from_le_bytes([bytes[2], bytes[3]]) as i32,
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        ),
+        crate::Endian::Big => (
+            i16::from_be_bytes([bytes[2], bytes[3]]) as i32,
+            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        ),
+    };
+    let off_le = i16::from_le_bytes([bytes[2], bytes[3]]) as i32;
+    let imm_le = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let reg = op & 0x08 != 0;
+    let mem = |r: u8| {
+        if off == 0 {
+            format!("[r{r}]")
+        } else {
+            format!("[r{r}+0x{:x}]", off as u16)
+        }
+    };
+    let jump = base
+        .wrapping_add(8)
+        .wrapping_add((off as i64 as u64).wrapping_mul(8));
+    // Capstone-valid forms.
+    let cs: Option<(String, usize)> = match op {
+        0x18 if dst < 10 && bytes.len() >= 16 => {
+            let hi = match endian {
+                crate::Endian::Little => {
+                    u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]])
+                }
+                crate::Endian::Big => {
+                    u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]])
+                }
+            };
+            Some((
+                format!("lddw r{dst}, 0x{:x}", ((hi as u64) << 32) | imm as u64),
+                16,
+            ))
+        }
+        0x20 | 0x28 | 0x30 | 0x38 => {
+            let n = ["ldw", "ldh", "ldb", "lddw"][((op >> 3) & 3) as usize];
+            Some((format!("{n} [0x{imm:x}]"), 8))
+        }
+        0x40 | 0x48 | 0x50 | 0x58 if src <= 10 => {
+            let n = ["ldw", "ldh", "ldb", "lddw"][((op >> 3) & 3) as usize];
+            if imm == 0 {
+                Some((format!("{n} [r{src}]"), 8))
+            } else {
+                Some((format!("{n} [r{src}+0x{imm:x}]"), 8))
+            }
+        }
+        0x61 | 0x69 | 0x71 | 0x79 if dst < 10 && src <= 10 => {
+            let n = ["ldxw", "ldxh", "ldxb", "ldxdw"][((op >> 3) & 3) as usize];
+            Some((format!("{n} r{dst}, {}", mem(src)), 8))
+        }
+        0x62 | 0x6a | 0x72 | 0x7a if dst <= 10 => {
+            let n = ["stw", "sth", "stb", "stdw"][((op >> 3) & 3) as usize];
+            Some((format!("{n} {}, 0x{imm:x}", mem(dst)), 8))
+        }
+        0x63 | 0x6b | 0x73 | 0x7b if dst <= 10 && src <= 10 => {
+            let n = ["stxw", "stxh", "stxb", "stxdw"][((op >> 3) & 3) as usize];
+            Some((format!("{n} {}, r{src}", mem(dst)), 8))
+        }
+        0xc3 | 0xdb if dst <= 10 && src <= 10 => {
+            let n = if op == 0xc3 { "xaddw" } else { "xadddw" };
+            Some((format!("{n} {}, r{src}", mem(dst)), 8))
+        }
+        0x05 => Some((format!("jmp 0x{jump:08x}"), 8)),
+        0x85 => {
+            if let Some((_, name)) = SBPF_SYSCALLS.iter().find(|(h, _)| *h == imm_le) {
+                Some((format!("syscall {name}"), 8))
+            } else {
+                let target = ((base / 8) as i64 + imm_le as i32 as i64 + 1).wrapping_mul(8) as u64;
+                Some((format!("call 0x{target:x}"), 8))
+            }
+        }
+        0x8d if imm <= 10 => Some((format!("callx r{}", imm & 0x0f), 8)),
+        0x95 => Some(("exit".to_string(), 8)),
+        0xd4 | 0xdc if dst < 10 && src <= 10 && matches!(imm, 16 | 32 | 64) => {
+            let n = if op == 0xd4 { "le" } else { "be" };
+            Some((format!("{n}{imm} r{dst}"), 8))
+        }
+        _ => {
+            let alu = match op & 0xf7 {
+                0x04 => Some("add"),
+                0x07 => Some("add64"),
+                0x14 => Some("sub"),
+                0x17 => Some("sub64"),
+                0x24 => Some("mul"),
+                0x27 => Some("mul64"),
+                0x34 => Some("div"),
+                0x37 => Some("div64"),
+                0x44 => Some("or"),
+                0x47 => Some("or64"),
+                0x54 => Some("and"),
+                0x57 => Some("and64"),
+                0x64 => Some("lsh"),
+                0x67 => Some("lsh64"),
+                0x74 => Some("rsh"),
+                0x77 => Some("rsh64"),
+                0x84 => Some("neg"),
+                0x87 => Some("neg64"),
+                0x94 => Some("mod"),
+                0x97 => Some("mod64"),
+                0xa4 => Some("xor"),
+                0xa7 => Some("xor64"),
+                0xb4 => Some("mov"),
+                0xb7 => Some("mov64"),
+                0xc4 => Some("arsh"),
+                0xc7 => Some("arsh64"),
+                _ => None,
+            };
+            if let Some(n) = alu {
+                if dst < 10 && (!reg || src <= 10 || op & 0xf0 == 0x80) {
+                    if op & 0xf0 == 0x80 {
+                        Some((format!("{n} r{dst}"), 8))
+                    } else if op == 0x97 {
+                        // Plugin override prints the LE imm.
+                        Some((format!("mod64 r{dst}, 0x{imm_le:x}"), 8))
+                    } else if op == 0x9c {
+                        Some((format!("mod32 r{dst}, r{src}"), 8))
+                    } else if reg {
+                        Some((format!("{n} r{dst}, r{src}"), 8))
+                    } else {
+                        Some((format!("{n} r{dst}, 0x{imm:x}"), 8))
+                    }
+                } else {
+                    None
+                }
+            } else if matches!(
+                op & 0xf7,
+                0x15 | 0x25 | 0x35 | 0x45 | 0x55 | 0x65 | 0x75 | 0xa5 | 0xb5 | 0xc5 | 0xd5
+            ) && dst <= 10
+                && (!reg || src <= 10)
+            {
+                let n = match op & 0xf7 {
+                    0x15 => "jeq",
+                    0x25 => "jgt",
+                    0x35 => "jge",
+                    0x45 => "jset",
+                    0x55 => "jne",
+                    0x65 => "jsgt",
+                    0x75 => "jsge",
+                    0xa5 => "jlt",
+                    0xb5 => "jle",
+                    0xc5 => "jslt",
+                    _ => "jsle",
+                };
+                if reg {
+                    Some((format!("{n} r{dst}, r{src}, 0x{jump:08x}"), 8))
+                } else {
+                    Some((format!("{n} r{dst}, 0x{imm:x}, 0x{jump:08x}"), 8))
+                }
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((text, size)) = cs {
+        return Ok(split_insn(base, bytes, size, text));
+    }
+    // v0/v1 custom switch (capstone rejected the word).
+    let mem_le = |r: u8| {
+        if off_le >= 0 {
+            format!("[r{r}+0x{off_le:x}]")
+        } else {
+            format!("[r{r}-0x{:x}]", -off_le)
+        }
+    };
+    let text = match op {
+        0x95 => "exit".to_string(),
+        0x61 | 0x69 | 0x71 | 0x79 => {
+            let n = ["ldxw", "ldxh", "ldxb", "ldxdw"][((op >> 3) & 3) as usize];
+            format!("{n} r{dst}, {}", mem_le(src))
+        }
+        0x62 | 0x6a | 0x72 | 0x7a => {
+            let (n, v) = match op {
+                0x62 => ("stw", imm_le),
+                0x6a => ("sth", imm_le & 0xffff),
+                0x72 => ("stb", imm_le & 0xff),
+                _ => ("stdw", imm_le),
+            };
+            format!("{n} {}, 0x{v:x}", mem_le(dst))
+        }
+        0x63 | 0x6b | 0x73 | 0x7b => {
+            let n = ["stxw", "stxh", "stxb", "stxdw"][((op >> 3) & 3) as usize];
+            format!("{n} {}, r{src}", mem_le(dst))
+        }
+        0x24 => format!("mul r{dst}, 0x{imm_le:x}"),
+        0x2c => format!("mul r{dst}, r{src}"),
+        0x27 => format!("mul64 r{dst}, 0x{imm_le:x}"),
+        0x2f => format!("mul64 r{dst}, r{src}"),
+        0x34 => format!("div r{dst}, 0x{imm_le:x}"),
+        0x3c => format!("div r{dst}, r{src}"),
+        0x37 => format!("div64 r{dst}, 0x{imm_le:x}"),
+        0x3f => format!("div64 r{dst}, r{src}"),
+        0x87 => format!("neg64 r{dst}"),
+        0x94 => format!("mod r{dst}, 0x{imm_le:x}"),
+        0x97 => format!("mod64 r{dst}, 0x{imm_le:x}"),
+        0x9c => format!("mod32 r{dst}, r{src}"),
+        0x9f => format!("mod64 r{dst}, r{src}"),
+        0x07 if imm_le.is_multiple_of(64) => format!("add64 r{dst}, 0x{imm_le:x}"),
+        _ => return Ok(invalid_insn(base, bytes, 8)),
+    };
+    Ok(split_insn(base, bytes, 8, text))
+}
+
+const SH_OPS: &[(&str, [u8; 3], [u8; 4])] = &[
+    ("add", [10, 23, 0], [7, 16, 31, 0]),
+    ("add", [22, 23, 0], [3, 16, 17, 12]),
+    ("addc", [22, 23, 0], [3, 16, 17, 14]),
+    ("addv", [22, 23, 0], [3, 16, 17, 15]),
+    ("and", [10, 20, 0], [12, 9, 31, 0]),
+    ("and", [22, 23, 0], [2, 16, 17, 9]),
+    ("and.b", [10, 21, 0], [12, 13, 31, 0]),
+    ("bra", [1, 0, 0], [10, 22, 0, 0]),
+    ("bsr", [1, 0, 0], [11, 22, 0, 0]),
+    ("bt", [2, 0, 0], [8, 9, 23, 0]),
+    ("bf", [2, 0, 0], [8, 11, 23, 0]),
+    ("bt.s", [2, 0, 0], [8, 13, 23, 0]),
+    ("bt/s", [2, 0, 0], [8, 13, 23, 0]),
+    ("bf.s", [2, 0, 0], [8, 15, 23, 0]),
+    ("bf/s", [2, 0, 0], [8, 15, 23, 0]),
+    ("clrmac", [0, 0, 0], [0, 0, 2, 8]),
+    ("clrs", [0, 0, 0], [0, 0, 4, 8]),
+    ("clrt", [0, 0, 0], [0, 0, 0, 8]),
+    ("cmp/eq", [10, 20, 0], [8, 8, 31, 0]),
+    ("cmp/eq", [22, 23, 0], [3, 16, 17, 0]),
+    ("cmp/ge", [22, 23, 0], [3, 16, 17, 3]),
+    ("cmp/gt", [22, 23, 0], [3, 16, 17, 7]),
+    ("cmp/hi", [22, 23, 0], [3, 16, 17, 6]),
+    ("cmp/hs", [22, 23, 0], [3, 16, 17, 2]),
+    ("cmp/pl", [23, 0, 0], [4, 16, 1, 5]),
+    ("cmp/pz", [23, 0, 0], [4, 16, 1, 1]),
+    ("cmp/str", [22, 23, 0], [2, 16, 17, 12]),
+    ("div0s", [22, 23, 0], [2, 16, 17, 7]),
+    ("div0u", [0, 0, 0], [0, 0, 1, 9]),
+    ("div1", [22, 23, 0], [3, 16, 17, 4]),
+    ("exts.b", [22, 23, 0], [6, 16, 17, 14]),
+    ("exts.w", [22, 23, 0], [6, 16, 17, 15]),
+    ("extu.b", [22, 23, 0], [6, 16, 17, 12]),
+    ("extu.w", [22, 23, 0], [6, 16, 17, 13]),
+    ("jmp", [14, 0, 0], [4, 16, 2, 11]),
+    ("jsr", [14, 0, 0], [4, 16, 0, 11]),
+    ("ldc", [23, 25, 0], [4, 16, 0, 14]),
+    ("ldc", [23, 9, 0], [4, 16, 1, 14]),
+    ("ldc", [23, 26, 0], [4, 16, 2, 14]),
+    ("ldc", [23, 27, 0], [4, 16, 3, 14]),
+    ("ldc", [23, 28, 0], [4, 16, 4, 14]),
+    ("ldc", [23, 30, 0], [4, 16, 7, 14]),
+    ("ldc", [23, 24, 0], [4, 16, 19, 14]),
+    ("ldc.l", [12, 25, 0], [4, 16, 0, 7]),
+    ("ldc.l", [12, 9, 0], [4, 16, 1, 7]),
+    ("ldc.l", [12, 26, 0], [4, 16, 2, 7]),
+    ("ldc.l", [12, 27, 0], [4, 16, 3, 7]),
+    ("ldc.l", [12, 28, 0], [4, 16, 4, 7]),
+    ("ldc.l", [12, 30, 0], [4, 16, 7, 7]),
+    ("ldc.l", [12, 24, 0], [4, 16, 19, 7]),
+    ("lds", [23, 17, 0], [4, 16, 0, 10]),
+    ("lds", [23, 18, 0], [4, 16, 1, 10]),
+    ("lds", [23, 19, 0], [4, 16, 2, 10]),
+    ("lds", [22, 44, 0], [4, 17, 5, 10]),
+    ("lds", [22, 46, 0], [4, 17, 6, 10]),
+    ("lds.l", [12, 17, 0], [4, 16, 0, 6]),
+    ("lds.l", [12, 18, 0], [4, 16, 1, 6]),
+    ("lds.l", [12, 19, 0], [4, 16, 2, 6]),
+    ("lds.l", [11, 44, 0], [4, 17, 5, 6]),
+    ("lds.l", [11, 46, 0], [4, 17, 6, 6]),
+    ("ldtlb", [0, 0, 0], [0, 0, 3, 8]),
+    ("mac.w", [11, 12, 0], [4, 16, 17, 15]),
+    ("mov", [10, 23, 0], [14, 16, 31, 0]),
+    ("mov", [22, 23, 0], [6, 16, 17, 3]),
+    ("mov.b", [22, 16, 0], [0, 16, 17, 4]),
+    ("mov.b", [22, 4, 0], [2, 16, 17, 4]),
+    ("mov.b", [22, 14, 0], [2, 16, 17, 0]),
+    ("mov.b", [7, 20, 0], [8, 4, 17, 26]),
+    ("mov.b", [5, 20, 0], [12, 4, 31, 0]),
+    ("mov.b", [15, 23, 0], [0, 16, 17, 12]),
+    ("mov.b", [11, 23, 0], [6, 16, 17, 4]),
+    ("mov.b", [13, 23, 0], [6, 16, 17, 0]),
+    ("mov.b", [20, 7, 0], [8, 0, 17, 26]),
+    ("mov.b", [20, 5, 0], [12, 0, 31, 0]),
+    ("mov.l", [22, 8, 0], [1, 16, 17, 28]),
+    ("mov.l", [22, 16, 0], [0, 16, 17, 6]),
+    ("mov.l", [22, 4, 0], [2, 16, 17, 6]),
+    ("mov.l", [22, 14, 0], [2, 16, 17, 2]),
+    ("mov.l", [7, 23, 0], [5, 16, 17, 28]),
+    ("mov.l", [5, 20, 0], [12, 6, 33, 0]),
+    ("mov.l", [6, 23, 0], [13, 16, 30, 0]),
+    ("mov.l", [15, 23, 0], [0, 16, 17, 14]),
+    ("mov.l", [11, 23, 0], [6, 16, 17, 6]),
+    ("mov.l", [13, 23, 0], [6, 16, 17, 2]),
+    ("mov.l", [20, 5, 0], [12, 2, 33, 0]),
+    ("mov.w", [22, 16, 0], [0, 16, 17, 5]),
+    ("mov.w", [22, 4, 0], [2, 16, 17, 5]),
+    ("mov.w", [22, 14, 0], [2, 16, 17, 1]),
+    ("mov.w", [7, 20, 0], [8, 5, 17, 27]),
+    ("mov.w", [5, 20, 0], [12, 5, 32, 0]),
+    ("mov.w", [6, 23, 0], [9, 16, 29, 0]),
+    ("mov.w", [15, 23, 0], [0, 16, 17, 13]),
+    ("mov.w", [11, 23, 0], [6, 16, 17, 5]),
+    ("mov.w", [13, 23, 0], [6, 16, 17, 1]),
+    ("mov.w", [20, 7, 0], [8, 1, 17, 27]),
+    ("mov.w", [20, 5, 0], [12, 1, 32, 0]),
+    ("mova", [6, 20, 0], [12, 7, 30, 0]),
+    ("movca.l", [20, 14, 0], [0, 16, 12, 3]),
+    ("movt", [23, 0, 0], [0, 16, 2, 9]),
+    ("muls.w", [22, 23, 0], [2, 16, 17, 15]),
+    ("mul.l", [22, 23, 0], [0, 16, 17, 7]),
+    ("mulu.w", [22, 23, 0], [2, 16, 17, 14]),
+    ("neg", [22, 23, 0], [6, 16, 17, 11]),
+    ("negc", [22, 23, 0], [6, 16, 17, 10]),
+    ("nop", [0, 0, 0], [0, 0, 0, 9]),
+    ("not", [22, 23, 0], [6, 16, 17, 7]),
+    ("ocbi", [14, 0, 0], [0, 16, 9, 3]),
+    ("ocbp", [14, 0, 0], [0, 16, 10, 3]),
+    ("ocbwb", [14, 0, 0], [0, 16, 11, 3]),
+    ("or", [10, 20, 0], [12, 11, 31, 0]),
+    ("or", [22, 23, 0], [2, 16, 17, 11]),
+    ("or.b", [10, 21, 0], [12, 15, 31, 0]),
+    ("pref", [14, 0, 0], [0, 16, 8, 3]),
+    ("rotcl", [23, 0, 0], [4, 16, 2, 4]),
+    ("rotcr", [23, 0, 0], [4, 16, 2, 5]),
+    ("rotl", [23, 0, 0], [4, 16, 0, 4]),
+    ("rotr", [23, 0, 0], [4, 16, 0, 5]),
+    ("rte", [0, 0, 0], [0, 0, 2, 11]),
+    ("rts", [0, 0, 0], [0, 0, 0, 11]),
+    ("sets", [0, 0, 0], [0, 0, 5, 8]),
+    ("sett", [0, 0, 0], [0, 0, 1, 8]),
+    ("shad", [22, 23, 0], [4, 16, 17, 12]),
+    ("shld", [22, 23, 0], [4, 16, 17, 13]),
+    ("shal", [23, 0, 0], [4, 16, 2, 0]),
+    ("shar", [23, 0, 0], [4, 16, 2, 1]),
+    ("shll", [23, 0, 0], [4, 16, 0, 0]),
+    ("shll16", [23, 0, 0], [4, 16, 2, 8]),
+    ("shll2", [23, 0, 0], [4, 16, 0, 8]),
+    ("shll8", [23, 0, 0], [4, 16, 1, 8]),
+    ("shlr", [23, 0, 0], [4, 16, 0, 1]),
+    ("shlr16", [23, 0, 0], [4, 16, 2, 9]),
+    ("shlr2", [23, 0, 0], [4, 16, 0, 9]),
+    ("shlr8", [23, 0, 0], [4, 16, 1, 9]),
+    ("sleep", [0, 0, 0], [0, 0, 1, 11]),
+    ("stc", [25, 23, 0], [0, 16, 0, 2]),
+    ("stc", [9, 23, 0], [0, 16, 1, 2]),
+    ("stc", [26, 23, 0], [0, 16, 2, 2]),
+    ("stc", [27, 23, 0], [0, 16, 3, 2]),
+    ("stc", [28, 23, 0], [0, 16, 4, 2]),
+    ("stc", [29, 23, 0], [0, 16, 6, 2]),
+    ("stc", [30, 23, 0], [0, 16, 7, 2]),
+    ("stc", [24, 23, 0], [0, 16, 19, 2]),
+    ("stc.l", [25, 4, 0], [4, 16, 0, 3]),
+    ("stc.l", [9, 4, 0], [4, 16, 1, 3]),
+    ("stc.l", [26, 4, 0], [4, 16, 2, 3]),
+    ("stc.l", [27, 4, 0], [4, 16, 3, 3]),
+    ("stc.l", [28, 4, 0], [4, 16, 4, 3]),
+    ("stc.l", [29, 4, 0], [4, 16, 6, 3]),
+    ("stc.l", [30, 4, 0], [4, 16, 7, 3]),
+    ("stc.l", [24, 4, 0], [4, 16, 19, 3]),
+    ("sts", [17, 23, 0], [0, 16, 0, 10]),
+    ("sts", [18, 23, 0], [0, 16, 1, 10]),
+    ("sts", [19, 23, 0], [0, 16, 2, 10]),
+    ("sts", [45, 23, 0], [0, 16, 5, 10]),
+    ("sts", [47, 23, 0], [0, 16, 6, 10]),
+    ("sts.l", [17, 4, 0], [4, 16, 0, 2]),
+    ("sts.l", [18, 4, 0], [4, 16, 1, 2]),
+    ("sts.l", [19, 4, 0], [4, 16, 2, 2]),
+    ("sts.l", [45, 4, 0], [4, 16, 5, 2]),
+    ("sts.l", [47, 4, 0], [4, 16, 6, 2]),
+    ("sub", [22, 23, 0], [3, 16, 17, 8]),
+    ("subc", [22, 23, 0], [3, 16, 17, 10]),
+    ("subv", [22, 23, 0], [3, 16, 17, 11]),
+    ("swap.b", [22, 23, 0], [6, 16, 17, 8]),
+    ("swap.w", [22, 23, 0], [6, 16, 17, 9]),
+    ("tas.b", [14, 0, 0], [4, 16, 1, 11]),
+    ("trapa", [10, 0, 0], [12, 3, 31, 0]),
+    ("tst", [10, 20, 0], [12, 8, 31, 0]),
+    ("tst", [22, 23, 0], [2, 16, 17, 8]),
+    ("tst.b", [10, 21, 0], [12, 12, 31, 0]),
+    ("xor", [10, 20, 0], [12, 10, 31, 0]),
+    ("xor", [22, 23, 0], [2, 16, 17, 10]),
+    ("xor.b", [10, 21, 0], [12, 14, 31, 0]),
+    ("xtrct", [22, 23, 0], [2, 16, 17, 13]),
+    ("mul.l", [22, 23, 0], [0, 16, 17, 7]),
+    ("dt", [23, 0, 0], [4, 16, 1, 0]),
+    ("dmuls.l", [22, 23, 0], [3, 16, 17, 13]),
+    ("dmulu.l", [22, 23, 0], [3, 16, 17, 5]),
+    ("mac.l", [11, 12, 0], [0, 16, 17, 15]),
+    ("braf", [23, 0, 0], [0, 16, 2, 3]),
+    ("bsrf", [23, 0, 0], [0, 16, 0, 3]),
+    ("fabs", [41, 0, 0], [15, 16, 5, 13]),
+    ("fadd", [32, 31, 0], [15, 16, 17, 0]),
+    ("fadd", [34, 33, 0], [15, 16, 17, 0]),
+    ("fcmp/eq", [32, 31, 0], [15, 16, 17, 4]),
+    ("fcmp/eq", [34, 33, 0], [15, 16, 17, 4]),
+    ("fcmp/gt", [32, 31, 0], [15, 16, 17, 5]),
+    ("fcmp/gt", [34, 33, 0], [15, 16, 17, 5]),
+    ("fcnvds", [33, 45, 0], [15, 20, 11, 13]),
+    ("fcnvsd", [45, 33, 0], [15, 20, 10, 13]),
+    ("fdiv", [32, 31, 0], [15, 16, 17, 3]),
+    ("fdiv", [34, 33, 0], [15, 16, 17, 3]),
+    ("fipr", [40, 39, 0], [15, 18, 14, 13]),
+    ("fldi0", [31, 0, 0], [15, 16, 8, 13]),
+    ("fldi1", [31, 0, 0], [15, 16, 9, 13]),
+    ("flds", [31, 45, 0], [15, 16, 1, 13]),
+    ("float", [45, 41, 0], [15, 16, 2, 13]),
+    ("fmac", [43, 32, 31], [15, 16, 17, 14]),
+    ("fmov", [32, 31, 0], [15, 16, 17, 12]),
+    ("fmov", [38, 37, 0], [15, 16, 17, 12]),
+    ("fmov", [13, 31, 0], [15, 16, 17, 8]),
+    ("fmov", [13, 37, 0], [15, 16, 17, 8]),
+    ("fmov", [32, 14, 0], [15, 16, 17, 10]),
+    ("fmov", [38, 14, 0], [15, 16, 17, 10]),
+    ("fmov", [11, 31, 0], [15, 16, 17, 9]),
+    ("fmov", [11, 37, 0], [15, 16, 17, 9]),
+    ("fmov", [32, 4, 0], [15, 16, 17, 11]),
+    ("fmov", [38, 4, 0], [15, 16, 17, 11]),
+    ("fmov", [15, 31, 0], [15, 16, 17, 6]),
+    ("fmov", [15, 37, 0], [15, 16, 17, 6]),
+    ("fmov", [32, 16, 0], [15, 16, 17, 7]),
+    ("fmov", [38, 16, 0], [15, 16, 17, 7]),
+    ("fmov.d", [13, 37, 0], [15, 16, 17, 8]),
+    ("fmov.d", [38, 14, 0], [15, 16, 17, 10]),
+    ("fmov.d", [11, 37, 0], [15, 16, 17, 9]),
+    ("fmov.d", [38, 4, 0], [15, 16, 17, 11]),
+    ("fmov.d", [15, 37, 0], [15, 16, 17, 6]),
+    ("fmov.d", [38, 16, 0], [15, 16, 17, 7]),
+    ("fmov.s", [13, 31, 0], [15, 16, 17, 8]),
+    ("fmov.s", [32, 14, 0], [15, 16, 17, 10]),
+    ("fmov.s", [11, 31, 0], [15, 16, 17, 9]),
+    ("fmov.s", [32, 4, 0], [15, 16, 17, 11]),
+    ("fmov.s", [15, 31, 0], [15, 16, 17, 6]),
+    ("fmov.s", [32, 16, 0], [15, 16, 17, 7]),
+    ("fmul", [32, 31, 0], [15, 16, 17, 2]),
+    ("fmul", [34, 33, 0], [15, 16, 17, 2]),
+    ("fneg", [41, 0, 0], [15, 16, 4, 13]),
+    ("frchg", [0, 0, 0], [15, 11, 15, 13]),
+    ("fsca", [45, 33, 0], [15, 20, 15, 13]),
+    ("fschg", [0, 0, 0], [15, 3, 15, 13]),
+    ("fsrra", [31, 0, 0], [15, 16, 7, 13]),
+    ("fsqrt", [41, 0, 0], [15, 16, 6, 13]),
+    ("fsts", [45, 31, 0], [15, 16, 0, 13]),
+    ("fsub", [32, 31, 0], [15, 16, 17, 1]),
+    ("fsub", [34, 33, 0], [15, 16, 17, 1]),
+    ("ftrc", [41, 45, 0], [15, 16, 3, 13]),
+    ("ftrv", [42, 39, 0], [15, 21, 15, 13]),
+];
+
+const LOONG_TABLES: &[&[(u32, u32, &str, &str)]] = &[
+    &[
+        (0x00000000, 0x00000000, "li.w", "r,sc"),
+        (0x00000000, 0x00000000, "li.d", "r,sc"),
+        (0x00000000, 0x00000000, "la", "r,la"),
+        (0x00000000, 0x00000000, "la.global", "r,la"),
+        (0x00000000, 0x00000000, "la.global", "r,r,la"),
+        (0x00000000, 0x00000000, "la.global", "r,la"),
+        (0x00000000, 0x00000000, "la.global", "r,r,la"),
+        (0x00000000, 0x00000000, "la.global", "r,l"),
+        (0x00000000, 0x00000000, "la.global", "r,r,l"),
+        (0x00000000, 0x00000000, "la.local", "r,la"),
+        (0x00000000, 0x00000000, "la.local", "r,r,la"),
+        (0x00000000, 0x00000000, "la.local", "r,la"),
+        (0x00000000, 0x00000000, "la.local", "r,r,la"),
+        (0x00000000, 0x00000000, "la.abs", "r,la"),
+        (0x00000000, 0x00000000, "la.abs", "r,la"),
+        (0x00000000, 0x00000000, "la.pcrel", "r,la"),
+        (0x00000000, 0x00000000, "la.pcrel", "r,la"),
+        (0x00000000, 0x00000000, "la.pcrel", "r,r,la"),
+        (0x00000000, 0x00000000, "la.got", "r,l"),
+        (0x00000000, 0x00000000, "la.got", "r,l"),
+        (0x00000000, 0x00000000, "la.got", "r,r,l"),
+        (0x00000000, 0x00000000, "la.tls.le", "r,la"),
+        (0x00000000, 0x00000000, "la.tls.le", "r,la"),
+        (0x00000000, 0x00000000, "la.tls.ie", "r,l"),
+        (0x00000000, 0x00000000, "la.tls.ie", "r,l"),
+        (0x00000000, 0x00000000, "la.tls.ie", "r,r,l"),
+        (0x00000000, 0x00000000, "la.tls.ld", "r,l"),
+        (0x00000000, 0x00000000, "la.tls.ld", "r,r,l"),
+        (0x00000000, 0x00000000, "la.tls.gd", "r,l"),
+        (0x00000000, 0x00000000, "la.tls.gd", "r,l"),
+        (0x00000000, 0x00000000, "la.tls.gd", "r,r,l"),
+    ],
+    &[
+        (0x02000000, 0xffc00000, "slti", "r0:5,r5:5,s10:12"),
+        (0x02400000, 0xffc00000, "sltui", "r0:5,r5:5,s10:12"),
+        (0x02800000, 0xffc00000, "addi.w", "r0:5,r5:5,s10:12"),
+        (0x02c00000, 0xffc00000, "addi.d", "r0:5,r5:5,s10:12"),
+        (0x03000000, 0xffc00000, "lu52i.d", "r0:5,r5:5,s10:12"),
+        (0x00000000, 0x00000000, "nop", ""),
+        (0x03400000, 0xffc00000, "andi", "r0:5,r5:5,u10:12"),
+        (0x03800000, 0xffc00000, "ori", "r0:5,r5:5,u10:12"),
+        (0x03c00000, 0xffc00000, "xori", "r0:5,r5:5,u10:12"),
+        (0x10000000, 0xfc000000, "addu16i.d", "r0:5,r5:5,s10:16"),
+        (0x14000000, 0xfe000000, "lu12i.w", "r0:5,s5:20"),
+        (0x16000000, 0xfe000000, "lu32i.d", "r0:5,s5:20"),
+        (0x18000000, 0xfe000000, "pcaddi", "r0:5,s5:20"),
+        (0x1a000000, 0xfe000000, "pcalau12i", "r0:5,s5:20"),
+        (0x1c000000, 0xfe000000, "pcaddu12i", "r0:5,s5:20"),
+        (0x1e000000, 0xfe000000, "pcaddu18i", "r0:5,s5:20"),
+    ],
+    &[
+        (0x04000000, 0xff0003e0, "csrrd", "r0:5,u10:14"),
+        (0x04000020, 0xff0003e0, "csrwr", "r0:5,u10:14"),
+        (0x04000000, 0xff000000, "csrxchg", "r0:5,r5:5,u10:14"),
+        (0x06000000, 0xffc00000, "cacop", "u0:5,r5:5,s10:12"),
+        (0x06400000, 0xfffc0000, "lddir", "r0:5,r5:5,u10:8"),
+        (0x06440000, 0xfffc001f, "ldpte", "r5:5,u10:8"),
+        (0x06480000, 0xfffffc00, "iocsrrd.b", "r0:5,r5:5"),
+        (0x06480400, 0xfffffc00, "iocsrrd.h", "r0:5,r5:5"),
+        (0x06480800, 0xfffffc00, "iocsrrd.w", "r0:5,r5:5"),
+        (0x06480c00, 0xfffffc00, "iocsrrd.d", "r0:5,r5:5"),
+        (0x06481000, 0xfffffc00, "iocsrwr.b", "r0:5,r5:5"),
+        (0x06481400, 0xfffffc00, "iocsrwr.h", "r0:5,r5:5"),
+        (0x06481800, 0xfffffc00, "iocsrwr.w", "r0:5,r5:5"),
+        (0x06481c00, 0xfffffc00, "iocsrwr.d", "r0:5,r5:5"),
+        (0x06482000, 0xffffffff, "tlbclr", ""),
+        (0x06482400, 0xffffffff, "tlbflush", ""),
+        (0x06482800, 0xffffffff, "tlbsrch", ""),
+        (0x06482c00, 0xffffffff, "tlbrd", ""),
+        (0x06483000, 0xffffffff, "tlbwr", ""),
+        (0x06483400, 0xffffffff, "tlbfill", ""),
+        (0x06483800, 0xffffffff, "ertn", ""),
+        (0x06488000, 0xffff8000, "idle", "u0:15"),
+        (0x06498000, 0xffff8000, "invtlb", "u0:5,r5:5,r10:5"),
+    ],
+    &[
+        (0x20000000, 0xff000000, "ll.w", "r0:5,r5:5,s10:14<<2"),
+        (0x21000000, 0xff000000, "sc.w", "r0:5,r5:5,s10:14<<2"),
+        (0x22000000, 0xff000000, "ll.d", "r0:5,r5:5,s10:14<<2"),
+        (0x23000000, 0xff000000, "sc.d", "r0:5,r5:5,s10:14<<2"),
+        (0x24000000, 0xff000000, "ldptr.w", "r0:5,r5:5,s10:14<<2"),
+        (0x25000000, 0xff000000, "stptr.w", "r0:5,r5:5,s10:14<<2"),
+        (0x26000000, 0xff000000, "ldptr.d", "r0:5,r5:5,s10:14<<2"),
+        (0x27000000, 0xff000000, "stptr.d", "r0:5,r5:5,s10:14<<2"),
+        (0x28000000, 0xffc00000, "ld.b", "r0:5,r5:5,s10:12"),
+        (0x28400000, 0xffc00000, "ld.h", "r0:5,r5:5,s10:12"),
+        (0x28800000, 0xffc00000, "ld.w", "r0:5,r5:5,s10:12"),
+        (0x28c00000, 0xffc00000, "ld.d", "r0:5,r5:5,s10:12"),
+        (0x29000000, 0xffc00000, "st.b", "r0:5,r5:5,s10:12"),
+        (0x29400000, 0xffc00000, "st.h", "r0:5,r5:5,s10:12"),
+        (0x29800000, 0xffc00000, "st.w", "r0:5,r5:5,s10:12"),
+        (0x29c00000, 0xffc00000, "st.d", "r0:5,r5:5,s10:12"),
+        (0x2a000000, 0xffc00000, "ld.bu", "r0:5,r5:5,s10:12"),
+        (0x2a400000, 0xffc00000, "ld.hu", "r0:5,r5:5,s10:12"),
+        (0x2a800000, 0xffc00000, "ld.wu", "r0:5,r5:5,s10:12"),
+        (0x2ac00000, 0xffc00000, "preld", "u0:5,r5:5,s10:12"),
+        (0x38000000, 0xffff8000, "ldx.b", "r0:5,r5:5,r10:5"),
+        (0x38040000, 0xffff8000, "ldx.h", "r0:5,r5:5,r10:5"),
+        (0x38080000, 0xffff8000, "ldx.w", "r0:5,r5:5,r10:5"),
+        (0x380c0000, 0xffff8000, "ldx.d", "r0:5,r5:5,r10:5"),
+        (0x38100000, 0xffff8000, "stx.b", "r0:5,r5:5,r10:5"),
+        (0x38140000, 0xffff8000, "stx.h", "r0:5,r5:5,r10:5"),
+        (0x38180000, 0xffff8000, "stx.w", "r0:5,r5:5,r10:5"),
+        (0x381c0000, 0xffff8000, "stx.d", "r0:5,r5:5,r10:5"),
+        (0x38200000, 0xffff8000, "ldx.bu", "r0:5,r5:5,r10:5"),
+        (0x38240000, 0xffff8000, "ldx.hu", "r0:5,r5:5,r10:5"),
+        (0x38280000, 0xffff8000, "ldx.wu", "r0:5,r5:5,r10:5"),
+        (0x382c0000, 0xffff8000, "preldx", "u0:5,r5:5,r10:5"),
+        (0x00000000, 0x00000000, "amswap.w", "r,r,r,u0:0"),
+        (0x38600000, 0xffff8000, "amswap.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amswap.d", "r,r,r,u0:0"),
+        (0x38608000, 0xffff8000, "amswap.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amadd.w", "r,r,r,u0:0"),
+        (0x38610000, 0xffff8000, "amadd.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amadd.d", "r,r,r,u0:0"),
+        (0x38618000, 0xffff8000, "amadd.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amand.w", "r,r,r,u0:0"),
+        (0x38620000, 0xffff8000, "amand.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amand.d", "r,r,r,u0:0"),
+        (0x38628000, 0xffff8000, "amand.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amor.w", "r,r,r,u0:0"),
+        (0x38630000, 0xffff8000, "amor.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amor.d", "r,r,r,u0:0"),
+        (0x38638000, 0xffff8000, "amor.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amxor.w", "r,r,r,u0:0"),
+        (0x38640000, 0xffff8000, "amxor.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amxor.d", "r,r,r,u0:0"),
+        (0x38648000, 0xffff8000, "amxor.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax.w", "r,r,r,u0:0"),
+        (0x38650000, 0xffff8000, "ammax.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax.d", "r,r,r,u0:0"),
+        (0x38658000, 0xffff8000, "ammax.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin.w", "r,r,r,u0:0"),
+        (0x38660000, 0xffff8000, "ammin.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin.d", "r,r,r,u0:0"),
+        (0x38668000, 0xffff8000, "ammin.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax.wu", "r,r,r,u0:0"),
+        (0x38670000, 0xffff8000, "ammax.wu", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax.du", "r,r,r,u0:0"),
+        (0x38678000, 0xffff8000, "ammax.du", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin.wu", "r,r,r,u0:0"),
+        (0x38680000, 0xffff8000, "ammin.wu", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin.du", "r,r,r,u0:0"),
+        (0x38688000, 0xffff8000, "ammin.du", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amswap_db.w", "r,r,r,u0:0"),
+        (0x38690000, 0xffff8000, "amswap_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amswap_db.d", "r,r,r,u0:0"),
+        (0x38698000, 0xffff8000, "amswap_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amadd_db.w", "r,r,r,u0:0"),
+        (0x386a0000, 0xffff8000, "amadd_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amadd_db.d", "r,r,r,u0:0"),
+        (0x386a8000, 0xffff8000, "amadd_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amand_db.w", "r,r,r,u0:0"),
+        (0x386b0000, 0xffff8000, "amand_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amand_db.d", "r,r,r,u0:0"),
+        (0x386b8000, 0xffff8000, "amand_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amor_db.w", "r,r,r,u0:0"),
+        (0x386c0000, 0xffff8000, "amor_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amor_db.d", "r,r,r,u0:0"),
+        (0x386c8000, 0xffff8000, "amor_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amxor_db.w", "r,r,r,u0:0"),
+        (0x386d0000, 0xffff8000, "amxor_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "amxor_db.d", "r,r,r,u0:0"),
+        (0x386d8000, 0xffff8000, "amxor_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax_db.w", "r,r,r,u0:0"),
+        (0x386e0000, 0xffff8000, "ammax_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax_db.d", "r,r,r,u0:0"),
+        (0x386e8000, 0xffff8000, "ammax_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin_db.w", "r,r,r,u0:0"),
+        (0x386f0000, 0xffff8000, "ammin_db.w", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin_db.d", "r,r,r,u0:0"),
+        (0x386f8000, 0xffff8000, "ammin_db.d", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax_db.wu", "r,r,r,u0:0"),
+        (0x38700000, 0xffff8000, "ammax_db.wu", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammax_db.du", "r,r,r,u0:0"),
+        (0x38708000, 0xffff8000, "ammax_db.du", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin_db.wu", "r,r,r,u0:0"),
+        (0x38710000, 0xffff8000, "ammin_db.wu", "r0:5,r10:5,r5:5"),
+        (0x00000000, 0x00000000, "ammin_db.du", "r,r,r,u0:0"),
+        (0x38718000, 0xffff8000, "ammin_db.du", "r0:5,r10:5,r5:5"),
+        (0x38720000, 0xffff8000, "dbar", "u0:15"),
+        (0x38728000, 0xffff8000, "ibar", "u0:15"),
+        (0x38780000, 0xffff8000, "ldgt.b", "r0:5,r5:5,r10:5"),
+        (0x38788000, 0xffff8000, "ldgt.h", "r0:5,r5:5,r10:5"),
+        (0x38790000, 0xffff8000, "ldgt.w", "r0:5,r5:5,r10:5"),
+        (0x38798000, 0xffff8000, "ldgt.d", "r0:5,r5:5,r10:5"),
+        (0x387a0000, 0xffff8000, "ldle.b", "r0:5,r5:5,r10:5"),
+        (0x387a8000, 0xffff8000, "ldle.h", "r0:5,r5:5,r10:5"),
+        (0x387b0000, 0xffff8000, "ldle.w", "r0:5,r5:5,r10:5"),
+        (0x387b8000, 0xffff8000, "ldle.d", "r0:5,r5:5,r10:5"),
+        (0x387c0000, 0xffff8000, "stgt.b", "r0:5,r5:5,r10:5"),
+        (0x387c8000, 0xffff8000, "stgt.h", "r0:5,r5:5,r10:5"),
+        (0x387d0000, 0xffff8000, "stgt.w", "r0:5,r5:5,r10:5"),
+        (0x387d8000, 0xffff8000, "stgt.d", "r0:5,r5:5,r10:5"),
+        (0x387e0000, 0xffff8000, "stle.b", "r0:5,r5:5,r10:5"),
+        (0x387e8000, 0xffff8000, "stle.h", "r0:5,r5:5,r10:5"),
+        (0x387f0000, 0xffff8000, "stle.w", "r0:5,r5:5,r10:5"),
+        (0x387f8000, 0xffff8000, "stle.d", "r0:5,r5:5,r10:5"),
+    ],
+    &[
+        (0x00001000, 0xfffffc00, "clo.w", "r0:5,r5:5"),
+        (0x00001400, 0xfffffc00, "clz.w", "r0:5,r5:5"),
+        (0x00001800, 0xfffffc00, "cto.w", "r0:5,r5:5"),
+        (0x00001c00, 0xfffffc00, "ctz.w", "r0:5,r5:5"),
+        (0x00002000, 0xfffffc00, "clo.d", "r0:5,r5:5"),
+        (0x00002400, 0xfffffc00, "clz.d", "r0:5,r5:5"),
+        (0x00002800, 0xfffffc00, "cto.d", "r0:5,r5:5"),
+        (0x00002c00, 0xfffffc00, "ctz.d", "r0:5,r5:5"),
+        (0x00003000, 0xfffffc00, "revb.2h", "r0:5,r5:5"),
+        (0x00003400, 0xfffffc00, "revb.4h", "r0:5,r5:5"),
+        (0x00003800, 0xfffffc00, "revb.2w", "r0:5,r5:5"),
+        (0x00003c00, 0xfffffc00, "revb.d", "r0:5,r5:5"),
+        (0x00004000, 0xfffffc00, "revh.2w", "r0:5,r5:5"),
+        (0x00004400, 0xfffffc00, "revh.d", "r0:5,r5:5"),
+        (0x00004800, 0xfffffc00, "bitrev.4b", "r0:5,r5:5"),
+        (0x00004c00, 0xfffffc00, "bitrev.8b", "r0:5,r5:5"),
+        (0x00005000, 0xfffffc00, "bitrev.w", "r0:5,r5:5"),
+        (0x00005400, 0xfffffc00, "bitrev.d", "r0:5,r5:5"),
+        (0x00005800, 0xfffffc00, "ext.w.h", "r0:5,r5:5"),
+        (0x00005c00, 0xfffffc00, "ext.w.b", "r0:5,r5:5"),
+        (0x00150000, 0xfffffc00, "move", "r0:5,r5:5"),
+        (0x00006000, 0xfffffc00, "rdtimel.w", "r0:5,r5:5"),
+        (0x00006400, 0xfffffc00, "rdtimeh.w", "r0:5,r5:5"),
+        (0x00006800, 0xfffffc00, "rdtime.d", "r0:5,r5:5"),
+        (0x00006c00, 0xfffffc00, "cpucfg", "r0:5,r5:5"),
+        (0x00010000, 0xffff801f, "asrtle.d", "r5:5,r10:5"),
+        (0x00018000, 0xffff801f, "asrtgt.d", "r5:5,r10:5"),
+        (0x00040000, 0xfffe0000, "alsl.w", "r0:5,r5:5,r10:5,u15:2+1"),
+        (0x00060000, 0xfffe0000, "alsl.wu", "r0:5,r5:5,r10:5,u15:2+1"),
+        (
+            0x00080000,
+            0xfffe0000,
+            "bytepick.w",
+            "r0:5,r5:5,r10:5,u15:2",
+        ),
+        (
+            0x000c0000,
+            0xfffc0000,
+            "bytepick.d",
+            "r0:5,r5:5,r10:5,u15:3",
+        ),
+        (0x00100000, 0xffff8000, "add.w", "r0:5,r5:5,r10:5"),
+        (0x00108000, 0xffff8000, "add.d", "r0:5,r5:5,r10:5"),
+        (0x00110000, 0xffff8000, "sub.w", "r0:5,r5:5,r10:5"),
+        (0x00118000, 0xffff8000, "sub.d", "r0:5,r5:5,r10:5"),
+        (0x00120000, 0xffff8000, "slt", "r0:5,r5:5,r10:5"),
+        (0x00128000, 0xffff8000, "sltu", "r0:5,r5:5,r10:5"),
+        (0x00130000, 0xffff8000, "maskeqz", "r0:5,r5:5,r10:5"),
+        (0x00138000, 0xffff8000, "masknez", "r0:5,r5:5,r10:5"),
+        (0x00140000, 0xffff8000, "nor", "r0:5,r5:5,r10:5"),
+        (0x00148000, 0xffff8000, "and", "r0:5,r5:5,r10:5"),
+        (0x00150000, 0xffff8000, "or", "r0:5,r5:5,r10:5"),
+        (0x00158000, 0xffff8000, "xor", "r0:5,r5:5,r10:5"),
+        (0x00160000, 0xffff8000, "orn", "r0:5,r5:5,r10:5"),
+        (0x00168000, 0xffff8000, "andn", "r0:5,r5:5,r10:5"),
+        (0x00170000, 0xffff8000, "sll.w", "r0:5,r5:5,r10:5"),
+        (0x00178000, 0xffff8000, "srl.w", "r0:5,r5:5,r10:5"),
+        (0x00180000, 0xffff8000, "sra.w", "r0:5,r5:5,r10:5"),
+        (0x00188000, 0xffff8000, "sll.d", "r0:5,r5:5,r10:5"),
+        (0x00190000, 0xffff8000, "srl.d", "r0:5,r5:5,r10:5"),
+        (0x00198000, 0xffff8000, "sra.d", "r0:5,r5:5,r10:5"),
+        (0x001b0000, 0xffff8000, "rotr.w", "r0:5,r5:5,r10:5"),
+        (0x001b8000, 0xffff8000, "rotr.d", "r0:5,r5:5,r10:5"),
+        (0x001c0000, 0xffff8000, "mul.w", "r0:5,r5:5,r10:5"),
+        (0x001c8000, 0xffff8000, "mulh.w", "r0:5,r5:5,r10:5"),
+        (0x001d0000, 0xffff8000, "mulh.wu", "r0:5,r5:5,r10:5"),
+        (0x001d8000, 0xffff8000, "mul.d", "r0:5,r5:5,r10:5"),
+        (0x001e0000, 0xffff8000, "mulh.d", "r0:5,r5:5,r10:5"),
+        (0x001e8000, 0xffff8000, "mulh.du", "r0:5,r5:5,r10:5"),
+        (0x001f0000, 0xffff8000, "mulw.d.w", "r0:5,r5:5,r10:5"),
+        (0x001f8000, 0xffff8000, "mulw.d.wu", "r0:5,r5:5,r10:5"),
+        (0x00200000, 0xffff8000, "div.w", "r0:5,r5:5,r10:5"),
+        (0x00208000, 0xffff8000, "mod.w", "r0:5,r5:5,r10:5"),
+        (0x00210000, 0xffff8000, "div.wu", "r0:5,r5:5,r10:5"),
+        (0x00218000, 0xffff8000, "mod.wu", "r0:5,r5:5,r10:5"),
+        (0x00220000, 0xffff8000, "div.d", "r0:5,r5:5,r10:5"),
+        (0x00228000, 0xffff8000, "mod.d", "r0:5,r5:5,r10:5"),
+        (0x00230000, 0xffff8000, "div.du", "r0:5,r5:5,r10:5"),
+        (0x00238000, 0xffff8000, "mod.du", "r0:5,r5:5,r10:5"),
+        (0x00240000, 0xffff8000, "crc.w.b.w", "r0:5,r5:5,r10:5"),
+        (0x00248000, 0xffff8000, "crc.w.h.w", "r0:5,r5:5,r10:5"),
+        (0x00250000, 0xffff8000, "crc.w.w.w", "r0:5,r5:5,r10:5"),
+        (0x00258000, 0xffff8000, "crc.w.d.w", "r0:5,r5:5,r10:5"),
+        (0x00260000, 0xffff8000, "crcc.w.b.w", "r0:5,r5:5,r10:5"),
+        (0x00268000, 0xffff8000, "crcc.w.h.w", "r0:5,r5:5,r10:5"),
+        (0x00270000, 0xffff8000, "crcc.w.w.w", "r0:5,r5:5,r10:5"),
+        (0x00278000, 0xffff8000, "crcc.w.d.w", "r0:5,r5:5,r10:5"),
+        (0x002a0000, 0xffff8000, "break", "u0:15"),
+        (0x002a8000, 0xffff8000, "dbcl", "u0:15"),
+        (0x002b0000, 0xffff8000, "syscall", "u0:15"),
+        (0x002c0000, 0xfffe0000, "alsl.d", "r0:5,r5:5,r10:5,u15:2+1"),
+        (0x00408000, 0xffff8000, "slli.w", "r0:5,r5:5,u10:5"),
+        (0x00410000, 0xffff0000, "slli.d", "r0:5,r5:5,u10:6"),
+        (0x00448000, 0xffff8000, "srli.w", "r0:5,r5:5,u10:5"),
+        (0x00450000, 0xffff0000, "srli.d", "r0:5,r5:5,u10:6"),
+        (0x00488000, 0xffff8000, "srai.w", "r0:5,r5:5,u10:5"),
+        (0x00490000, 0xffff0000, "srai.d", "r0:5,r5:5,u10:6"),
+        (0x004c8000, 0xffff8000, "rotri.w", "r0:5,r5:5,u10:5"),
+        (0x004d0000, 0xffff0000, "rotri.d", "r0:5,r5:5,u10:6"),
+        (0x00600000, 0xffe08000, "bstrins.w", "r0:5,r5:5,u16:5,u10:5"),
+        (
+            0x00608000,
+            0xffe08000,
+            "bstrpick.w",
+            "r0:5,r5:5,u16:5,u10:5",
+        ),
+        (0x00800000, 0xffc00000, "bstrins.d", "r0:5,r5:5,u16:6,u10:6"),
+        (
+            0x00c00000,
+            0xffc00000,
+            "bstrpick.d",
+            "r0:5,r5:5,u16:6,u10:6",
+        ),
+    ],
+    &[
+        (0x00000000, 0x00000000, "bltz", "r,la"),
+        (0x60000000, 0xfc00001f, "bltz", "r5:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bgtz", "r,la"),
+        (0x60000000, 0xfc0003e0, "bgtz", "r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bgez", "r,la"),
+        (0x64000000, 0xfc00001f, "bgez", "r5:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "blez", "r,la"),
+        (0x64000000, 0xfc0003e0, "blez", "r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "beqz", "r,la"),
+        (0x40000000, 0xfc000000, "beqz", "r5:5,sb0:5|10:16<<2"),
+        (0x00000000, 0x00000000, "bnez", "r,la"),
+        (0x44000000, 0xfc000000, "bnez", "r5:5,sb0:5|10:16<<2"),
+        (0x00000000, 0x00000000, "jr", "r"),
+        (0x50000000, 0xfc000000, "b", "sb0:10|10:16<<2"),
+        (0x00000000, 0x00000000, "b", "la"),
+        (0x4c000000, 0xfc000000, "jirl", "r0:5,r5:5,s10:16<<2"),
+        (0x00000000, 0x00000000, "bl", "la"),
+        (0x54000000, 0xfc000000, "bl", "sb0:10|10:16<<2"),
+        (0x00000000, 0x00000000, "beq", "r,r,la"),
+        (0x58000000, 0xfc000000, "beq", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bne", "r,r,la"),
+        (0x5c000000, 0xfc000000, "bne", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "blt", "r,r,la"),
+        (0x60000000, 0xfc000000, "blt", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bgt", "r,r,la"),
+        (0x60000000, 0xfc000000, "bgt", "r0:5,r5:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bge", "r,r,la"),
+        (0x64000000, 0xfc000000, "bge", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "ble", "r,r,la"),
+        (0x64000000, 0xfc000000, "ble", "r0:5,r5:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bltu", "r,r,la"),
+        (0x68000000, 0xfc000000, "bltu", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bgtu", "r,r,la"),
+        (0x68000000, 0xfc000000, "bgtu", "r0:5,r5:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bgeu", "r,r,la"),
+        (0x6c000000, 0xfc000000, "bgeu", "r5:5,r0:5,sb10:16<<2"),
+        (0x00000000, 0x00000000, "bleu", "r,r,la"),
+        (0x6c000000, 0xfc000000, "bleu", "r0:5,r5:5,sb10:16<<2"),
+    ],
+    &[
+        (0x00000000, 0x00000000, "bceqz", "c,la"),
+        (0x48000000, 0xfc000300, "bceqz", "c5:3,sb0:5|10:16<<2"),
+        (0x00000000, 0x00000000, "bcnez", "c,la"),
+        (0x48000100, 0xfc000300, "bcnez", "c5:3,sb0:5|10:16<<2"),
+    ],
+    &[
+        (0x01008000, 0xffff8000, "fadd.s", "f0:5,f5:5,f10:5"),
+        (0x01028000, 0xffff8000, "fsub.s", "f0:5,f5:5,f10:5"),
+        (0x01048000, 0xffff8000, "fmul.s", "f0:5,f5:5,f10:5"),
+        (0x01068000, 0xffff8000, "fdiv.s", "f0:5,f5:5,f10:5"),
+        (0x01088000, 0xffff8000, "fmax.s", "f0:5,f5:5,f10:5"),
+        (0x010a8000, 0xffff8000, "fmin.s", "f0:5,f5:5,f10:5"),
+        (0x010c8000, 0xffff8000, "fmaxa.s", "f0:5,f5:5,f10:5"),
+        (0x010e8000, 0xffff8000, "fmina.s", "f0:5,f5:5,f10:5"),
+        (0x01108000, 0xffff8000, "fscaleb.s", "f0:5,f5:5,f10:5"),
+        (0x01128000, 0xffff8000, "fcopysign.s", "f0:5,f5:5,f10:5"),
+        (0x01140400, 0xfffffc00, "fabs.s", "f0:5,f5:5"),
+        (0x01141400, 0xfffffc00, "fneg.s", "f0:5,f5:5"),
+        (0x01142400, 0xfffffc00, "flogb.s", "f0:5,f5:5"),
+        (0x01143400, 0xfffffc00, "fclass.s", "f0:5,f5:5"),
+        (0x01144400, 0xfffffc00, "fsqrt.s", "f0:5,f5:5"),
+        (0x01145400, 0xfffffc00, "frecip.s", "f0:5,f5:5"),
+        (0x01146400, 0xfffffc00, "frsqrt.s", "f0:5,f5:5"),
+        (0x01149400, 0xfffffc00, "fmov.s", "f0:5,f5:5"),
+        (0x0114a400, 0xfffffc00, "movgr2fr.w", "f0:5,r5:5"),
+        (0x0114ac00, 0xfffffc00, "movgr2frh.w", "f0:5,r5:5"),
+        (0x0114b400, 0xfffffc00, "movfr2gr.s", "r0:5,f5:5"),
+        (0x0114bc00, 0xfffffc00, "movfrh2gr.s", "r0:5,f5:5"),
+        (0x0114c000, 0xfffffc00, "movgr2fcsr", "r0:5,r5:5"),
+        (0x0114c800, 0xfffffc00, "movfcsr2gr", "r0:5,r5:5"),
+        (0x0114d000, 0xfffffc18, "movfr2cf", "c0:3,f5:5"),
+        (0x0114d400, 0xffffff00, "movcf2fr", "f0:5,c5:3"),
+        (0x0114d800, 0xfffffc18, "movgr2cf", "c0:3,r5:5"),
+        (0x0114dc00, 0xffffff00, "movcf2gr", "r0:5,c5:3"),
+        (0x011a0400, 0xfffffc00, "ftintrm.w.s", "f0:5,f5:5"),
+        (0x011a2400, 0xfffffc00, "ftintrm.l.s", "f0:5,f5:5"),
+        (0x011a4400, 0xfffffc00, "ftintrp.w.s", "f0:5,f5:5"),
+        (0x011a6400, 0xfffffc00, "ftintrp.l.s", "f0:5,f5:5"),
+        (0x011a8400, 0xfffffc00, "ftintrz.w.s", "f0:5,f5:5"),
+        (0x011aa400, 0xfffffc00, "ftintrz.l.s", "f0:5,f5:5"),
+        (0x011ac400, 0xfffffc00, "ftintrne.w.s", "f0:5,f5:5"),
+        (0x011ae400, 0xfffffc00, "ftintrne.l.s", "f0:5,f5:5"),
+        (0x011b0400, 0xfffffc00, "ftint.w.s", "f0:5,f5:5"),
+        (0x011b2400, 0xfffffc00, "ftint.l.s", "f0:5,f5:5"),
+        (0x011d1000, 0xfffffc00, "ffint.s.w", "f0:5,f5:5"),
+        (0x011d1800, 0xfffffc00, "ffint.s.l", "f0:5,f5:5"),
+        (0x011e4400, 0xfffffc00, "frint.s", "f0:5,f5:5"),
+    ],
+    &[
+        (0x01010000, 0xffff8000, "fadd.d", "f0:5,f5:5,f10:5"),
+        (0x01030000, 0xffff8000, "fsub.d", "f0:5,f5:5,f10:5"),
+        (0x01050000, 0xffff8000, "fmul.d", "f0:5,f5:5,f10:5"),
+        (0x01070000, 0xffff8000, "fdiv.d", "f0:5,f5:5,f10:5"),
+        (0x01090000, 0xffff8000, "fmax.d", "f0:5,f5:5,f10:5"),
+        (0x010b0000, 0xffff8000, "fmin.d", "f0:5,f5:5,f10:5"),
+        (0x010d0000, 0xffff8000, "fmaxa.d", "f0:5,f5:5,f10:5"),
+        (0x010f0000, 0xffff8000, "fmina.d", "f0:5,f5:5,f10:5"),
+        (0x01110000, 0xffff8000, "fscaleb.d", "f0:5,f5:5,f10:5"),
+        (0x01130000, 0xffff8000, "fcopysign.d", "f0:5,f5:5,f10:5"),
+        (0x01140800, 0xfffffc00, "fabs.d", "f0:5,f5:5"),
+        (0x01141800, 0xfffffc00, "fneg.d", "f0:5,f5:5"),
+        (0x01142800, 0xfffffc00, "flogb.d", "f0:5,f5:5"),
+        (0x01143800, 0xfffffc00, "fclass.d", "f0:5,f5:5"),
+        (0x01144800, 0xfffffc00, "fsqrt.d", "f0:5,f5:5"),
+        (0x01145800, 0xfffffc00, "frecip.d", "f0:5,f5:5"),
+        (0x01146800, 0xfffffc00, "frsqrt.d", "f0:5,f5:5"),
+        (0x01149800, 0xfffffc00, "fmov.d", "f0:5,f5:5"),
+        (0x0114a800, 0xfffffc00, "movgr2fr.d", "f0:5,r5:5"),
+        (0x0114b800, 0xfffffc00, "movfr2gr.d", "r0:5,f5:5"),
+        (0x01191800, 0xfffffc00, "fcvt.s.d", "f0:5,f5:5"),
+        (0x01192400, 0xfffffc00, "fcvt.d.s", "f0:5,f5:5"),
+        (0x011a0800, 0xfffffc00, "ftintrm.w.d", "f0:5,f5:5"),
+        (0x011a2800, 0xfffffc00, "ftintrm.l.d", "f0:5,f5:5"),
+        (0x011a4800, 0xfffffc00, "ftintrp.w.d", "f0:5,f5:5"),
+        (0x011a6800, 0xfffffc00, "ftintrp.l.d", "f0:5,f5:5"),
+        (0x011a8800, 0xfffffc00, "ftintrz.w.d", "f0:5,f5:5"),
+        (0x011aa800, 0xfffffc00, "ftintrz.l.d", "f0:5,f5:5"),
+        (0x011ac800, 0xfffffc00, "ftintrne.w.d", "f0:5,f5:5"),
+        (0x011ae800, 0xfffffc00, "ftintrne.l.d", "f0:5,f5:5"),
+        (0x011b0800, 0xfffffc00, "ftint.w.d", "f0:5,f5:5"),
+        (0x011b2800, 0xfffffc00, "ftint.l.d", "f0:5,f5:5"),
+        (0x011d2000, 0xfffffc00, "ffint.d.w", "f0:5,f5:5"),
+        (0x011d2800, 0xfffffc00, "ffint.d.l", "f0:5,f5:5"),
+        (0x011e4800, 0xfffffc00, "frint.d", "f0:5,f5:5"),
+    ],
+    &[
+        (0x08100000, 0xfff00000, "fmadd.s", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08500000, 0xfff00000, "fmsub.s", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08900000, 0xfff00000, "fnmadd.s", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08d00000, 0xfff00000, "fnmsub.s", "f0:5,f5:5,f10:5,f15:5"),
+        (0x0c100000, 0xffff8018, "fcmp.caf.s", "c0:3,f5:5,f10:5"),
+        (0x0c108000, 0xffff8018, "fcmp.saf.s", "c0:3,f5:5,f10:5"),
+        (0x0c110000, 0xffff8018, "fcmp.clt.s", "c0:3,f5:5,f10:5"),
+        (0x0c118000, 0xffff8018, "fcmp.slt.s", "c0:3,f5:5,f10:5"),
+        (0x0c118000, 0xffff8018, "fcmp.sgt.s", "c0:3,f10:5,f5:5"),
+        (0x0c120000, 0xffff8018, "fcmp.ceq.s", "c0:3,f5:5,f10:5"),
+        (0x0c128000, 0xffff8018, "fcmp.seq.s", "c0:3,f5:5,f10:5"),
+        (0x0c130000, 0xffff8018, "fcmp.cle.s", "c0:3,f5:5,f10:5"),
+        (0x0c138000, 0xffff8018, "fcmp.sle.s", "c0:3,f5:5,f10:5"),
+        (0x0c138000, 0xffff8018, "fcmp.sge.s", "c0:3,f10:5,f5:5"),
+        (0x0c140000, 0xffff8018, "fcmp.cun.s", "c0:3,f5:5,f10:5"),
+        (0x0c148000, 0xffff8018, "fcmp.sun.s", "c0:3,f5:5,f10:5"),
+        (0x0c150000, 0xffff8018, "fcmp.cult.s", "c0:3,f5:5,f10:5"),
+        (0x0c150000, 0xffff8018, "fcmp.cugt.s", "c0:3,f10:5,f5:5"),
+        (0x0c158000, 0xffff8018, "fcmp.sult.s", "c0:3,f5:5,f10:5"),
+        (0x0c160000, 0xffff8018, "fcmp.cueq.s", "c0:3,f5:5,f10:5"),
+        (0x0c168000, 0xffff8018, "fcmp.sueq.s", "c0:3,f5:5,f10:5"),
+        (0x0c170000, 0xffff8018, "fcmp.cule.s", "c0:3,f5:5,f10:5"),
+        (0x0c170000, 0xffff8018, "fcmp.cuge.s", "c0:3,f10:5,f5:5"),
+        (0x0c178000, 0xffff8018, "fcmp.sule.s", "c0:3,f5:5,f10:5"),
+        (0x0c180000, 0xffff8018, "fcmp.cne.s", "c0:3,f5:5,f10:5"),
+        (0x0c188000, 0xffff8018, "fcmp.sne.s", "c0:3,f5:5,f10:5"),
+        (0x0c1a0000, 0xffff8018, "fcmp.cor.s", "c0:3,f5:5,f10:5"),
+        (0x0c1a8000, 0xffff8018, "fcmp.sor.s", "c0:3,f5:5,f10:5"),
+        (0x0c1c0000, 0xffff8018, "fcmp.cune.s", "c0:3,f5:5,f10:5"),
+        (0x0c1c8000, 0xffff8018, "fcmp.sune.s", "c0:3,f5:5,f10:5"),
+        (0x0d000000, 0xfffc0000, "fsel", "f0:5,f5:5,f10:5,c15:3"),
+    ],
+    &[
+        (0x08200000, 0xfff00000, "fmadd.d", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08600000, 0xfff00000, "fmsub.d", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08a00000, 0xfff00000, "fnmadd.d", "f0:5,f5:5,f10:5,f15:5"),
+        (0x08e00000, 0xfff00000, "fnmsub.d", "f0:5,f5:5,f10:5,f15:5"),
+        (0x0c200000, 0xffff8018, "fcmp.caf.d", "c0:3,f5:5,f10:5"),
+        (0x0c208000, 0xffff8018, "fcmp.saf.d", "c0:3,f5:5,f10:5"),
+        (0x0c210000, 0xffff8018, "fcmp.clt.d", "c0:3,f5:5,f10:5"),
+        (0x0c218000, 0xffff8018, "fcmp.slt.d", "c0:3,f5:5,f10:5"),
+        (0x0c218000, 0xffff8018, "fcmp.sgt.d", "c0:3,f10:5,f5:5"),
+        (0x0c220000, 0xffff8018, "fcmp.ceq.d", "c0:3,f5:5,f10:5"),
+        (0x0c228000, 0xffff8018, "fcmp.seq.d", "c0:3,f5:5,f10:5"),
+        (0x0c230000, 0xffff8018, "fcmp.cle.d", "c0:3,f5:5,f10:5"),
+        (0x0c238000, 0xffff8018, "fcmp.sle.d", "c0:3,f5:5,f10:5"),
+        (0x0c238000, 0xffff8018, "fcmp.sge.d", "c0:3,f10:5,f5:5"),
+        (0x0c240000, 0xffff8018, "fcmp.cun.d", "c0:3,f5:5,f10:5"),
+        (0x0c248000, 0xffff8018, "fcmp.sun.d", "c0:3,f5:5,f10:5"),
+        (0x0c250000, 0xffff8018, "fcmp.cult.d", "c0:3,f5:5,f10:5"),
+        (0x0c250000, 0xffff8018, "fcmp.cugt.d", "c0:3,f10:5,f5:5"),
+        (0x0c258000, 0xffff8018, "fcmp.sult.d", "c0:3,f5:5,f10:5"),
+        (0x0c260000, 0xffff8018, "fcmp.cueq.d", "c0:3,f5:5,f10:5"),
+        (0x0c268000, 0xffff8018, "fcmp.sueq.d", "c0:3,f5:5,f10:5"),
+        (0x0c270000, 0xffff8018, "fcmp.cule.d", "c0:3,f5:5,f10:5"),
+        (0x0c270000, 0xffff8018, "fcmp.cuge.d", "c0:3,f10:5,f5:5"),
+        (0x0c278000, 0xffff8018, "fcmp.sule.d", "c0:3,f5:5,f10:5"),
+        (0x0c280000, 0xffff8018, "fcmp.cne.d", "c0:3,f5:5,f10:5"),
+        (0x0c288000, 0xffff8018, "fcmp.sne.d", "c0:3,f5:5,f10:5"),
+        (0x0c2a0000, 0xffff8018, "fcmp.cor.d", "c0:3,f5:5,f10:5"),
+        (0x0c2a8000, 0xffff8018, "fcmp.sor.d", "c0:3,f5:5,f10:5"),
+        (0x0c2c0000, 0xffff8018, "fcmp.cune.d", "c0:3,f5:5,f10:5"),
+        (0x0c2c8000, 0xffff8018, "fcmp.sune.d", "c0:3,f5:5,f10:5"),
+    ],
+    &[
+        (0x2b000000, 0xffc00000, "fld.s", "f0:5,r5:5,s10:12"),
+        (0x2b400000, 0xffc00000, "fst.s", "f0:5,r5:5,s10:12"),
+        (0x38300000, 0xffff8000, "fldx.s", "f0:5,r5:5,r10:5"),
+        (0x38380000, 0xffff8000, "fstx.s", "f0:5,r5:5,r10:5"),
+        (0x38740000, 0xffff8000, "fldgt.s", "f0:5,r5:5,r10:5"),
+        (0x38750000, 0xffff8000, "fldle.s", "f0:5,r5:5,r10:5"),
+        (0x38760000, 0xffff8000, "fstgt.s", "f0:5,r5:5,r10:5"),
+        (0x38770000, 0xffff8000, "fstle.s", "f0:5,r5:5,r10:5"),
+    ],
+    &[
+        (0x2b800000, 0xffc00000, "fld.d", "f0:5,r5:5,s10:12"),
+        (0x2bc00000, 0xffc00000, "fst.d", "f0:5,r5:5,s10:12"),
+        (0x38340000, 0xffff8000, "fldx.d", "f0:5,r5:5,r10:5"),
+        (0x383c0000, 0xffff8000, "fstx.d", "f0:5,r5:5,r10:5"),
+        (0x38748000, 0xffff8000, "fldgt.d", "f0:5,r5:5,r10:5"),
+        (0x38758000, 0xffff8000, "fldle.d", "f0:5,r5:5,r10:5"),
+        (0x38768000, 0xffff8000, "fstgt.d", "f0:5,r5:5,r10:5"),
+        (0x38778000, 0xffff8000, "fstle.d", "f0:5,r5:5,r10:5"),
+    ],
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sh_loongarch_sbpf_basics() {
+        // Spellings verified against the reference rasm2 (round 46
+        // diff_probe.py).
+        let insn = decode_one(Arch::Sh, &[0x09, 0x00], 0).unwrap();
+        assert_eq!(insn.text(), "nop");
+        let insn = decode_one(Arch::Sh, &[0x00, 0x01], 0).unwrap();
+        assert_eq!(insn.text(), ".word 0x00010000");
+        // pc-relative load past the 16-byte decode buffer is invalid.
+        let insn = decode_one(Arch::Sh, &[0xff, 0x90], 0).unwrap();
+        assert_eq!(insn.text(), "invalid");
+        assert_eq!(insn.size(), 1);
+        let insn = decode_one_endian(Arch::Sh, &[0x00, 0x09], 0, crate::Endian::Big).unwrap();
+        assert_eq!(insn.text(), "nop");
+        let insn = decode_one(Arch::LoongArch, &[0, 0, 0, 0], 0).unwrap();
+        assert_eq!(insn.text(), "0x00000000");
+        let insn = decode_one(Arch::LoongArch, &[0x00, 0x10, 0x00, 0x00], 0).unwrap();
+        assert_eq!(insn.mnemonic, "clo.w");
+        assert_eq!(decode_one(Arch::LoongArch, &[0], 0).unwrap().size(), 1);
+        let insn = decode_one(Arch::Sbpf, &[0x85, 0, 0, 0, 0xbd, 0x59, 0x75, 0x20], 0).unwrap();
+        assert_eq!(insn.text(), "syscall sol_log_");
+        let insn = decode_one(Arch::Sbpf, &[0x61, 0xff, 0xfc, 0xff, 0, 0, 0, 0], 0).unwrap();
+        assert_eq!(insn.text(), "ldxw r15, [r15-0x4]");
+        let insn = decode_one(Arch::Sbpf, &[0x05, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+        assert_eq!(insn.text(), "jmp 0x00000008");
+        assert_eq!(decode_one(Arch::Sbpf, &[0], 0).unwrap().size(), 1);
+    }
 
     #[test]
     fn alpha_hppa_ppcnz_basics() {

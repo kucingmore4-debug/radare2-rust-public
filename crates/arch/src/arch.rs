@@ -84,6 +84,9 @@ pub enum Arch {
     AnyAs,
     AnyVasm,
     X86Nasm,
+    ShCs,
+    LoongArch,
+    Sbpf,
 }
 
 impl Arch {
@@ -172,6 +175,9 @@ impl Arch {
             Arch::AnyAs => "any.as",
             Arch::AnyVasm => "any.vasm",
             Arch::X86Nasm => "x86.nasm",
+            Arch::ShCs => "sh.cs",
+            Arch::LoongArch => "loongarch",
+            Arch::Sbpf => "sbpf",
         }
     }
 
@@ -214,7 +220,10 @@ impl Arch {
             "i8080" | "8080" => Arch::I8080,
             "gb" | "gameboy" => Arch::Gb,
             "z80" => Arch::Z80,
-            "sh" | "sh_cs" | "sh4" | "sh4a" => Arch::Sh,
+            "sh" | "sh4" | "sh4a" => Arch::Sh,
+            "sh.cs" | "sh_cs" => Arch::ShCs,
+            "loongarch" => Arch::LoongArch,
+            "sbpf" | "sbpf_cs" | "sbpf.cs" => Arch::Sbpf,
             "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
             "none" => Arch::Null,
@@ -313,6 +322,7 @@ impl Arch {
             | Arch::Chip8
             | Arch::Bf
             | Arch::Sh
+            | Arch::ShCs
             | Arch::TriCore
             | Arch::Java
             | Arch::Uxn
@@ -350,6 +360,8 @@ impl Arch {
             | Arch::AnyAs
             | Arch::AnyVasm
             | Arch::X86Nasm
+            | Arch::LoongArch
+            | Arch::Sbpf
             | Arch::Ptx => 64,
         }
     }
@@ -450,6 +462,9 @@ impl Arch {
                 | Arch::Hppa
                 | Arch::AnyAs
                 | Arch::AnyVasm
+                | Arch::Sh
+                | Arch::LoongArch
+                | Arch::Sbpf
         )
     }
 
@@ -516,6 +531,9 @@ impl Arch {
                 | Arch::AnyAs
                 | Arch::AnyVasm
                 | Arch::X86Nasm
+                | Arch::Sh
+                | Arch::LoongArch
+                | Arch::Sbpf
         )
     }
 
@@ -600,6 +618,10 @@ impl Arch {
             Arch::AnyAs,
             Arch::AnyVasm,
             Arch::X86Nasm,
+            Arch::Sh,
+            Arch::ShCs,
+            Arch::LoongArch,
+            Arch::Sbpf,
         ]
     }
 }

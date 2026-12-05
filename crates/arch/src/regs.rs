@@ -102,7 +102,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "af", "f", "a", "bc", "b", "c", "de", "d", "e", "hl", "h", "l", "ix", "ixh", "ixl",
             "iy", "iyh", "iyl", "sp", "pc", "i", "r", "Z", "N", "H", "C",
         ],
-        Arch::Sh => &[
+        Arch::Sh | Arch::ShCs => &[
             "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
             "r14", "r15", "gbr", "vbr", "mach", "macl", "pr", "pc", "sr",
         ],
@@ -631,6 +631,16 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11",
             "r12", "r13", "r14", "r15", "rip", "eflags",
         ],
+        // loongarch plugin regs: lp64 names plus pc.
+        Arch::LoongArch => &[
+            "zero", "ra", "tp", "sp", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t0", "t1",
+            "t2", "t3", "t4", "t5", "t6", "t7", "t8", "x", "fp", "s0", "s1", "s2", "s3", "s4",
+            "s5", "s6", "s7", "s8", "pc",
+        ],
+        // sbpf plugin regs: r0-r10, sp alias of r10, pc.
+        Arch::Sbpf => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "sp", "pc",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -657,7 +667,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Chip8 => "pc",
         Arch::Bf => "pc",
         Arch::I8080 | Arch::Gb | Arch::Z80 => "pc",
-        Arch::Sh | Arch::TriCore => "pc",
+        Arch::Sh | Arch::ShCs | Arch::TriCore | Arch::LoongArch | Arch::Sbpf => "pc",
         Arch::Java
         | Arch::Null
         | Arch::Uxn
@@ -729,7 +739,9 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Chip8 => "sp",
         Arch::Bf => "brk",
         Arch::I8080 | Arch::Gb | Arch::Z80 => "sp",
-        Arch::Sh => "r15",
+        Arch::Sh | Arch::ShCs => "r15",
+        Arch::LoongArch => "sp",
+        Arch::Sbpf => "sp",
         Arch::TriCore => "a10",
         Arch::Java
         | Arch::Null

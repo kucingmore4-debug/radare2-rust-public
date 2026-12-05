@@ -1339,3 +1339,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   aligned to reference capstone (no `ptr`, unsigned
   sign-extended immediates, enter/movsxd/rip forms, LOCK and
   lea-reg rejection).
+
+## Round 46 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 45, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- sh/loongarch/sbpf_cs arch ports preserve reference behavior
+  (GNU sh split from capstone `sh.cs`, plugin endian inverted,
+  pc-relative load invalid advancing one byte past the 16-byte
+  plugin buffer, `sh.cs` ignoring config endian; loongarch ASE
+  hash-start scan, always-LE word, branch ` #`, operand chunk
+  dropped at 32-byte printed text; sbpf default cpu sbpfv0 only,
+  plugin LE imm for call/mod64/syscall overrides, v0/v1 custom
+  switch past r10, truncated tail a single invalid).
