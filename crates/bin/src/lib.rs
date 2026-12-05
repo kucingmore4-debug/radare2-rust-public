@@ -13,7 +13,7 @@ pub mod types;
 pub use error::{Error, Result};
 pub use parse::{
     BinFile, JavaClassInfo, JavaCpInfo, JavaMemberInfo, java_class_info, parse, parse_all,
-    parse_forced, parse_light,
+    parse_forced, parse_light, pcap_command,
 };
 pub use strings::extract_strings;
 pub use types::{

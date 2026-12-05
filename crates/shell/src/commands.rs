@@ -181,6 +181,35 @@ fn dispatch_parsed(core: &mut Core, p: &Parsed) -> Result<Outcome> {
     {
         return cmd_seek(core, &[rest.to_string()]);
     }
+    // Bin-plugin commands (`i:...`): only pcap implements one
+    // (stream reconstruction, libr/bin/p/bin_pcap.c).
+    if let Some(sub) = p.name.strip_prefix("i:") {
+        let is_pcap = core
+            .bin
+            .as_ref()
+            .is_some_and(|b| b.format == r2core::bin::FileFormat::Pcap);
+        if !is_pcap {
+            return Err(Error::UnknownCommand(p.name.clone()));
+        }
+        let data = core
+            .io
+            .read_vec_at(0, core.size() as usize)
+            .map_err(|e| Error::BadArgs(e.to_string()))?;
+        let cmd = if p.args.is_empty() {
+            sub.to_string()
+        } else {
+            format!("{sub} {}", p.args)
+        };
+        return match r2bin::pcap_command(&data, &cmd, &mut core.pcap_cur, core.offset) {
+            Some((out, seek)) => {
+                if let Some(addr) = seek {
+                    core.offset = addr;
+                }
+                Ok(Outcome::text(out))
+            }
+            None => Ok(Outcome::empty()),
+        };
+    }
     let args = split_args(&p.args);
     match p.name.as_str() {
         "q" | "quit" | "exit" => Ok(Outcome::quit()),

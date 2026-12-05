@@ -1407,3 +1407,15 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   round 50 adds the forced-format path (`rabin2 -F`) instead of
   claiming PRG by content; unknown `-F` names autodetect and a
   failed forced check is an open error, matching the reference.
+
+## Round 51 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 50, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the walk-pipeline
+  prerequisites; no proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 51 instead lands bin_dis + bin_pcap
+  (314 -> 316/558). pcap stream state (`i:s <n>` selection) lives
+  on Core as `pcap_cur`; payload dump is text-lossy in the shell.

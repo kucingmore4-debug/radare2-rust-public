@@ -60,6 +60,8 @@ pub enum FileFormat {
     XnuKernelcache,
     Prg,
     Prj,
+    Dis,
+    Pcap,
     Null,
     #[default]
     Unknown,
@@ -124,6 +126,8 @@ impl std::fmt::Display for FileFormat {
             FileFormat::XnuKernelcache => "kernelcache",
             FileFormat::Prg => "prg",
             FileFormat::Prj => "prj",
+            FileFormat::Dis => "dis",
+            FileFormat::Pcap => "pcap",
             FileFormat::Null => "null",
             FileFormat::Unknown => "unknown",
         };
@@ -334,6 +338,8 @@ impl BinInfo {
                 r2bin::BinFormat::XnuKernelcache => FileFormat::XnuKernelcache,
                 r2bin::BinFormat::Prg => FileFormat::Prg,
                 r2bin::BinFormat::Prj => FileFormat::Prj,
+                r2bin::BinFormat::Dis => FileFormat::Dis,
+                r2bin::BinFormat::Pcap => FileFormat::Pcap,
                 r2bin::BinFormat::Coff => FileFormat::Unknown,
                 r2bin::BinFormat::Null => FileFormat::Null,
             },
@@ -361,6 +367,7 @@ impl BinInfo {
                 r2bin::Arch::Wasm => "wasm".into(),
                 r2bin::Arch::Dalvik => "dalvik".into(),
                 r2bin::Arch::Java => "java".into(),
+                r2bin::Arch::Dis => "dis".into(),
                 r2bin::Arch::Any => "any".into(),
                 r2bin::Arch::RiscV32 | r2bin::Arch::RiscV64 => "riscv".into(),
                 r2bin::Arch::Unknown(_) => "x86".into(),
@@ -442,6 +449,9 @@ impl BinInfo {
                 r2bin::BinFormat::Prg => "c64".into(),
                 // The reference reports no OS (or arch) for PRJ.
                 r2bin::BinFormat::Prj => "".into(),
+                r2bin::BinFormat::Dis => "inferno".into(),
+                // pcap os is the link-type string, not retained in core info.
+                r2bin::BinFormat::Pcap => "".into(),
                 _ => "darwin".into(),
             },
             entry: info.entry,
@@ -493,7 +503,7 @@ impl BinInfo {
                 .filter_map(|r| r.addend.map(|a| (r.addr, a as u64)))
                 .collect(),
         };
-        if info.format == r2bin::BinFormat::Prj {
+        if matches!(info.format, r2bin::BinFormat::Prj | r2bin::BinFormat::Pcap) {
             out.arch = String::new();
         }
         out.symbols = Self::map_symbols(&bin, info.arch, out.plt.as_ref());

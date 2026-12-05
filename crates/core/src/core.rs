@@ -62,6 +62,8 @@ pub struct Core {
     /// `$name` command aliases (`$name=cmd` defines one).
     pub aliases: std::collections::HashMap<String, String>,
     pub bin: Option<BinInfo>,
+    /// Selected pcap stream (`i:s <n>`), pcap plugin state.
+    pub pcap_cur: usize,
     writable: bool,
 }
 
@@ -76,6 +78,7 @@ impl Core {
             functions: Vec::new(),
             aliases: std::collections::HashMap::new(),
             bin: None,
+            pcap_cur: 0,
             writable: false,
         }
     }
@@ -134,6 +137,7 @@ impl Core {
             functions: Vec::new(),
             aliases: std::collections::HashMap::new(),
             bin: None,
+            pcap_cur: 0,
             writable: write,
         };
         core.config.set_bool("io.write", write);
@@ -154,6 +158,7 @@ impl Core {
             functions: Vec::new(),
             aliases: std::collections::HashMap::new(),
             bin: None,
+            pcap_cur: 0,
             writable: true,
         };
         core.reload_bin();

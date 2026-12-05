@@ -89,6 +89,8 @@ pub fn parse_forced(data: &[u8], name: &str) -> Result<BinFile> {
             }
             from_prj()
         }
+        "dis" => from_dis(data).ok_or_else(|| Error::Unsupported("not a dis file".into()))?,
+        "pcap" => from_pcap(data).ok_or_else(|| Error::Unsupported("not a pcap file".into()))?,
         _ => return parse_light(data),
     };
     fill_entries(&mut bin);
@@ -153,6 +155,830 @@ fn from_prj() -> BinFile {
             name: None,
         }),
         ..Default::default()
+    }
+}
+
+/// Inferno Dis bytecode (`libr/bin/p/bin_dis.c` + `arch/p/dis/dis.c`):
+/// OP-encoded header (XMAGIC, or SMAGIC + signature), then code,
+/// types, data (sized by header, not present in file layout order:
+/// sections are code/types/data/link with module name skipped
+/// between data-sized region and link), and link sections. Load
+/// fails on any malformed instruction/type/link, like the reference.
+fn dis_operand(data: &[u8], pos: &mut usize) -> Option<i32> {
+    let c = *data.get(*pos)?;
+    *pos += 1;
+    match c & 0xc0 {
+        0x00 => Some(c as i32),
+        0x40 => Some(c as i32 | !0x7f),
+        0x80 => {
+            let b = *data.get(*pos)?;
+            *pos += 1;
+            let c = if c & 0x20 != 0 { c | !0x3f } else { c & 0x3f };
+            Some(((c as i32) << 8) | b as i32)
+        }
+        _ => {
+            let k = data.get(*pos..*pos + 3)?;
+            *pos += 3;
+            let c = if c & 0x20 != 0 { c | !0x3f } else { c & 0x3f };
+            Some(((c as u32) << 24 | (k[0] as u32) << 16 | (k[1] as u32) << 8 | k[2] as u32) as i32)
+        }
+    }
+}
+
+fn dis_instr_len(data: &[u8], pos: &mut usize) -> Option<()> {
+    // DIS_OP_INVALID is one past DIS_OP_SELF (arch/p/dis/dis.h).
+    const DIS_OP_INVALID: u8 = 175;
+    let opcode = *data.get(*pos)?;
+    *pos += 1;
+    if opcode >= DIS_OP_INVALID {
+        return None;
+    }
+    let mode = *data.get(*pos)?;
+    *pos += 1;
+    let mmode = (mode >> 6) & 3;
+    if mmode != 0 {
+        dis_operand(data, pos)?;
+    }
+    for m in [(mode >> 3) & 7, mode & 7] {
+        // 0/1 indirect, 2 immediate, 4/5 double-indirect, else none.
+        if matches!(m, 0 | 1 | 2 | 4 | 5) {
+            dis_operand(data, pos)?;
+        }
+        if matches!(m, 4 | 5) {
+            dis_operand(data, pos)?;
+        }
+    }
+    Some(())
+}
+
+fn is_dis(data: &[u8]) -> bool {
+    if data.len() <= 12 {
+        return false;
+    }
+    let mut pos = 0;
+    matches!(dis_operand(data, &mut pos), Some(0xc8030) | Some(0xe1722))
+}
+
+fn from_dis(data: &[u8]) -> Option<BinFile> {
+    let mut pos = 0usize;
+    let magic = dis_operand(data, &mut pos)?;
+    if magic == 0xe1722 {
+        let sig = dis_operand(data, &mut pos)?;
+        if sig < 0 {
+            return None;
+        }
+        pos = pos.checked_add(sig as usize)?;
+        if pos > data.len() {
+            // Reference seeks past end; next operand read then fails.
+            return None;
+        }
+    } else if magic != 0xc8030 {
+        return None;
+    }
+    let _runtime_flags = dis_operand(data, &mut pos)?;
+    let stack_extent = dis_operand(data, &mut pos)?;
+    let code_size = dis_operand(data, &mut pos)?;
+    let data_size = dis_operand(data, &mut pos)?;
+    let type_size = dis_operand(data, &mut pos)?;
+    let link_size = dis_operand(data, &mut pos)?;
+    let entry_pc = dis_operand(data, &mut pos)?;
+    let entry_type = dis_operand(data, &mut pos)?;
+    if stack_extent < 0
+        || code_size < 1
+        || data_size < 0
+        || type_size < 0
+        || link_size < 0
+        || entry_pc < 0
+        || entry_type < 0
+    {
+        return None;
+    }
+    let header_size = pos as u64;
+    let mut pcs = Vec::new();
+    for _ in 0..code_size {
+        pcs.push(pos as u64);
+        dis_instr_len(data, &mut pos)?;
+    }
+    let code_bytes = pos as u64 - header_size;
+    let type_start = pos;
+    for _ in 0..type_size {
+        dis_operand(data, &mut pos)?; // desc_number
+        dis_operand(data, &mut pos)?; // size
+        let nptrs = dis_operand(data, &mut pos)?;
+        if nptrs < 0 {
+            return None;
+        }
+        pos = pos.checked_add(nptrs as usize)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    let type_bytes = (pos - type_start) as u64;
+    let mod_start = pos;
+    loop {
+        let b = *data.get(pos)?;
+        pos += 1;
+        if b == 0 {
+            break;
+        }
+    }
+    let module_name_size = (pos - mod_start) as u64;
+    let link_start = pos;
+    for _ in 0..link_size {
+        dis_operand(data, &mut pos)?; // pc
+        dis_operand(data, &mut pos)?; // desc_number
+        pos = pos.checked_add(4)?; // signature
+        if pos > data.len() {
+            return None;
+        }
+        loop {
+            let b = *data.get(pos)?;
+            pos += 1;
+            if b == 0 {
+                break;
+            }
+        }
+    }
+    let link_bytes = (pos - link_start) as u64;
+    let entry = pcs.get(entry_pc as usize).copied();
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Dis,
+            arch: Arch::Dis,
+            bits: 32,
+            endian: Endian::Big,
+            entry: entry.unwrap_or(0),
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+    let mut addr = header_size;
+    for (name, size, perm, is_data) in [
+        ("code", code_bytes, Perm::RX, false),
+        ("types", type_bytes, Perm::R, false),
+        ("data", data_size as u64, Perm::RW, true),
+    ] {
+        out.sections.push(Section {
+            name: name.to_string(),
+            vaddr: addr,
+            paddr: addr,
+            size,
+            vsize: size,
+            perm,
+            flags: 0,
+            is_segment: false,
+            is_data,
+        });
+        addr += size;
+    }
+    addr += module_name_size;
+    out.sections.push(Section {
+        name: "link".to_string(),
+        vaddr: addr,
+        paddr: addr,
+        size: link_bytes,
+        vsize: link_bytes,
+        perm: Perm::R,
+        flags: 0,
+        is_segment: false,
+        is_data: false,
+    });
+    if let Some(e) = entry {
+        out.entries.push(Entry::program(e, e));
+    }
+    Some(out)
+}
+
+/// Packet capture (`libr/bin/p/bin_pcap.c` + `format/pcap/pcap.c`):
+/// info + frame/ethernet/IP/transport symbols, no sections/entries.
+/// A truncated record fails the whole load, like the reference.
+struct PcapRec {
+    paddr: u64,
+    incl_len: u32,
+    orig_len: u32,
+    ether: Option<([u8; 6], [u8; 6], u16)>,
+    v6: bool,
+    ip_src: [u8; 16],
+    ip_dst: [u8; 16],
+    ip_ver: u8,
+    ip_hdrlen: u64,
+    proto: u8,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    dataoff: u64,
+    datasz: u32,
+}
+
+struct PcapObj {
+    big_endian: bool,
+    version_major: u16,
+    version_minor: u16,
+    max_pkt_len: u32,
+    network: u32,
+    recs: Vec<PcapRec>,
+}
+
+fn pcap_network_string(network: u32) -> &'static str {
+    match network {
+        0 => "No link-layer encapsulation",
+        1 => "Ethernet",
+        2 => "3Mb Ethernet",
+        3 => "AX.25",
+        4 => "ProNET",
+        5 => "CHAOS",
+        6 => "Token Ring",
+        7 => "ARCNET",
+        8 => "SLIP",
+        9 => "PPP",
+        10 => "FDDI",
+        11 | 100 => "RFC 1483 ATM",
+        12 | 101 => "raw IP",
+        13 | 102 => "BSD/OS SLIP",
+        14 | 103 => "BSD/OS PPP",
+        19 => "Linux ATM Classical IP",
+        50 => "PPP or Cisco HDLC",
+        51 => "PPP-over-Ethernet",
+        99 => "Symantec Enterprise Firewall",
+        104 => "BSD/OS Cisco HDLC",
+        105 => "802.11",
+        106 => "Linux Classical IP over ATM",
+        107 => "Frame Relay",
+        108 => "OpenBSD loopback",
+        109 => "OpenBSD IPsec encrypted",
+        112 => "Cisco HDLC",
+        113 => "Linux \"cooked\"",
+        114 => "LocalTalk",
+        117 => "OpenBSD PFLOG",
+        119 => "802.11 with Prism header",
+        122 => "RFC 2625 over Fibre Channel",
+        123 => "SunATM",
+        127 => "802.11 with radiotap header",
+        129 => "Linux ARCNET",
+        138 => "Apple IP over IEEE 1394",
+        140 => "MTP2",
+        141 => "MTP3",
+        143 => "DOCSIS",
+        144 => "IrDA",
+        163 => "802.11 with AVS header",
+        _ => "Unknown",
+    }
+}
+
+fn is_pcap(data: &[u8]) -> bool {
+    data.len() >= 4
+        && matches!(
+            u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+            0xd4c3b2a1 | 0xa1b2c3d4 | 0x4d3cb2a1 | 0xa1b23c4d
+        )
+}
+
+fn parse_pcap(data: &[u8]) -> Option<PcapObj> {
+    if !is_pcap(data) || data.is_empty() {
+        return None;
+    }
+    let magic_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let big_endian = matches!(magic_be, 0xa1b2c3d4 | 0xa1b23c4d);
+    let rd16 = |off: usize| -> u16 {
+        let b = [
+            data.get(off).copied().unwrap_or(0),
+            data.get(off + 1).copied().unwrap_or(0),
+        ];
+        if big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
+    };
+    let rd32 = |off: usize| -> u32 {
+        let mut b = [0u8; 4];
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = data.get(off + i).copied().unwrap_or(0);
+        }
+        if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
+    let mut obj = PcapObj {
+        big_endian,
+        version_major: rd16(4),
+        version_minor: rd16(6),
+        max_pkt_len: rd32(16),
+        network: rd32(20),
+        recs: Vec::new(),
+    };
+    let be16 = |off: usize| -> u16 {
+        u16::from_be_bytes([
+            data.get(off).copied().unwrap_or(0),
+            data.get(off + 1).copied().unwrap_or(0),
+        ])
+    };
+    let mut off = 24usize;
+    while off < data.len() {
+        let incl_len = rd32(off + 8);
+        let orig_len = rd32(off + 12);
+        let pkt_off = off + 16;
+        if pkt_off.checked_add(incl_len as usize)? > data.len() {
+            return None;
+        }
+        let mut rec = PcapRec {
+            paddr: off as u64,
+            incl_len,
+            orig_len,
+            ether: None,
+            v6: false,
+            ip_src: [0; 16],
+            ip_dst: [0; 16],
+            ip_ver: 0,
+            ip_hdrlen: 0,
+            proto: 0,
+            sport: 0,
+            dport: 0,
+            seq: 0,
+            dataoff: 0,
+            datasz: 0,
+        };
+        if obj.network == 1 {
+            let mut dst = [0u8; 6];
+            let mut src = [0u8; 6];
+            for i in 0..6 {
+                dst[i] = data.get(pkt_off + i).copied().unwrap_or(0);
+                src[i] = data.get(pkt_off + 6 + i).copied().unwrap_or(0);
+            }
+            let etype = be16(pkt_off + 12);
+            rec.ether = Some((dst, src, etype));
+            let ip_off = pkt_off + 14;
+            let rec_end = pkt_off as u64 + incl_len as u64;
+            let transport = |rec: &mut PcapRec, toff: usize, proto: u8, size: u32| {
+                if (toff as u64) >= rec_end {
+                    return;
+                }
+                let size = size.min((rec_end - toff as u64) as u32);
+                match proto {
+                    6 if size >= 20 => {
+                        let hdrlen = ((data.get(toff + 12).copied().unwrap_or(0) >> 4) as u32) * 4;
+                        if hdrlen >= 20 && hdrlen <= size {
+                            rec.proto = 6;
+                            rec.sport = be16(toff);
+                            rec.dport = be16(toff + 2);
+                            rec.seq = u32::from_be_bytes([
+                                data.get(toff + 4).copied().unwrap_or(0),
+                                data.get(toff + 5).copied().unwrap_or(0),
+                                data.get(toff + 6).copied().unwrap_or(0),
+                                data.get(toff + 7).copied().unwrap_or(0),
+                            ]);
+                            rec.dataoff = toff as u64 + hdrlen as u64;
+                            rec.datasz = size - hdrlen;
+                        }
+                    }
+                    17 if size >= 8 => {
+                        let len = be16(toff + 4) as u32;
+                        let len = len.min(size);
+                        if len >= 8 {
+                            rec.proto = 17;
+                            rec.sport = be16(toff);
+                            rec.dport = be16(toff + 2);
+                            rec.dataoff = toff as u64 + 8;
+                            rec.datasz = len - 8;
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            match etype {
+                0x0800 => {
+                    let ver_len = data.get(ip_off).copied().unwrap_or(0);
+                    let tot_len = be16(ip_off + 2) as u32;
+                    let protocol = data.get(ip_off + 9).copied().unwrap_or(0);
+                    rec.ip_ver = (ver_len >> 4) & 0xf;
+                    rec.ip_hdrlen = ((ver_len & 0xf) as u64) * 4;
+                    for i in 0..4 {
+                        rec.ip_src[i] = data.get(ip_off + 12 + i).copied().unwrap_or(0);
+                        rec.ip_dst[i] = data.get(ip_off + 16 + i).copied().unwrap_or(0);
+                    }
+                    let hdrlen = ((ver_len & 0xf) as u32) * 4;
+                    if hdrlen >= 20 && tot_len >= hdrlen {
+                        transport(
+                            &mut rec,
+                            ip_off + hdrlen as usize,
+                            protocol,
+                            tot_len - hdrlen,
+                        );
+                    }
+                }
+                0x86dd => {
+                    rec.v6 = true;
+                    rec.ip_ver = 6;
+                    rec.ip_hdrlen = 40;
+                    let plen = be16(ip_off + 4) as u32;
+                    let nxt = data.get(ip_off + 6).copied().unwrap_or(0);
+                    for i in 0..16 {
+                        rec.ip_src[i] = data.get(ip_off + 8 + i).copied().unwrap_or(0);
+                        rec.ip_dst[i] = data.get(ip_off + 24 + i).copied().unwrap_or(0);
+                    }
+                    transport(&mut rec, ip_off + 40, nxt, plen);
+                }
+                _ => {}
+            }
+        }
+        obj.recs.push(rec);
+        off = pkt_off + incl_len as usize;
+    }
+    Some(obj)
+}
+
+fn ipv6_string(addr: &[u8; 16]) -> String {
+    let words: Vec<u16> = (0..8)
+        .map(|i| u16::from_be_bytes([addr[i * 2], addr[i * 2 + 1]]))
+        .collect();
+    let (mut start, mut maxlen, mut len) = (-1i32, 0i32, 0i32);
+    for (i, w) in words.iter().enumerate() {
+        len = if *w == 0 { len + 1 } else { 0 };
+        if len > maxlen {
+            maxlen = len;
+            start = i as i32 - len + 1;
+        }
+    }
+    if maxlen < 2 {
+        start = -1;
+    }
+    let mut out = String::new();
+    let mut i = 0i32;
+    while i < 8 {
+        if i == start {
+            out.push_str("::");
+            i += maxlen - 1;
+        } else {
+            if i > 0 && i != start + maxlen {
+                out.push(':');
+            }
+            out.push_str(&format!("{:x}", words[i as usize]));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn pcap_symbol(name: String, addr: u64) -> Symbol {
+    Symbol {
+        name,
+        addr,
+        size: 0,
+        kind: SymbolKind::Unknown,
+        bind: SymbolBind::Unknown,
+        is_import: false,
+    }
+}
+
+fn from_pcap(data: &[u8]) -> Option<BinFile> {
+    let obj = parse_pcap(data)?;
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Pcap,
+            arch: Arch::Any,
+            bits: 64,
+            endian: if obj.big_endian {
+                Endian::Big
+            } else {
+                Endian::Little
+            },
+            entry: 0,
+            is_lib: false,
+            thumb: false,
+            machine: obj.network,
+            name: Some(format!(
+                "v{}.{} maxpktlen={} {}",
+                obj.version_major,
+                obj.version_minor,
+                obj.max_pkt_len,
+                pcap_network_string(obj.network)
+            )),
+        }),
+        ..Default::default()
+    };
+    out.symbols.push(pcap_symbol(
+        format!(
+            "tcpdump capture file - version {}.{} ({}, capture length {})",
+            obj.version_major,
+            obj.version_minor,
+            pcap_network_string(obj.network),
+            obj.max_pkt_len
+        ),
+        0,
+    ));
+    if obj.network == 1 {
+        for (n, rec) in obj.recs.iter().enumerate() {
+            out.symbols.push(pcap_symbol(
+                format!(
+                    "{:#x}: Frame {}, {} bytes on wire, {} bytes captured",
+                    rec.paddr,
+                    n + 1,
+                    rec.orig_len,
+                    rec.incl_len
+                ),
+                rec.paddr,
+            ));
+            let Some((dst, src, etype)) = rec.ether else {
+                continue;
+            };
+            let eaddr = rec.paddr + 16;
+            let mac = |m: [u8; 6]| {
+                m.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            };
+            out.symbols.push(pcap_symbol(
+                format!("{eaddr:#x}: Ethernet, Src: {}, Dst: {}", mac(src), mac(dst)),
+                eaddr,
+            ));
+            let iaddr = eaddr + 14;
+            match etype {
+                0x0800 => out.symbols.push(pcap_symbol(
+                    format!(
+                        "{iaddr:#x}: IPV{}, Src: {}.{}.{}.{}, Dst: {}.{}.{}.{}",
+                        rec.ip_ver,
+                        rec.ip_src[0],
+                        rec.ip_src[1],
+                        rec.ip_src[2],
+                        rec.ip_src[3],
+                        rec.ip_dst[0],
+                        rec.ip_dst[1],
+                        rec.ip_dst[2],
+                        rec.ip_dst[3]
+                    ),
+                    iaddr,
+                )),
+                0x86dd => out.symbols.push(pcap_symbol(
+                    format!(
+                        "{iaddr:#x}: IPV6, Src: {}, Dst: {}",
+                        ipv6_string(&rec.ip_src),
+                        ipv6_string(&rec.ip_dst)
+                    ),
+                    iaddr,
+                )),
+                _ => continue,
+            }
+            let tname = match rec.proto {
+                6 => "Transmission Control Protocol",
+                17 => "User Datagram Protocol",
+                _ => continue,
+            };
+            let taddr = iaddr + rec.ip_hdrlen;
+            out.symbols.push(pcap_symbol(
+                format!(
+                    "{taddr:#x}: {tname}, Src Port: {}, Dst port: {}, Len: {}",
+                    rec.sport, rec.dport, rec.datasz
+                ),
+                taddr,
+            ));
+        }
+    }
+    Some(out)
+}
+
+struct PcapStream {
+    id: usize,
+    proto: u8,
+    v6: bool,
+    ip: [[u8; 16]; 2],
+    port: [u16; 2],
+    bytes: [u64; 2],
+    recs: Vec<usize>,
+}
+
+fn pcap_streams(obj: &PcapObj) -> (Vec<PcapStream>, Vec<Option<(usize, usize)>>) {
+    let mut streams: Vec<PcapStream> = Vec::new();
+    let mut assign: Vec<Option<(usize, usize)>> = vec![None; obj.recs.len()];
+    for (ri, rec) in obj.recs.iter().enumerate() {
+        if rec.proto == 0 {
+            continue;
+        }
+        let ep = |dst: bool| -> [u8; 18] {
+            let mut e = [0u8; 18];
+            e[..16].copy_from_slice(if dst { &rec.ip_dst } else { &rec.ip_src });
+            let p = if dst { rec.dport } else { rec.sport };
+            e[16..].copy_from_slice(&p.to_be_bytes());
+            e
+        };
+        let (e0, e1) = (ep(false), ep(true));
+        let lo = usize::from(e0 > e1);
+        let key = (rec.proto, [e0, e1][lo], [e0, e1][1 - lo]);
+        let sid = match streams.iter().position(|s: &PcapStream| {
+            let se = |i: usize| -> [u8; 18] {
+                let mut e = [0u8; 18];
+                e[..16].copy_from_slice(&s.ip[i]);
+                e[16..].copy_from_slice(&s.port[i].to_be_bytes());
+                e
+            };
+            let (s0, s1) = (se(0), se(1));
+            let slo = usize::from(s0 > s1);
+            (s.proto, [s0, s1][slo], [s0, s1][1 - slo]) == key
+        }) {
+            Some(i) => i,
+            None => {
+                streams.push(PcapStream {
+                    id: streams.len(),
+                    proto: rec.proto,
+                    v6: rec.v6,
+                    ip: [rec.ip_src, rec.ip_dst],
+                    port: [rec.sport, rec.dport],
+                    bytes: [0, 0],
+                    recs: Vec::new(),
+                });
+                streams.len() - 1
+            }
+        };
+        let dir =
+            usize::from(rec.ip_src != streams[sid].ip[0] || rec.sport != streams[sid].port[0]);
+        streams[sid].bytes[dir] += rec.datasz as u64;
+        streams[sid].recs.push(ri);
+        assign[ri] = Some((sid, dir));
+    }
+    (streams, assign)
+}
+
+const PCAP_HELP: &str = "Usage: i:[snp]  reconstruct tcp/udp streams\n\
+| i:s         list the streams, '*' marks the selected one\n\
+| i:s <n>     select the stream number <n>\n\
+| i:s.        select the stream of the packet at the current offset\n\
+| i:sp        list the messages (payload offset, direction, size) of the selected stream\n\
+| i:sa        dump the payload sent by the stream initiator (a -> b)\n\
+| i:sb        dump the payload sent by the stream responder (b -> a)\n\
+| i:n         seek to the next message in the stream of the current packet\n\
+| i:p         seek to the previous message in the stream of the current packet";
+
+/// The pcap plugin `cmd` callback (`i:s`/`i:n`/`i:p` family).
+/// Returns the output text and an optional seek target; `None`
+/// mirrors the reference returning NULL (error / unknown subcommand).
+pub fn pcap_command(
+    data: &[u8],
+    cmd: &str,
+    cur: &mut usize,
+    offset: u64,
+) -> Option<(String, Option<u64>)> {
+    let obj = parse_pcap(data)?;
+    let (streams, assign) = pcap_streams(&obj);
+    let stream_line = |s: &PcapStream, cur: usize| -> String {
+        let ep = |i: usize| -> String {
+            if s.v6 {
+                format!("[{}]:{}", ipv6_string(&s.ip[i]), s.port[i])
+            } else {
+                format!(
+                    "{}.{}.{}.{}:{}",
+                    s.ip[i][0], s.ip[i][1], s.ip[i][2], s.ip[i][3], s.port[i]
+                )
+            }
+        };
+        format!(
+            "{} {} {} {} -> {} pkts={} a={} b={}",
+            if s.id == cur { '*' } else { ' ' },
+            s.id,
+            if s.proto == 6 { "tcp" } else { "udp" },
+            ep(0),
+            ep(1),
+            s.recs.len(),
+            s.bytes[0],
+            s.bytes[1]
+        )
+    };
+    let rec_at = |addr: u64| -> Option<usize> {
+        obj.recs
+            .iter()
+            .position(|r| addr >= r.paddr && addr < r.paddr + 16 + r.incl_len as u64)
+    };
+    let mut chars = cmd.chars();
+    match chars.next() {
+        Some('n') | Some('p') => {
+            let next = cmd.starts_with('n');
+            let mut addr = offset;
+            let mut sid = *cur;
+            if let Some(ri) = rec_at(addr) {
+                addr = obj.recs[ri].paddr;
+                if let Some((s, _)) = assign[ri] {
+                    sid = s;
+                }
+            }
+            let Some(s) = streams.get(sid) else {
+                return Some(("WARN: No stream at the current offset".to_string(), None));
+            };
+            let mut hit: Option<usize> = None;
+            for &ri in &s.recs {
+                let rec = &obj.recs[ri];
+                if rec.datasz == 0 {
+                    continue;
+                }
+                if rec.paddr > addr {
+                    if next {
+                        hit = Some(ri);
+                    }
+                    break;
+                }
+                if rec.paddr < addr {
+                    hit = Some(ri);
+                }
+            }
+            // No hit: reference warns and returns empty success.
+            let warn = if hit.is_none() {
+                format!(
+                    "WARN: No {} message in stream {}",
+                    if next { "next" } else { "previous" },
+                    sid
+                )
+            } else {
+                String::new()
+            };
+            Some((warn, hit.map(|ri| obj.recs[ri].dataoff)))
+        }
+        Some('s') => {
+            let rest = &cmd[1..];
+            if !rest.starts_with(' ') && streams.get(*cur).is_none() {
+                return None;
+            }
+            match rest {
+                "" => Some((
+                    streams
+                        .iter()
+                        .map(|s| stream_line(s, *cur))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    None,
+                )),
+                "." => {
+                    let ri = rec_at(offset)?;
+                    let (sid, _) = assign[ri]?;
+                    *cur = sid;
+                    Some((stream_line(&streams[sid], *cur), None))
+                }
+                "p" => {
+                    let s = &streams[*cur];
+                    let lines: Vec<String> = s
+                        .recs
+                        .iter()
+                        .filter(|&&ri| obj.recs[ri].datasz > 0)
+                        .map(|&ri| {
+                            let rec = &obj.recs[ri];
+                            let dir = assign[ri].map(|(_, d)| d).unwrap_or(0);
+                            format!(
+                                "0x{:08x} {} {}",
+                                rec.dataoff,
+                                if dir != 0 { '<' } else { '>' },
+                                rec.datasz
+                            )
+                        })
+                        .collect();
+                    Some((lines.join("\n"), None))
+                }
+                "a" | "b" => {
+                    let dir = usize::from(rest == "b");
+                    let s = &streams[*cur];
+                    let mut buf: Vec<u8> = Vec::new();
+                    let (mut next_seq, mut first) = (0u32, true);
+                    for &ri in &s.recs {
+                        let rec = &obj.recs[ri];
+                        if assign[ri].map(|(_, d)| d) != Some(dir) || rec.datasz == 0 {
+                            continue;
+                        }
+                        let (mut off, mut sz) = (rec.dataoff as usize, rec.datasz as usize);
+                        if s.proto == 6 {
+                            if first {
+                                next_seq = rec.seq;
+                                first = false;
+                            }
+                            let delta = rec.seq.wrapping_sub(next_seq) as i32;
+                            if delta < 0 {
+                                if (-(delta as i64)) as usize >= sz {
+                                    continue;
+                                }
+                                off = (off as i64 - delta as i64) as usize;
+                                sz = (sz as i64 + delta as i64) as usize;
+                            }
+                            if rec.seq.wrapping_add(rec.datasz).wrapping_sub(next_seq) as i32 > 0 {
+                                next_seq = rec.seq.wrapping_add(rec.datasz);
+                            }
+                        }
+                        if let Some(slice) = data.get(off..off + sz) {
+                            buf.extend_from_slice(slice);
+                        }
+                    }
+                    Some((String::from_utf8_lossy(&buf).into_owned(), None))
+                }
+                _ if rest.starts_with(' ') => {
+                    let id: usize = rest.trim().parse().ok()?;
+                    let s = streams.get(id)?;
+                    *cur = id;
+                    Some((stream_line(s, *cur), None))
+                }
+                _ => Some((PCAP_HELP.to_string(), None)),
+            }
+        }
+        None | Some('?') => Some((PCAP_HELP.to_string(), None)),
+        _ => None,
     }
 }
 
@@ -236,6 +1062,10 @@ fn fill_entries(bin: &mut BinFile) {
             | BinFormat::Elf64
             // PRJ has no entries callback in the reference.
             | BinFormat::Prj
+            // DIS entries are explicit (empty when entry_pc is
+            // out of range); PCAP has no entries callback.
+            | BinFormat::Dis
+            | BinFormat::Pcap
     ) {
         return;
     }
@@ -284,6 +1114,20 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // the 8-byte header the reference check reads (bin_prj.c).
     if data.len() >= 8 && data.starts_with(b"RPRJ") {
         return Ok(vec![from_prj()]);
+    }
+    // Inferno Dis bytecode: OP-encoded XMAGIC/SMAGIC, size > 12.
+    // A magic match that fails to load falls through, as in the
+    // reference plugin check/load split.
+    if is_dis(data)
+        && let Some(f) = from_dis(data)
+    {
+        return Ok(vec![f]);
+    }
+    // Packet capture: pcap magic (either endian, usec/nsec).
+    if is_pcap(data)
+        && let Some(f) = from_pcap(data)
+    {
+        return Ok(vec![f]);
     }
     if data.starts_with(b"VZ") {
         return Ok(vec![from_te(data)?]);
@@ -13341,6 +14185,79 @@ mod tests {
             parse(b"RPRJ\x01").ok().and_then(|b| b.format()),
             Some(BinFormat::Prj)
         );
+    }
+
+    #[test]
+    fn dis_and_pcap() {
+        fn unhex(h: &str) -> Vec<u8> {
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let dis = unhex("c00c80300010020801010100003f003f010401016d6f6400000112345678666e00");
+        let bin = parse(&dis).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Dis));
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!((info.arch, info.bits), (Arch::Dis, 32));
+        let secs: Vec<_> = bin
+            .sections
+            .iter()
+            .map(|s| (s.name.as_str(), s.paddr, s.size))
+            .collect();
+        assert_eq!(
+            secs,
+            [
+                ("code", 12, 4),
+                ("types", 16, 4),
+                ("data", 20, 8),
+                ("link", 32, 9)
+            ]
+        );
+        assert_eq!(bin.entries[0].paddr, 14);
+        // Signed (SMAGIC) variant shifts everything by the signature.
+        let signed =
+            unhex("c00e1722036162630010020801010100003f003f010401016d6f6400000112345678666e00");
+        let bin = parse(&signed).unwrap();
+        assert_eq!(bin.sections[0].paddr, 16);
+        assert_eq!(bin.entries[0].paddr, 18);
+        // Bad opcode / truncated pcap record fail the load.
+        let mut bad = dis.clone();
+        bad[12] = 200;
+        assert_ne!(
+            parse(&bad).ok().and_then(|b| b.format()),
+            Some(BinFormat::Dis)
+        );
+        let pcap = unhex(
+            "d4c3b2a1020004000000000000000000000004000100000000f153657b0000002f0000002f00000000112233445566778899aabb08004500002100010000401100000a0000010a00000204d20035000d000068656c6c6f01f153657b0000003b0000003b00000000112233445566778899aabb08004500002d00020000400600000a0000020a00000100503039000003e8000000005018200000000000474554202f02f153657b000000400000004000000000112233445566778899aabb86dd60000000000a11400000000000000000000000000000000120010db800000000000000000000000114e914e9000a00006869",
+        );
+        let bin = parse(&pcap).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Pcap));
+        assert!(bin.sections.is_empty() && bin.entries.is_empty());
+        assert_eq!(bin.symbols.len(), 13);
+        assert!(bin.symbols[1].name.contains("Frame 1, 47 bytes"));
+        assert!(bin.symbols[12].name.contains("User Datagram Protocol"));
+        let mut cur = 0;
+        let (out, _) = pcap_command(&pcap, "s", &mut cur, 0).unwrap();
+        assert!(
+            out.contains("* 0 udp 10.0.0.1:1234 -> 10.0.0.2:53 pkts=1 a=5 b=0"),
+            "{out}"
+        );
+        let (out, _) = pcap_command(&pcap, "sa", &mut cur, 0).unwrap();
+        assert_eq!(out, "hello");
+        let (out, _) = pcap_command(&pcap, "s 1", &mut cur, 0).unwrap();
+        assert!(out.starts_with("* 1 tcp"), "{out}");
+        let (out, seek) = pcap_command(&pcap, "n", &mut cur, 0).unwrap();
+        assert_eq!(out, "");
+        assert_eq!(seek, Some(0x57 + 16 + 14 + 20 + 20));
+        // Big-endian nsec, non-Ethernet: header symbol only.
+        let be = unhex(
+            "a1b23c4d0002000400000000000000000000ffff000000650000000100000002000000040000000461626364",
+        );
+        let bin = parse(&be).unwrap();
+        assert_eq!(bin.info.as_ref().unwrap().endian, Endian::Big);
+        assert_eq!(bin.symbols.len(), 1);
+        assert!(bin.symbols[0].name.contains("raw IP"));
     }
 
     fn elf64_minimal() -> Vec<u8> {

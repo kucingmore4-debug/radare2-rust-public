@@ -65,6 +65,8 @@ pub enum BinFormat {
     XnuKernelcache,
     Prg,
     Prj,
+    Dis,
+    Pcap,
     Null,
 }
 
@@ -132,6 +134,8 @@ impl BinFormat {
             BinFormat::XnuKernelcache => "kernelcache",
             BinFormat::Prg => "prg",
             BinFormat::Prj => "prj",
+            BinFormat::Dis => "dis",
+            BinFormat::Pcap => "pcap",
             BinFormat::Null => "null",
         }
     }
@@ -143,6 +147,7 @@ impl BinFormat {
             BinFormat::Msx => 8,
             BinFormat::Avr => 8,
             BinFormat::Prg => 8,
+            BinFormat::Dis => 32,
             BinFormat::Bios => 16,
             BinFormat::Sfc => 16,
             BinFormat::Tic => 16,
@@ -218,6 +223,7 @@ pub enum Arch {
     Wasm,
     Dalvik,
     Java,
+    Dis,
     Any,
     Unknown(u32),
 }
@@ -252,6 +258,7 @@ impl Arch {
             Arch::Wasm => "wasm".into(),
             Arch::Dalvik => "dalvik".into(),
             Arch::Java => "java".into(),
+            Arch::Dis => "dis".into(),
             Arch::Any => "any".into(),
             Arch::Unknown(v) => format!("unknown({v:#x})"),
         }

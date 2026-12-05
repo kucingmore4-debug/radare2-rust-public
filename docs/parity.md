@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-314 / 558 done.
+316 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 69 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 71 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -183,7 +183,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] demangle_rust
 - [ ] demangle_swift
 - [x] dex (round 22; header + id tables with reference clamping, class-data walk for field/method symbols, imports for unclaimed methods, onCreate/main entries, table strings; diff_probe.py 42/42 across game/minimal/nocode.dex; reference bintype is "class" (rclass), ours "dex")
-- [ ] dis
+- [x] dis (round 51; OP-encoded XMAGIC/SMAGIC header, code/types/data/link sections, entry_pc entry, malformed instr/type/link fails load; diff_probe.py 48/48 with pcap)
 - [x] dmp64
 - [x] dol
 - [x] dyldcache (round 22; subcache header walk, maps, images -> Mach-O sub-binaries with indexed section names, LC_SYMTAB + local symbols, single entry, baddr 0x180000000; diff_probe_dyldcache.py 14/14 vs reference dsc://; reference bintype is "ios" (rclass), ours "dyldcache"; export-trie/function-starts symbols, ObjC classes and -A sub-binary list not ported)
@@ -219,7 +219,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] off
 - [x] omf (round 20; THEADR/LHEADR + LNAMES/SEGDEF/PUBDEF/LEDATA, 16/32-bit, _start entry; diff_probe.py 20/20 across game.omf/game2.omf)
 - [x] p9
-- [ ] pcap
+- [x] pcap (round 51; LE/BE usec/nsec magics, frame/ethernet/IPv4/IPv6/TCP/UDP symbols, truncated record fails load, `i:s/i:sp/i:sa/i:sb/i:n/i:p` stream commands; diff_probe.py 48/48; reference bintype is "v2.4" (rclass), ours "pcap")
 - [ ] pdb
 - [x] pdp11 (round 18; a.out 0407, two text sections, entry 0x10; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] pe
