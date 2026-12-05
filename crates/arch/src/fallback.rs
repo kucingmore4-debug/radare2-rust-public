@@ -53,6 +53,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Dalvik => decode_dalvik(bytes, base),
         Arch::Stm8 => decode_stm8(bytes, base),
         Arch::H8300 => decode_h8300(bytes, base),
+        Arch::Avr => decode_avr(bytes, base),
+        Arch::BpfMr => decode_bpf_mr(bytes, base),
+        Arch::DalvikNs => decode_dalvik_ns(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -15297,6 +15300,901 @@ fn decode_h8300(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(split_insn(base, bytes, size, text))
 }
 
+// ---- avr / bpf.mr / dalvik.ns (round 42) ----
+// avr: libr/arch/p/avr/{avr_instructionset.c,avr_disasm.c,format.c,
+// disasm.c} port. Table order matters (simplified forms first,
+// .word last); .word and truncated long forms print invalid, the
+// latter advancing one byte like the reference rasm2 loop.
+// Operand type codes follow enum AVR_Operand_Types.
+const AVR_OPS: &[(&str, u16, u8, [u16; 2], [u8; 2])] = &[
+    ("break", 0x9598, 0, [0x0000, 0x0000], [0, 0]),
+    ("clc", 0x9488, 0, [0x0000, 0x0000], [0, 0]),
+    ("clh", 0x94d8, 0, [0x0000, 0x0000], [0, 0]),
+    ("cli", 0x94f8, 0, [0x0000, 0x0000], [0, 0]),
+    ("cln", 0x94a8, 0, [0x0000, 0x0000], [0, 0]),
+    ("cls", 0x94c8, 0, [0x0000, 0x0000], [0, 0]),
+    ("clt", 0x94e8, 0, [0x0000, 0x0000], [0, 0]),
+    ("clv", 0x94b8, 0, [0x0000, 0x0000], [0, 0]),
+    ("clz", 0x9498, 0, [0x0000, 0x0000], [0, 0]),
+    ("eicall", 0x9519, 0, [0x0000, 0x0000], [0, 0]),
+    ("eijmp", 0x9419, 0, [0x0000, 0x0000], [0, 0]),
+    ("elpm", 0x95d8, 0, [0x0000, 0x0000], [0, 0]),
+    ("icall", 0x9509, 0, [0x0000, 0x0000], [0, 0]),
+    ("ijmp", 0x9409, 0, [0x0000, 0x0000], [0, 0]),
+    ("lpm", 0x95c8, 0, [0x0000, 0x0000], [0, 0]),
+    ("nop", 0x0000, 0, [0x0000, 0x0000], [0, 0]),
+    ("ret", 0x9508, 0, [0x0000, 0x0000], [0, 0]),
+    ("reti", 0x9518, 0, [0x0000, 0x0000], [0, 0]),
+    ("sec", 0x9408, 0, [0x0000, 0x0000], [0, 0]),
+    ("seh", 0x9458, 0, [0x0000, 0x0000], [0, 0]),
+    ("sei", 0x9478, 0, [0x0000, 0x0000], [0, 0]),
+    ("sen", 0x9428, 0, [0x0000, 0x0000], [0, 0]),
+    ("ses", 0x9448, 0, [0x0000, 0x0000], [0, 0]),
+    ("set", 0x9468, 0, [0x0000, 0x0000], [0, 0]),
+    ("sev", 0x9438, 0, [0x0000, 0x0000], [0, 0]),
+    ("sez", 0x9418, 0, [0x0000, 0x0000], [0, 0]),
+    ("sleep", 0x9588, 0, [0x0000, 0x0000], [0, 0]),
+    ("spm", 0x95e8, 0, [0x0000, 0x0000], [0, 0]),
+    ("spm", 0x95f8, 1, [0x0000, 0x0000], [23, 0]),
+    ("wdr", 0x95a8, 0, [0x0000, 0x0000], [0, 0]),
+    ("des", 0x940b, 1, [0x00f0, 0x0000], [11, 0]),
+    ("asr", 0x9405, 1, [0x01f0, 0x0000], [2, 0]),
+    ("bclr", 0x9488, 1, [0x0070, 0x0000], [13, 0]),
+    ("brcc", 0xf400, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brcs", 0xf000, 1, [0x03f8, 0x0000], [6, 0]),
+    ("breq", 0xf001, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brge", 0xf404, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brhc", 0xf405, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brhs", 0xf005, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brid", 0xf407, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brie", 0xf007, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brlo", 0xf000, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brlt", 0xf004, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brmi", 0xf002, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brne", 0xf401, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brpl", 0xf402, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brsh", 0xf400, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brtc", 0xf406, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brts", 0xf006, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brvc", 0xf403, 1, [0x03f8, 0x0000], [6, 0]),
+    ("brvs", 0xf003, 1, [0x03f8, 0x0000], [6, 0]),
+    ("bset", 0x9408, 1, [0x0070, 0x0000], [13, 0]),
+    ("call", 0x940e, 1, [0x01f1, 0x0000], [8, 0]),
+    ("clr", 0x2400, 1, [0x01f0, 0x020f], [2, 1]),
+    ("com", 0x9400, 1, [0x01f0, 0x0000], [2, 0]),
+    ("dec", 0x940a, 1, [0x01f0, 0x0000], [2, 0]),
+    ("inc", 0x9403, 1, [0x01f0, 0x0000], [2, 0]),
+    ("jmp", 0x940c, 1, [0x01f1, 0x0000], [8, 0]),
+    ("lpm", 0x9004, 2, [0x01f0, 0x0000], [2, 22]),
+    ("lpm", 0x9005, 2, [0x01f0, 0x0000], [2, 23]),
+    ("lsl", 0x0c00, 1, [0x01f0, 0x020f], [2, 1]),
+    ("lsr", 0x9406, 1, [0x01f0, 0x0000], [2, 0]),
+    ("neg", 0x9401, 1, [0x01f0, 0x0000], [2, 0]),
+    ("pop", 0x900f, 1, [0x01f0, 0x0000], [2, 0]),
+    ("xch", 0x9204, 2, [0x0000, 0x01f0], [22, 2]),
+    ("las", 0x9205, 2, [0x0000, 0x01f0], [22, 2]),
+    ("lac", 0x9206, 2, [0x0000, 0x01f0], [22, 2]),
+    ("lat", 0x9207, 2, [0x0000, 0x01f0], [22, 2]),
+    ("push", 0x920f, 1, [0x01f0, 0x0000], [2, 0]),
+    ("rcall", 0xd000, 1, [0x0fff, 0x0000], [7, 0]),
+    ("rjmp", 0xc000, 1, [0x0fff, 0x0000], [7, 0]),
+    ("rol", 0x1c00, 1, [0x01f0, 0x020f], [2, 1]),
+    ("ror", 0x9407, 1, [0x01f0, 0x0000], [2, 0]),
+    ("ser", 0xef0f, 1, [0x00f0, 0x0000], [3, 0]),
+    ("swap", 0x9402, 1, [0x01f0, 0x0000], [2, 0]),
+    ("tst", 0x2000, 1, [0x01f0, 0x020f], [2, 1]),
+    ("adc", 0x1c00, 2, [0x01f0, 0x020f], [2, 2]),
+    ("add", 0x0c00, 2, [0x01f0, 0x020f], [2, 2]),
+    ("adiw", 0x9600, 2, [0x0030, 0x00cf], [5, 10]),
+    ("and", 0x2000, 2, [0x01f0, 0x020f], [2, 2]),
+    ("andi", 0x7000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("bld", 0xf800, 2, [0x01f0, 0x0007], [2, 13]),
+    ("brbc", 0xf400, 2, [0x0007, 0x03f8], [13, 6]),
+    ("brbs", 0xf000, 2, [0x0007, 0x03f8], [13, 6]),
+    ("bst", 0xfa00, 2, [0x01f0, 0x0007], [2, 13]),
+    ("cbi", 0x9800, 2, [0x00f8, 0x0007], [9, 13]),
+    ("cbr", 0x7000, 2, [0x00f0, 0x0f0f], [3, 12]),
+    ("cp", 0x1400, 2, [0x01f0, 0x020f], [2, 2]),
+    ("cpc", 0x0400, 2, [0x01f0, 0x020f], [2, 2]),
+    ("cpi", 0x3000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("cpse", 0x1000, 2, [0x01f0, 0x020f], [2, 2]),
+    ("elpm", 0x9006, 2, [0x01f0, 0x0000], [2, 22]),
+    ("elpm", 0x9007, 2, [0x01f0, 0x0000], [2, 23]),
+    ("eor", 0x2400, 2, [0x01f0, 0x020f], [2, 2]),
+    ("fmul", 0x0308, 2, [0x0070, 0x0007], [3, 3]),
+    ("fmuls", 0x0380, 2, [0x0070, 0x0007], [3, 3]),
+    ("fmulsu", 0x0388, 2, [0x0070, 0x0007], [3, 3]),
+    ("in", 0xb000, 2, [0x01f0, 0x060f], [2, 9]),
+    ("ld", 0x900c, 2, [0x01f0, 0x0000], [2, 15]),
+    ("ld", 0x900d, 2, [0x01f0, 0x0000], [2, 16]),
+    ("ld", 0x900e, 2, [0x01f0, 0x0000], [2, 17]),
+    ("ld", 0x8008, 2, [0x01f0, 0x0000], [2, 18]),
+    ("ld", 0x9009, 2, [0x01f0, 0x0000], [2, 19]),
+    ("ld", 0x900a, 2, [0x01f0, 0x0000], [2, 20]),
+    ("ld", 0x8000, 2, [0x01f0, 0x0000], [2, 22]),
+    ("ld", 0x9001, 2, [0x01f0, 0x0000], [2, 23]),
+    ("ld", 0x9002, 2, [0x01f0, 0x0000], [2, 24]),
+    ("ldd", 0x8008, 2, [0x01f0, 0x2c07], [2, 21]),
+    ("ldd", 0x8000, 2, [0x01f0, 0x2c07], [2, 25]),
+    ("ldi", 0xe000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("std", 0x8208, 2, [0x2c07, 0x01f0], [21, 2]),
+    ("std", 0x8200, 2, [0x2c07, 0x01f0], [25, 2]),
+    ("lds", 0x9000, 2, [0x01f0, 0x0000], [2, 8]),
+    ("lds", 0xA000, 2, [0x00f0, 0x070f], [3, 10]),
+    ("mov", 0x2c00, 2, [0x01f0, 0x020f], [2, 2]),
+    ("movw", 0x0100, 2, [0x00f0, 0x000f], [4, 4]),
+    ("mul", 0x9c00, 2, [0x01f0, 0x020f], [2, 2]),
+    ("muls", 0x0200, 2, [0x00f0, 0x000f], [3, 3]),
+    ("mulsu", 0x0300, 2, [0x0070, 0x0007], [3, 3]),
+    ("or", 0x2800, 2, [0x01f0, 0x020f], [2, 2]),
+    ("ori", 0x6000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("out", 0xb800, 2, [0x060f, 0x01f0], [9, 2]),
+    ("sbc", 0x0800, 2, [0x01f0, 0x020f], [2, 2]),
+    ("sbci", 0x4000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("sbi", 0x9a00, 2, [0x00f8, 0x0007], [9, 13]),
+    ("sbic", 0x9900, 2, [0x00f8, 0x0007], [9, 13]),
+    ("sbis", 0x9b00, 2, [0x00f8, 0x0007], [9, 13]),
+    ("sbiw", 0x9700, 2, [0x0030, 0x00cf], [5, 10]),
+    ("sbr", 0x6000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    ("sbrc", 0xfc00, 2, [0x01f0, 0x0007], [2, 13]),
+    ("sbrs", 0xfe00, 2, [0x01f0, 0x0007], [2, 13]),
+    ("st", 0x920c, 2, [0x0000, 0x01f0], [15, 2]),
+    ("st", 0x920d, 2, [0x0000, 0x01f0], [16, 2]),
+    ("st", 0x920e, 2, [0x0000, 0x01f0], [17, 2]),
+    ("st", 0x8208, 2, [0x0000, 0x01f0], [18, 2]),
+    ("st", 0x9209, 2, [0x0000, 0x01f0], [19, 2]),
+    ("st", 0x920a, 2, [0x0000, 0x01f0], [20, 2]),
+    ("st", 0x8200, 2, [0x0000, 0x01f0], [22, 2]),
+    ("st", 0x9201, 2, [0x0000, 0x01f0], [23, 2]),
+    ("st", 0x9202, 2, [0x0000, 0x01f0], [24, 2]),
+    ("sts", 0x9200, 2, [0x0000, 0x01f0], [8, 2]),
+    ("sts", 0xA800, 2, [0x070f, 0x00f0], [10, 3]),
+    ("sub", 0x1800, 2, [0x01f0, 0x020f], [2, 2]),
+    ("subi", 0x5000, 2, [0x00f0, 0x0f0f], [3, 10]),
+    (".word", 0x0000, 1, [0xFFFF, 0x0000], [14, 0]),
+];
+fn avr_extract(data: u16, mask: u16) -> i32 {
+    let mut result = 0u16;
+    let mut j = 0;
+    for i in 0..16 {
+        if mask & (1 << i) != 0 {
+            if data & (1 << i) != 0 {
+                result |= 1 << j;
+            }
+            j += 1;
+        }
+    }
+    result as i32
+}
+fn decode_avr(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let mut found = None;
+    for (idx, (name, mask, nops, omasks, otypes)) in AVR_OPS.iter().enumerate() {
+        let mut search = opcode;
+        let mut ghost_ok = true;
+        for i in 0..2 {
+            if otypes[i] == 1 {
+                let first = avr_extract(opcode, omasks[0]);
+                if avr_extract(opcode, omasks[i]) != first {
+                    ghost_ok = false;
+                }
+            }
+            search &= !omasks[i];
+        }
+        if ghost_ok && search == *mask {
+            found = Some(idx);
+            let _ = name;
+            let _ = nops;
+            break;
+        }
+    }
+    let idx = found.unwrap_or(AVR_OPS.len() - 1);
+    let (name, _, nops, omasks, otypes) = AVR_OPS[idx];
+    if name.starts_with('.') {
+        return Ok(invalid_insn(base, bytes, 2));
+    }
+    let mut operands = [0i32; 2];
+    let mut long_addr: u32 = 0;
+    let mut is_long = false;
+    for i in 0..nops as usize {
+        operands[i] = avr_extract(opcode, omasks[i]);
+        if otypes[i] == 8 {
+            is_long = true;
+            long_addr = (operands[i] as u32) << 16;
+        }
+        match otypes[i] {
+            6 => {
+                operands[i] <<= 1;
+                if operands[i] & 0x80 != 0 {
+                    operands[i] = -((!operands[i] + 1) & 0x7f) + 2;
+                } else {
+                    operands[i] += 2;
+                }
+            }
+            7 => {
+                operands[i] <<= 1;
+                if operands[i] & 0x1000 != 0 {
+                    operands[i] = -((!operands[i]) & 0xfff) + 1;
+                } else {
+                    operands[i] += 2;
+                }
+            }
+            3 => operands[i] += 16,
+            4 => operands[i] *= 2,
+            5 => operands[i] = 24 + operands[i] * 2,
+            12 => operands[i] = !operands[i] & 0xff,
+            _ => {}
+        }
+    }
+    let size = if is_long {
+        if bytes.len() < 4 {
+            return Ok(invalid_insn(base, bytes, 1));
+        }
+        long_addr |= u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+        if name == "call" || name == "jmp" {
+            long_addr = long_addr.wrapping_mul(2);
+        }
+        4
+    } else {
+        2
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for i in 0..nops as usize {
+        let op = operands[i];
+        parts.push(match otypes[i] {
+            0 | 1 => String::new(),
+            2 | 3 | 4 | 5 => format!("r{op}"),
+            10 | 12 => format!("0x{op:02x}"),
+            13 => format!("{op}"),
+            6 | 7 => format!("0x{:x}", (base as u32).wrapping_add(op as u32)),
+            8 => format!("0x{long_addr:x}"),
+            9 => match op {
+                0x3d => "spl".to_string(),
+                0x3e => "sph".to_string(),
+                0x3f => "sreg".to_string(),
+                _ => format!("0x{op:x}"),
+            },
+            11 => format!("0x{op:02x}"),
+            14 => format!("0x{op:x}"),
+            15 => "x".to_string(),
+            16 => "x+".to_string(),
+            17 => "-x".to_string(),
+            18 => "y".to_string(),
+            19 => "y+".to_string(),
+            20 => "-y".to_string(),
+            21 => format!("y+{op}"),
+            22 => "z".to_string(),
+            23 => "z+".to_string(),
+            24 => "-z".to_string(),
+            25 => format!("z+{op}"),
+            _ => String::new(),
+        });
+    }
+    let text = if parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {}", parts.join(", "))
+    };
+    Ok(split_insn(base, bytes, size, text))
+}
+
+// bpf.mr: libr/arch/p/bpf/plugin.c port. rasm2 defaults to 64
+// bits, so the extended (eBPF) decoder runs first and classic
+// BPF is the fallback, exactly as disassemble(extended=true).
+fn decode_bpf_mr(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 8 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    if let Some((text, size)) = bpf_mr_ebpf(bytes) {
+        return Ok(split_insn(base, bytes, size, text));
+    }
+    let code = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let (jt, jf) = (bytes[2] as u64, bytes[3] as u64);
+    let k = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let hashx = |v: u32| {
+        if v == 0 {
+            "0".to_string()
+        } else {
+            format!("0x{v:x}")
+        }
+    };
+    let (op, val): (&str, String) = match code {
+        0x06 => ("ret", hashx(k)),
+        0x16 => ("ret", "a".into()),
+        0x0e => ("ret", "x".into()),
+        0x07 => ("tax", String::new()),
+        0x87 => ("txa", String::new()),
+        0x02 => ("st", format!("M[{}]", k as i32)),
+        0x03 => ("stx", format!("M[{}]", k as i32)),
+        0x20 => ("ld", format!("[{}]", k as i32)),
+        0x28 => ("ldh", format!("[{}]", k as i32)),
+        0x30 => ("ldb", format!("[{}]", k as i32)),
+        0x80 => ("ld", "len".into()),
+        0x40 => ("ld", format!("[x{:+}]", k as i32)),
+        0x48 => ("ldh", format!("[x{:+}]", k as i32)),
+        0x50 => ("ldb", format!("[x{:+}]", k as i32)),
+        0x00 => ("ld", hashx(k)),
+        0x01 => ("ldx", hashx(k)),
+        0x81 => ("ldx", "len".into()),
+        0x21 => ("ldx", format!("[{}]", k as i32)),
+        0xb1 => ("ldxb", format!("4*([{}]&0xf)", k as i32)),
+        0x60 => ("ld", format!("M[{}]", k as i32)),
+        0x61 => ("ldx", format!("M[{}]", k as i32)),
+        0x05 => (
+            "ja",
+            format!(
+                "{}",
+                (base as u32)
+                    .wrapping_add(8)
+                    .wrapping_add(k.wrapping_mul(8)) as i32
+            ),
+        ),
+        0x2d => ("jgt", "x".into()),
+        0x25 => ("jgt", hashx(k)),
+        0x3d => ("jge", "x".into()),
+        0x35 => ("jge", hashx(k)),
+        0x1d => ("jeq", "x".into()),
+        0x15 => ("jeq", hashx(k)),
+        0x4d => ("jset", "x".into()),
+        0x45 => ("jset", hashx(k)),
+        0x84 => ("neg", String::new()),
+        0x6c => ("lsh", "x".into()),
+        0x64 => ("lsh", format!("{}", k as i32)),
+        0x7c => ("rsh", "x".into()),
+        0x74 => ("rsh", format!("{}", k as i32)),
+        0x0c => ("add", "x".into()),
+        0x04 => ("add", format!("{}", k as i32)),
+        0x1c => ("sub", "x".into()),
+        0x14 => ("sub", format!("{}", k as i32)),
+        0x2c => ("mul", "x".into()),
+        0x24 => ("mul", format!("{}", k as i32)),
+        0x3c => ("div", "x".into()),
+        0x34 => ("div", format!("{}", k as i32)),
+        0x9c => ("mod", "x".into()),
+        0x94 => ("mod", format!("{}", k as i32)),
+        0x5c => ("and", "x".into()),
+        0x54 => ("and", hashx(k)),
+        0x4c => ("or", "x".into()),
+        0x44 => ("or", hashx(k)),
+        0xac => ("xor", "x".into()),
+        0xa4 => ("xor", hashx(k)),
+        _ => ("invalid", hashx(code as u32)),
+    };
+    let text = if code & 0x07 == 0x05 && code & 0xf0 != 0 {
+        format!(
+            "{op} {val}, 0x{:08x}, 0x{:08x}",
+            base.wrapping_add(8 + jt * 8),
+            base.wrapping_add(8 + jf * 8)
+        )
+    } else if val.is_empty() {
+        format!("{op} ")
+    } else {
+        format!("{op} {val}")
+    };
+    Ok(split_insn(base, bytes, 8, text))
+}
+fn bpf_mr_ebpf(bytes: &[u8]) -> Option<(String, usize)> {
+    let opcode = bytes[0];
+    let dst = bytes[1] & 0x0f;
+    let src = bytes[1] >> 4;
+    let off = i16::from_le_bytes([bytes[2], bytes[3]]);
+    let imm = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let offbuf = if off >= 0 {
+        format!("+0x{off:x}")
+    } else {
+        format!("-0x{:x}", -(off as i32))
+    };
+    let reg = opcode & 0x08 != 0;
+    let text = match opcode {
+        0x18 => {
+            if bytes.len() < 16 {
+                return None;
+            }
+            let imm64 = ((u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as u64)
+                << 32)
+                | imm as u64;
+            return Some((format!("lddw r{dst}, 0x{imm64:x}"), 16));
+        }
+        0x20 => format!("ldw [0x{imm:x}]"),
+        0x28 => format!("ldh [0x{imm:x}]"),
+        0x30 => format!("ldb [0x{imm:x}]"),
+        0x40 | 0x48 | 0x50 => {
+            let n = match opcode {
+                0x40 => "ldw",
+                0x48 => "ldh",
+                _ => "ldb",
+            };
+            if imm != 0 {
+                format!("{n} [r{src}+0x{imm:x}]")
+            } else {
+                format!("{n} [r{src}]")
+            }
+        }
+        0x61 | 0x69 | 0x71 | 0x79 => {
+            let n = match opcode {
+                0x61 => "ldxw",
+                0x69 => "ldxh",
+                0x71 => "ldxb",
+                _ => "ldxdw",
+            };
+            if off != 0 {
+                format!("{n} r{dst}, [r{src}{offbuf}]")
+            } else {
+                format!("{n} r{dst}, [r{src}]")
+            }
+        }
+        0x63 | 0x6b | 0x73 | 0x7b | 0xc3 | 0xdb => {
+            let n = match opcode {
+                0x63 => "stxw",
+                0x6b => "stxh",
+                0x73 => "stxb",
+                0x7b => "stxdw",
+                0xc3 => "xaddw",
+                _ => "xadddw",
+            };
+            if off != 0 {
+                format!("{n} [r{dst}{offbuf}], r{src}")
+            } else {
+                format!("{n} [r{dst}], r{src}")
+            }
+        }
+        0x62 | 0x6a | 0x72 | 0x7a => {
+            let n = match opcode {
+                0x62 => "stw",
+                0x6a => "sth",
+                0x72 => "stb",
+                _ => "stdw",
+            };
+            if off != 0 {
+                format!("{n} [r{dst}{offbuf}], 0x{imm:x}")
+            } else {
+                format!("{n} [r{dst}], 0x{imm:x}")
+            }
+        }
+        0x05 => format!("jmp {offbuf}"),
+        0x85 => format!("call 0x{imm:x}"),
+        0x95 => "exit".to_string(),
+        0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0x45 | 0x4d | 0x55 | 0x5d | 0x65 | 0x6d
+        | 0x75 | 0x7d | 0xa5 | 0xad | 0xb5 | 0xbd | 0xc5 | 0xcd | 0xd5 | 0xdd => {
+            let n = match opcode & 0xf7 {
+                0x15 => "jeq",
+                0x25 => "jgt",
+                0x35 => "jge",
+                0x45 => "jset",
+                0x55 => "jne",
+                0x65 => "jsgt",
+                0x75 => "jsge",
+                0xa5 => "jlt",
+                0xb5 => "jle",
+                0xc5 => "jslt",
+                _ => "jsle",
+            };
+            if reg {
+                format!("{n} r{dst}, r{src}, {offbuf}")
+            } else {
+                format!("{n} r{dst}, 0x{imm:x}, {offbuf}")
+            }
+        }
+        0xd4 => format!("le{imm} r{dst}"),
+        0xdc => format!("be{imm} r{dst}"),
+        0x04 | 0x0c | 0x07 | 0x0f | 0x14 | 0x1c | 0x17 | 0x1f | 0x24 | 0x2c | 0x27 | 0x2f
+        | 0x34 | 0x3c | 0x37 | 0x3f | 0x44 | 0x4c | 0x47 | 0x4f | 0x54 | 0x5c | 0x57 | 0x5f
+        | 0x64 | 0x6c | 0x67 | 0x6f | 0x74 | 0x7c | 0x77 | 0x7f | 0x84 | 0x87 | 0x94 | 0x9c
+        | 0x97 | 0x9f | 0xa4 | 0xac | 0xa7 | 0xaf | 0xb4 | 0xbc | 0xb7 | 0xbf => {
+            let n = match opcode & 0xf7 {
+                0x04 => "add",
+                0x07 => "add64",
+                0x14 => "sub",
+                0x17 => "sub64",
+                0x24 => "mul",
+                0x27 => "mul64",
+                0x34 => "div",
+                0x37 => "div64",
+                0x44 => "or",
+                0x47 => "or64",
+                0x54 => "and",
+                0x57 => "and64",
+                0x64 => "lsh",
+                0x67 => "lsh64",
+                0x74 => "rsh",
+                0x77 => "rsh64",
+                0x84 => "neg",
+                0x87 => "neg64",
+                0x94 => "mod",
+                0x97 => "mod64",
+                0xa4 => "xor",
+                0xa7 => "xor64",
+                0xb4 => "mov",
+                _ => "mov64",
+            };
+            if opcode == 0x84 || opcode == 0x87 {
+                format!("{n} r{dst}")
+            } else if reg {
+                format!("{n} r{dst}, r{src}")
+            } else {
+                format!("{n} r{dst}, 0x{imm:x}")
+            }
+        }
+        _ => return None,
+    };
+    Some((text, 8))
+}
+
+// dalvik.ns: libr/arch/p/dalvik_ns/{dalvik.c,plugin.c} port.
+// The plugin is not registered in the installed reference build
+// (like malbolge round 30), so this is source-verified; many
+// formats print the bare mnemonic (the reference TODOs), branch
+// targets are unsigned addr + operand*2, and a complete payload
+// pseudo-op extends the nop size over the payload.
+const DALVIK_NS_OPS: [(&str, u8, u8); 256] = [
+    ("nop", 2, 0),
+    ("move", 2, 1),
+    ("move/from16", 4, 6),
+    ("move/16", 6, 16),
+    ("move-wide", 2, 1),
+    ("move-wide/from16", 4, 6),
+    ("move-wide/16", 6, 16),
+    ("move-object", 2, 1),
+    ("move-object/from16", 4, 6),
+    ("move-object/16", 6, 16),
+    ("move-result", 2, 3),
+    ("move-result-wide", 2, 3),
+    ("move-result-object", 2, 3),
+    ("move-exception", 2, 3),
+    ("return-void", 2, 0),
+    ("return", 2, 3),
+    ("return-wide", 2, 3),
+    ("return-object", 2, 3),
+    ("const/4", 2, 2),
+    ("const/16", 4, 8),
+    ("const", 6, 19),
+    ("const/high16", 4, 9),
+    ("const-wide/16", 4, 8),
+    ("const-wide/32", 6, 19),
+    ("const-wide", 10, 25),
+    ("const-wide/high16", 4, 9),
+    ("const-string", 4, 10),
+    ("const-string/jumbo", 6, 20),
+    ("const-class", 4, 10),
+    ("monitor-enter", 2, 3),
+    ("monitor-exit", 2, 3),
+    ("check-cast", 4, 10),
+    ("instance-of", 4, 15),
+    ("array-length", 2, 1),
+    ("new-instance", 4, 10),
+    ("new-array", 4, 15),
+    ("filled-new-array", 6, 21),
+    ("filled-new-array/range", 6, 22),
+    ("fill-array-data", 6, 18),
+    ("throw", 2, 3),
+    ("goto", 2, 4),
+    ("goto/16", 4, 5),
+    ("goto/32", 6, 17),
+    ("packed-switch", 6, 18),
+    ("sparse-switch", 6, 18),
+    ("cmpl-float", 4, 11),
+    ("cmpg-float", 4, 11),
+    ("cmpl-double", 4, 11),
+    ("cmpg-double", 4, 11),
+    ("cmp-long", 4, 11),
+    ("if-eq", 4, 13),
+    ("if-ne", 4, 13),
+    ("if-lt", 4, 13),
+    ("if-ge", 4, 13),
+    ("if-gt", 4, 13),
+    ("if-le", 4, 13),
+    ("if-eqz", 4, 7),
+    ("if-nez", 4, 7),
+    ("if-ltz", 4, 7),
+    ("if-gez", 4, 7),
+    ("if-gtz", 4, 7),
+    ("if-lez", 4, 7),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("aget", 4, 11),
+    ("aget-wide", 4, 11),
+    ("aget-object", 4, 11),
+    ("aget-boolean", 4, 11),
+    ("aget-byte", 4, 11),
+    ("aget-char", 4, 11),
+    ("aget-short", 4, 11),
+    ("aput", 4, 11),
+    ("aput-wide", 4, 11),
+    ("aput-object", 4, 11),
+    ("aput-boolean", 4, 11),
+    ("aput-byte", 4, 11),
+    ("aput-char", 4, 11),
+    ("aput-short", 4, 11),
+    ("iget", 4, 15),
+    ("iget-wide", 4, 15),
+    ("iget-object", 4, 15),
+    ("iget-boolean", 4, 15),
+    ("iget-byte", 4, 15),
+    ("iget-char", 4, 15),
+    ("iget-short", 4, 15),
+    ("iput", 4, 15),
+    ("iput-wide", 4, 15),
+    ("iput-object", 4, 15),
+    ("iput-boolean", 4, 15),
+    ("iput-byte", 4, 15),
+    ("iput-char", 4, 15),
+    ("iput-short", 4, 15),
+    ("sget", 4, 10),
+    ("sget-wide", 4, 10),
+    ("sget-object", 4, 10),
+    ("sget-boolean", 4, 10),
+    ("sget-byte", 4, 10),
+    ("sget-char", 4, 10),
+    ("sget-short", 4, 10),
+    ("sput", 4, 10),
+    ("sput-wide", 4, 10),
+    ("sput-object", 4, 10),
+    ("sput-boolean", 4, 10),
+    ("sput-byte", 4, 10),
+    ("sput-char", 4, 10),
+    ("sput-short", 4, 10),
+    ("invoke-virtual", 6, 21),
+    ("invoke-super", 6, 21),
+    ("invoke-direct", 6, 21),
+    ("invoke-static", 6, 21),
+    ("invoke-interface", 6, 21),
+    ("", 1, 255),
+    ("invoke-virtual/range", 6, 22),
+    ("invoke-super/range", 6, 22),
+    ("invoke-direct/range", 6, 22),
+    ("invoke-static/range", 6, 22),
+    ("invoke-interface/range", 6, 22),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("neg-int", 2, 1),
+    ("not-int", 2, 1),
+    ("neg-long", 2, 1),
+    ("not-long", 2, 1),
+    ("neg-float", 2, 1),
+    ("neg-double", 2, 1),
+    ("int-to-long", 2, 1),
+    ("int-to-float", 2, 1),
+    ("int-to-double", 2, 1),
+    ("long-to-int", 2, 1),
+    ("long-to-float", 2, 1),
+    ("long-to-double", 2, 1),
+    ("float-to-int", 2, 1),
+    ("float-to-long", 2, 1),
+    ("float-to-double", 2, 1),
+    ("double-to-int", 2, 1),
+    ("double-to-long", 2, 1),
+    ("double-to-float", 2, 1),
+    ("int-to-byte", 2, 1),
+    ("int-to-char", 2, 1),
+    ("int-to-short", 2, 1),
+    ("add-int", 4, 11),
+    ("sub-int", 4, 11),
+    ("mul-int", 4, 11),
+    ("div-int", 4, 11),
+    ("rem-int", 4, 11),
+    ("and-int", 4, 11),
+    ("or-int", 4, 11),
+    ("xor-int", 4, 11),
+    ("shl-int", 4, 11),
+    ("shr-int", 4, 11),
+    ("ushr-int", 4, 11),
+    ("add-long", 4, 11),
+    ("sub-long", 4, 11),
+    ("mul-long", 4, 11),
+    ("div-long", 4, 11),
+    ("rem-long", 4, 11),
+    ("and-long", 4, 11),
+    ("or-long", 4, 11),
+    ("xor-long", 4, 11),
+    ("shl-long", 4, 11),
+    ("shr-long", 4, 11),
+    ("ushr-long", 4, 11),
+    ("add-float", 4, 11),
+    ("sub-float", 4, 11),
+    ("mul-float", 4, 11),
+    ("div-float", 4, 11),
+    ("rem-float", 4, 11),
+    ("add-double", 4, 11),
+    ("sub-double", 4, 11),
+    ("mul-double", 4, 11),
+    ("div-double", 4, 11),
+    ("rem-double", 4, 11),
+    ("add-int/2addr", 2, 1),
+    ("sub-int/2addr", 2, 1),
+    ("mul-int/2addr", 2, 1),
+    ("div-int/2addr", 2, 1),
+    ("rem-int/2addr", 2, 1),
+    ("and-int/2addr", 2, 1),
+    ("or-int/2addr", 2, 1),
+    ("xor-int/2addr", 2, 1),
+    ("shl-int/2addr", 2, 1),
+    ("shr-int/2addr", 2, 1),
+    ("ushr-int/2addr", 2, 1),
+    ("add-long/2addr", 2, 1),
+    ("sub-long/2addr", 2, 1),
+    ("mul-long/2addr", 2, 1),
+    ("div-long/2addr", 2, 1),
+    ("rem-long/2addr", 2, 1),
+    ("and-long/2addr", 2, 1),
+    ("or-long/2addr", 2, 1),
+    ("xor-long/2addr", 2, 1),
+    ("shl-long/2addr", 2, 1),
+    ("shr-long/2addr", 2, 1),
+    ("ushr-long/2addr", 2, 1),
+    ("add-float/2addr", 2, 1),
+    ("sub-float/2addr", 2, 1),
+    ("mul-float/2addr", 2, 1),
+    ("div-float/2addr", 2, 1),
+    ("rem-float/2addr", 2, 1),
+    ("add-double/2addr", 2, 1),
+    ("sub-double/2addr", 2, 1),
+    ("mul-double/2addr", 2, 1),
+    ("div-double/2addr", 2, 1),
+    ("rem-double/2addr", 2, 1),
+    ("add-int/lit16", 4, 14),
+    ("rsub-int", 4, 14),
+    ("mul-int/lit16", 4, 14),
+    ("div-int/lit16", 4, 14),
+    ("rem-int/lit16", 4, 14),
+    ("and-int/lit16", 4, 14),
+    ("or-int/lit16", 4, 14),
+    ("xor-int/lit16", 4, 14),
+    ("add-int/lit8", 4, 12),
+    ("rsub-int/lit8", 4, 12),
+    ("mul-int/lit8", 4, 12),
+    ("div-int/lit8", 4, 12),
+    ("rem-int/lit8", 4, 12),
+    ("and-int/lit8", 4, 12),
+    ("or-int/lit8", 4, 12),
+    ("xor-int/lit8", 4, 12),
+    ("shl-int/lit8", 4, 12),
+    ("shr-int/lit8", 4, 12),
+    ("ushr-int/lit8", 4, 12),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("", 1, 255),
+    ("invoke-polymorphic", 8, 23),
+    ("invoke-polymorphic/range", 8, 24),
+    ("invoke-custom", 6, 21),
+    ("invoke-custom/range", 6, 22),
+    ("const-method-handle", 4, 10),
+    ("const-method-type", 4, 10),
+];
+fn decode_dalvik_ns(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let op = bytes[0];
+    let (name, size, fmt) = DALVIK_NS_OPS[op as usize];
+    let size = size as usize;
+    if fmt == 255 || size > bytes.len() {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    if op == 0 && matches!(bytes[1], 1..=3) {
+        if let Some(total) = dalvik_ns_payload(bytes) {
+            return Ok(split_insn(base, bytes, total, "nop".to_string()));
+        }
+    }
+    let b = |i: usize| bytes[i];
+    let le16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let le32 = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let hashx = |v: u32| {
+        if v == 0 {
+            "0".to_string()
+        } else {
+            format!("0x{v:x}")
+        }
+    };
+    let text = match fmt {
+        1 => format!("{name} v{}, v{}", b(1) & 0x0f, b(1) >> 4),
+        2 => format!("{name} v{}, {}", b(1) & 0x0f, hashx((b(1) >> 4) as u32)),
+        3 => format!("{name} v{}", b(1)),
+        4 => format!("{name} 0x{:x}", base.wrapping_add(b(1) as u64 * 2)),
+        5 => format!("{name} 0x{:x}", base.wrapping_add(le16(2) as u64 * 2)),
+        6 => format!("{name} v{}, v{}", b(1), le16(2)),
+        7 | 8 => format!("{name} v{}, {}", b(1), hashx(le16(2) as u32)),
+        9 => {
+            let shift = if op == 0x19 { 48 } else { 16 };
+            format!("{name} v{}, 0x{:x}", b(1), (le16(2) as u64) << shift)
+        }
+        11 => format!("{name} v{}, v{}, v{}", b(1), b(2), b(3)),
+        12 => format!("{name} v{}, v{}, {}", b(1), b(2), hashx(b(3) as u32)),
+        13 => format!(
+            "{name} v{}, v{}, 0x{:x}",
+            b(1) & 0x0f,
+            b(1) >> 4,
+            base.wrapping_add(le16(2) as u64 * 2)
+        ),
+        14 => format!(
+            "{name} v{}, v{}, {}",
+            b(1) & 0x0f,
+            b(1) >> 4,
+            hashx(le16(2) as u32)
+        ),
+        16 => format!("{name} v{}, v{}", le16(2), le16(4)),
+        17 => format!("{name} 0x{:x}", base.wrapping_add(le32(2) as u64 * 2)),
+        19 => format!("{name} v{}, {}", b(1), hashx(le32(2))),
+        20 => format!("{name} v{}, string+{}", b(1), le32(2) as i32),
+        25 => format!(
+            "{name} v{}, 0x{:08x}",
+            b(1),
+            u64::from_le_bytes([b(2), b(3), b(4), b(5), b(6), b(7), b(8), b(9)])
+        ),
+        _ => name.to_string(),
+    };
+    Ok(split_insn(base, bytes, size, text))
+}
+fn dalvik_ns_payload(bytes: &[u8]) -> Option<usize> {
+    match bytes[1] {
+        1 => {
+            if bytes.len() < 8 {
+                return None;
+            }
+            let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            if len == 0 {
+                return None;
+            }
+            let total = 8 + len * 4;
+            (bytes.len() >= total).then_some(total)
+        }
+        2 => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            if len == 0 {
+                return None;
+            }
+            let total = 4 + len * 8;
+            (bytes.len() >= total).then_some(total)
+        }
+        3 => {
+            if bytes.len() < 8 {
+                return None;
+            }
+            let width = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            if width == 0 || len == 0 {
+                return None;
+            }
+            let payload = len.checked_mul(width)?;
+            if payload >= 0x10000000 {
+                return None;
+            }
+            let total = 8 + payload;
+            (bytes.len() >= total).then_some(total)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16400,6 +17298,32 @@ mod tests {
             (Arch::H8300, &[0x00], "invalid", 1),
             (Arch::H8300, &[0x7d, 0x60, 0, 0], "invalid", 1),
             (Arch::H8300, &[0xff, 0xff], "mov.b #0xff:8,r7l", 2),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn avr_bpfmr_dalvikns_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Avr, &[0x00, 0x00], "nop", 2),
+            (Arch::Avr, &[0xff, 0xff], "invalid", 2),
+            (Arch::Avr, &[0x0c, 0x94, 0x00, 0x00], "jmp 0x0", 4),
+            (Arch::Avr, &[0x0c, 0x94], "invalid", 1),
+            (
+                Arch::BpfMr,
+                &[0x07, 0, 0, 0, 1, 0, 0, 0],
+                "add64 r0, 0x1",
+                8,
+            ),
+            (Arch::BpfMr, &[0x00, 0, 0, 0, 0, 0, 0, 0], "ld 0", 8),
+            (Arch::BpfMr, &[0x00], "invalid", 1),
+            (Arch::DalvikNs, &[0x00, 0x00], "nop", 2),
+            (Arch::DalvikNs, &[0x01, 0x21], "move v1, v2", 2),
+            (Arch::DalvikNs, &[0x3e, 0x00], "invalid", 1),
+            (Arch::DalvikNs, &[0x1a, 0x00, 0x34, 0x12], "const-string", 4),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

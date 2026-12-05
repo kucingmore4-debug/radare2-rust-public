@@ -73,6 +73,8 @@ pub enum Arch {
     Dalvik,
     Stm8,
     H8300,
+    BpfMr,
+    DalvikNs,
 }
 
 impl Arch {
@@ -150,6 +152,8 @@ impl Arch {
             Arch::Dalvik => "dalvik",
             Arch::Stm8 => "stm8",
             Arch::H8300 => "h8300",
+            Arch::BpfMr => "bpf.mr",
+            Arch::DalvikNs => "dalvik.ns",
         }
     }
 
@@ -232,6 +236,8 @@ impl Arch {
             "dalvik" => Arch::Dalvik,
             "stm8" => Arch::Stm8,
             "h8300" => Arch::H8300,
+            "bpf.mr" | "bpf_mr" => Arch::BpfMr,
+            "dalvik.ns" | "dalvik_ns" => Arch::DalvikNs,
             _ => return None,
         })
     }
@@ -257,6 +263,7 @@ impl Arch {
             | Arch::Xap
             | Arch::Pdp11
             | Arch::Msp430
+            | Arch::Avr
             | Arch::Cr16 => 16,
             Arch::X86
             | Arch::Arm
@@ -270,7 +277,6 @@ impl Arch {
             | Arch::Tms320
             | Arch::Evm
             | Arch::Wasm
-            | Arch::Avr
             | Arch::M6502
             | Arch::M6502Cs
             | Arch::M68000
@@ -297,6 +303,8 @@ impl Arch {
             | Arch::Amd29k
             | Arch::Lua
             | Arch::Dalvik
+            | Arch::BpfMr
+            | Arch::DalvikNs
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -394,6 +402,8 @@ impl Arch {
                 | Arch::Dalvik
                 | Arch::Stm8
                 | Arch::H8300
+                | Arch::BpfMr
+                | Arch::DalvikNs
         )
     }
 
@@ -448,7 +458,10 @@ impl Arch {
                 | Arch::Rsp
                 | Arch::Dalvik
                 | Arch::Stm8
+                | Arch::Avr
                 | Arch::H8300
+                | Arch::BpfMr
+                | Arch::DalvikNs
         )
     }
 
@@ -522,6 +535,8 @@ impl Arch {
             Arch::Dalvik,
             Arch::Stm8,
             Arch::H8300,
+            Arch::BpfMr,
+            Arch::DalvikNs,
         ]
     }
 }

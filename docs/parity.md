@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-289 / 558 done.
+292 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 64 / 90 done
+- Architectures: 67 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -82,9 +82,9 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] any_vasm
 - [ ] arc
 - [x] arm
-- [ ] avr
+- [x] avr (round 42; instruction-set table decoder incl. ghost-register simplified forms, long jmp/call/lds/sts, .word/truncated invalid; diff_probe.py 404422/404422 with bpf)
 - [x] bf
-- [ ] bpf
+- [x] bpf (round 42; bpf.mr plugin, extended-first then classic fallback at rasm2 default 64 bits; diff_probe.py 404422/404422)
 - [x] bpf_cs
 - [x] chip8
 - [x] cil (round 37; table decoder incl. 0xfe extended ops, switch, ill/truncated forms; diff_probe.py 22983/22983 with dis/pickle)
@@ -92,7 +92,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] cr16 (round 38; full cr16_disas.c port incl. ld/st, biti, bcond/br forms; diff_probe.py 154492/154492, every 16-bit word)
 - [ ] cris
 - [x] dalvik (round 41; 256-entry opcode/format table incl. payload size-0 invalid and truncated one-byte invalid; diff_probe.py 63466/63466 with stm8/h8300)
-- [ ] dalvik_ns
+- [x] dalvik_ns (round 42; dalvik.ns plugin port incl. payload pseudo-ops and bare-mnemonic TODO formats; not registered in installed reference, source-verified like malbolge)
 - [x] dis (round 37; Inferno Dis VM operand encoding incl. ut8 truncation quirks; diff_probe.py 22983/22983 with cil/pickle)
 - [x] e0c62
 - [x] ebc (round 38; ebc_disas.c port incl. inverted index sign, movqq/movrel quirks, zero-padded truncated tails; diff_probe.py 154492/154492)

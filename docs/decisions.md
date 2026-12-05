@@ -1279,3 +1279,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   32-bit wrap; stm8 zero-padded truncated operands; h8300
   third-byte bit-op renames, `sleep` size 4, trailing-space
   operand-less forms) rather than "fixing" them.
+
+## Round 42 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 41, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- avr/bpf/dalvik_ns arch ports preserve reference behavior
+  (avr table order with ghost-register simplified forms, `.word`
+  two-byte `invalid`, truncated long form one-byte `invalid`;
+  bpf.mr extended-first then classic fallback at rasm2 default
+  64 bits; dalvik.ns payload pseudo-op size extension,
+  bare-mnemonic TODO formats, unsigned branch targets, and the
+  plugin not registered in the installed reference so
+  source-verified like malbolge) rather than "fixing" them.

@@ -92,6 +92,9 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("dalvik", _) => Arch::Dalvik,
         ("stm8", _) => Arch::Stm8,
         ("h8300", _) => Arch::H8300,
+        ("avr", _) => Arch::Avr,
+        ("bpf.mr", _) => Arch::BpfMr,
+        ("dalvik.ns" | "dalvik_ns", _) => Arch::DalvikNs,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

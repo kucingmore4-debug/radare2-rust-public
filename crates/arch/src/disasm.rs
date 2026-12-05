@@ -1748,7 +1748,10 @@ mod tests {
 
     #[test]
     fn unsupported_arch_errors() {
-        assert!(Disassembler::new(Arch::Avr).is_err());
+        // avr/bpf.mr/dalvik.ns decode through the fallback (round 42).
+        assert!(Disassembler::new(Arch::Avr).is_ok());
+        assert!(Disassembler::new(Arch::BpfMr).is_ok());
+        assert!(Disassembler::new(Arch::DalvikNs).is_ok());
         // M6502, Chip8 and Bf decode through the hand-written fallback.
         assert!(Disassembler::new(Arch::M6502).is_ok());
         assert!(Disassembler::new(Arch::Chip8).is_ok());

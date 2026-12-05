@@ -574,6 +574,18 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "exception",
         ],
         Arch::Stm8 => &["pc", "sp", "x", "y", "a", "xh", "xl", "yh", "yl", "cc"],
+        // bpf.mr plugin regs: z/a/x, m[0..15], pc/len, r0-r5, gp.
+        Arch::BpfMr => &[
+            "z", "a", "x", "m[0]", "m[1]", "m[2]", "m[3]", "m[4]", "m[5]", "m[6]", "m[7]", "m[8]",
+            "m[9]", "m[10]", "m[11]", "m[12]", "m[13]", "m[14]", "m[15]", "pc", "len", "r0", "r1",
+            "r2", "r3", "r4", "r5", "gp",
+        ],
+        // dalvik.ns plugin regs: ip/sp/bp and v0-v31.
+        Arch::DalvikNs => &[
+            "ip", "sp", "bp", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+            "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
+            "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+        ],
         Arch::H8300 => &[
             "r0", "r0h", "r0l", "r1", "r1h", "r1l", "r2", "r2h", "r2l", "r3", "r3h", "r3l", "r4",
             "r4h", "r4l", "r5", "r5h", "r5l", "r6", "r6h", "r6l", "r7", "r7h", "r7l", "pc", "ccr",
@@ -640,7 +652,8 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Stm8
         | Arch::H8300
         | Arch::Rsp => "pc",
-        Arch::Dalvik => "ip",
+        Arch::Dalvik | Arch::DalvikNs => "ip",
+        Arch::BpfMr => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
     }
@@ -694,9 +707,11 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::S1c88
         | Arch::I8051
         | Arch::Dalvik
+        | Arch::DalvikNs
         | Arch::Stm8
         | Arch::Rsp
         | Arch::Lh5801 => "sp",
+        Arch::BpfMr => "gp",
         Arch::H8300 => "r7",
         Arch::Pic => "stkptr",
         Arch::Amd29k => "gp1",
