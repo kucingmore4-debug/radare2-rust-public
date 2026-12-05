@@ -166,6 +166,23 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "r9", "r8r9", "r10", "r11", "r10r11", "r12", "r13", "r12r13", "r14", "r15", "r14r15",
             "PC", "PC1", "PC2", "PC3", "PC4", "PC5", "PC6", "PC7",
         ],
+        // v810 plugin regs: r0-r31, pc, psw and flag bits.
+        Arch::V810 => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "r26", "r27", "r28", "r29", "r30", "r31", "pc", "psw", "np", "ep", "ae", "id", "cy",
+            "ov", "s", "z",
+        ],
+        // nios2 plugin regs: pc plus r0-r31.
+        Arch::Nios2 => &[
+            "pc", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
+            "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24",
+            "r25", "r26", "r27", "r28", "r29", "r30", "r31",
+        ],
+        // lh5801 plugin regs.
+        Arch::Lh5801 => &[
+            "PC", "A", "F", "H", "V", "Z", "C", "U", "UH", "UL", "X", "XH", "XL", "Y", "YH", "YL",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -210,8 +227,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Lm32
         | Arch::Or1k
         | Arch::Msp430
-        | Arch::Snes => "pc",
-        Arch::I4004 => "PC",
+        | Arch::Snes
+        | Arch::V810
+        | Arch::Nios2 => "pc",
+        Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
     }
 }
@@ -254,7 +273,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Lm32
         | Arch::Or1k
         | Arch::Msp430
-        | Arch::Snes => "sp",
+        | Arch::Snes
+        | Arch::Lh5801 => "sp",
+        Arch::V810 => "r3",
+        Arch::Nios2 => "r30",
         Arch::I4004 => "PC1",
         Arch::Pdp11 => "r6",
         Arch::Cosmac => "r1",

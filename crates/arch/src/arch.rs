@@ -55,6 +55,9 @@ pub enum Arch {
     Msp430,
     Snes,
     I4004,
+    V810,
+    Nios2,
+    Lh5801,
 }
 
 impl Arch {
@@ -114,6 +117,9 @@ impl Arch {
             Arch::Msp430 => "msp430",
             Arch::Snes => "snes",
             Arch::I4004 => "i4004",
+            Arch::V810 => "v810",
+            Arch::Nios2 => "nios2",
+            Arch::Lh5801 => "lh5801",
         }
     }
 
@@ -178,6 +184,9 @@ impl Arch {
             "msp430" => Arch::Msp430,
             "snes" => Arch::Snes,
             "i4004" => Arch::I4004,
+            "v810" => Arch::V810,
+            "nios2" => Arch::Nios2,
+            "lh5801" => Arch::Lh5801,
             _ => return None,
         })
     }
@@ -185,7 +194,7 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx | Arch::I4004 => 4,
-            Arch::Cosmac | Arch::Snes => 8,
+            Arch::Cosmac | Arch::Snes | Arch::Lh5801 => 8,
             Arch::I8080
             | Arch::Gb
             | Arch::Z80
@@ -225,7 +234,9 @@ impl Arch {
             | Arch::Fslsp
             | Arch::Mcore
             | Arch::Lm32
-            | Arch::Or1k => 32,
+            | Arch::Or1k
+            | Arch::V810
+            | Arch::Nios2 => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -301,6 +312,9 @@ impl Arch {
                 | Arch::Msp430
                 | Arch::Snes
                 | Arch::I4004
+                | Arch::V810
+                | Arch::Nios2
+                | Arch::Lh5801
         )
     }
 
@@ -338,6 +352,9 @@ impl Arch {
                 | Arch::Msp430
                 | Arch::Snes
                 | Arch::I4004
+                | Arch::V810
+                | Arch::Nios2
+                | Arch::Lh5801
         )
     }
 
@@ -393,6 +410,9 @@ impl Arch {
             Arch::Msp430,
             Arch::Snes,
             Arch::I4004,
+            Arch::V810,
+            Arch::Nios2,
+            Arch::Lh5801,
         ]
     }
 }

@@ -1196,3 +1196,19 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   truncated input is one-byte `truncated`; i4004 two-byte form
   with missing second byte is one-byte `invalid`) rather than
   "fixing" them.
+
+## Round 36 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 35, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- v810/nios2/lh5801 arch ports preserve reference behavior
+  (v810 little-endian words, one-byte `invalid` for
+  invalid/truncated forms, trailing space on operand-less
+  forms not reproduced by the mnemonic/operands split; nios2
+  pseudo-op hash searched before the main table so other
+  macros never decode, undefined word is one-byte `invalid`
+  and short input one-byte `truncated`; lh5801 descriptor
+  table in order with `0xfd` prefix, zero-filled truncated
+  immediates, `BUG: unknown format` print for `ldi s, imm16`)
+  rather than "fixing" them.

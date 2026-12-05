@@ -35,6 +35,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Msp430 => decode_msp430(bytes, base),
         Arch::Snes => decode_snes(bytes, base),
         Arch::I4004 => decode_i4004(bytes, base),
+        Arch::V810 => decode_v810(bytes, base),
+        Arch::Nios2 => decode_nios2(bytes, base),
+        Arch::Lh5801 => decode_lh5801(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -8201,6 +8204,670 @@ const SNES_OP: [(&str, u8); 256] = [
     ("sbc 0x%06x,x", 4),
 ];
 
+// Round 36: v810/nios2/lh5801 arch decoders, ported from
+// libr/arch/p/{v810,nios2,lh5801}. V810: little-endian words
+// (v810_disas.c reads LE regardless of config), invalid and
+// truncated forms are one-byte `invalid`; operand-less forms
+// print with a trailing space in the reference (`reti `), which
+// the mnemonic/operands split does not reproduce. Nios2: the
+// GNU opcode table with the disassembler's pseudo-op hash first
+// (mov/movhi/movui/movi/nop), other macros never decode,
+// undefined words are a one-byte `invalid` and short input a
+// one-byte `truncated`, both as rasm2 shows them; little-endian
+// (the plugin follows arch.endian, default little). Lh5801: the
+// descriptor table in order, 0xfd prefix handling, immediate
+// bytes zero-filled when truncated, and the reference's
+// `BUG: unknown format` print for `ldi s, imm16`.
+
+fn decode_v810(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let invalid = || split_text(base, bytes, 1, "invalid".to_string());
+    if bytes.len() < 2 {
+        return Ok(invalid());
+    }
+    let word1 = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let word2 = if bytes.len() >= 4 {
+        u16::from_le_bytes([bytes[2], bytes[3]])
+    } else {
+        0
+    };
+    let opcode = (word1 >> 10) & 0x3f;
+    let (reg1, reg2, imm5) = (word1 & 0x1f, (word1 >> 5) & 0x1f, word1 & 0x1f);
+    const INSTRS: [Option<&str>; 64] = [
+        Some("mov"),
+        Some("add"),
+        Some("sub"),
+        Some("cmp"),
+        Some("shl"),
+        Some("shr"),
+        Some("jmp"),
+        Some("sar"),
+        Some("mul"),
+        Some("div"),
+        Some("mulu"),
+        Some("divu"),
+        Some("or"),
+        Some("and"),
+        Some("xor"),
+        Some("not"),
+        Some("mov"),
+        Some("add"),
+        Some("setf"),
+        Some("cmp"),
+        Some("shl"),
+        Some("shr"),
+        Some("cli"),
+        Some("sar"),
+        Some("trap"),
+        Some("reti"),
+        Some("halt"),
+        None,
+        Some("ldsr"),
+        Some("stsr"),
+        Some("sei"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("movea"),
+        Some("addi"),
+        Some("jr"),
+        Some("jal"),
+        Some("ori"),
+        Some("andi"),
+        Some("xori"),
+        Some("movhi"),
+        Some("ld.b"),
+        Some("ld.h"),
+        None,
+        Some("ld.w"),
+        Some("st.b"),
+        Some("st.h"),
+        None,
+        Some("st.w"),
+        Some("in.b"),
+        Some("in.h"),
+        Some("caxi"),
+        Some("in.w"),
+        Some("out.b"),
+        Some("out.h"),
+        None,
+        Some("out.w"),
+    ];
+    let sext5 = if imm5 & 0x10 != 0 {
+        (imm5 | 0xe0) as u8 as i8
+    } else {
+        imm5 as i8
+    };
+    let (text, size): (String, usize) = match opcode {
+        0x00..=0x0f => {
+            let name = INSTRS[opcode as usize].unwrap();
+            if opcode == 0x06 {
+                (format!("{name} [r{reg1}]"), 2)
+            } else {
+                (format!("{name} r{reg1}, r{reg2}"), 2)
+            }
+        }
+        0x10 | 0x11 | 0x13 => (
+            format!("{} {sext5}, r{reg2}", INSTRS[opcode as usize].unwrap()),
+            2,
+        ),
+        0x12 | 0x14 | 0x15 | 0x17 => (
+            format!("{} {imm5}, r{reg2}", INSTRS[opcode as usize].unwrap()),
+            2,
+        ),
+        0x16 | 0x19 | 0x1a | 0x1e => (INSTRS[opcode as usize].unwrap().to_string(), 2),
+        0x18 => (format!("trap {imm5}"), 2),
+        0x1c | 0x1d => {
+            const SYSREGS: [&str; 26] = [
+                "EIPC", "EIPSW", "FEPC", "FEPSW", "ECR", "PSW", "PIR", "TKCW", "", "", "", "", "",
+                "", "", "", "", "", "", "", "", "", "", "", "CHCW", "ADTRE",
+            ];
+            let name = INSTRS[opcode as usize].unwrap();
+            if imm5 > 0x19 || (imm5 > 0x07 && imm5 < 0x18) {
+                (format!("{name} s{imm5}, r{reg2}"), 2)
+            } else {
+                (format!("{name} {}, r{reg2}", SYSREGS[imm5 as usize]), 2)
+            }
+        }
+        0x1f => {
+            const BIT: [Option<&str>; 16] = [
+                Some("sch0bsu"),
+                Some("sch0bsd"),
+                Some("sch1bsu"),
+                Some("sch1bsd"),
+                None,
+                None,
+                None,
+                None,
+                Some("orbsu"),
+                Some("andbsu"),
+                Some("xorbsu"),
+                Some("movbsu"),
+                Some("ornbsu"),
+                Some("andnbsu"),
+                Some("xornbsu"),
+                Some("notbsu"),
+            ];
+            match BIT.get(reg1 as usize).copied().flatten() {
+                Some(name) => (name.to_string(), 2),
+                None => return Ok(invalid()),
+            }
+        }
+        0x20..=0x27 => {
+            const CONDS: [&str; 16] = [
+                "v", "l", "e", "nh", "n", "r", "lt", "le", "nv", "nl", "ne", "h", "p", "", "ge",
+                "gt",
+            ];
+            let cond = ((word1 >> 9) & 0xf) as usize;
+            if cond == 0x0d {
+                ("nop".to_string(), 2)
+            } else {
+                let disp = word1 & 0x1fe;
+                let disp = if disp & 0x100 != 0 {
+                    (disp | 0xfe00) as i16
+                } else {
+                    disp as i16
+                };
+                (format!("b{} {disp}", CONDS[cond]), 2)
+            }
+        }
+        0x28 | 0x2c | 0x2d | 0x2e | 0x2f => (
+            format!(
+                "{} 0x{word2:x}, r{reg1}, r{reg2}",
+                INSTRS[opcode as usize].unwrap()
+            ),
+            4,
+        ),
+        0x29 => (format!("addi {}, r{reg1}, r{reg2}", word2 as i16), 4),
+        0x2a | 0x2b => {
+            let disp = (((word1 as u32 & 0x3ff) << 16) | word2 as u32) as i32;
+            let disp = if disp & 0x200_0000 != 0 {
+                disp | !0x3ff_ffff
+            } else {
+                disp
+            };
+            (format!("{} {disp}", INSTRS[opcode as usize].unwrap()), 4)
+        }
+        0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3a | 0x3b => (
+            format!(
+                "{} {}[r{reg1}], r{reg2}",
+                INSTRS[opcode as usize].unwrap(),
+                word2 as i16
+            ),
+            4,
+        ),
+        0x34 | 0x35 | 0x37 | 0x3c | 0x3d | 0x3f => (
+            format!(
+                "{} r{reg2}, {}[r{reg1}]",
+                INSTRS[opcode as usize].unwrap(),
+                word2 as i16
+            ),
+            4,
+        ),
+        0x3e => {
+            const EXT: [Option<&str>; 13] = [
+                Some("cmpf.s"),
+                None,
+                Some("cvt.ws"),
+                Some("cvt.sw"),
+                Some("addf.s"),
+                Some("subf.s"),
+                Some("mulf.s"),
+                Some("divf.s"),
+                Some("xb"),
+                Some("xh"),
+                Some("rev"),
+                Some("trnc.sw"),
+                Some("mpyhw"),
+            ];
+            let subop = ((word2 >> 10) & 0x3f) as usize;
+            if subop > 0x0c {
+                return Ok(invalid());
+            }
+            match EXT[subop] {
+                Some(name) if subop == 0x08 || subop == 0x09 => (format!("{name} r{reg2}"), 4),
+                Some(name) => (format!("{name} r{reg1}, r{reg2}"), 4),
+                None => return Ok(invalid()),
+            }
+        }
+        _ => return Ok(invalid()),
+    };
+    if bytes.len() < size {
+        return Ok(invalid());
+    }
+    Ok(split_text(base, bytes, size, text))
+}
+
+fn decode_nios2(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 4 {
+        return Ok(split_text(base, bytes, 1, "truncated".to_string()));
+    }
+    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let Some(&(name, args, _, _)) = NIOS2_OPCODES
+        .iter()
+        .find(|&&(_, _, match_, mask)| word & mask == match_)
+    else {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    };
+    const REGS: [&str; 32] = [
+        "zero", "at", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+        "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "et", "bt", "gp",
+        "sp", "fp", "ea", "ba", "ra",
+    ];
+    const CTL: [&str; 32] = [
+        "status",
+        "estatus",
+        "bstatus",
+        "ienable",
+        "ipending",
+        "cpuid",
+        "ctl6",
+        "exception",
+        "pteaddr",
+        "tlbacc",
+        "tlbmisc",
+        "eccinj",
+        "badaddr",
+        "config",
+        "mpubase",
+        "mpuacc",
+        "ctl16",
+        "ctl17",
+        "ctl18",
+        "ctl19",
+        "ctl20",
+        "ctl21",
+        "ctl22",
+        "ctl23",
+        "ctl24",
+        "ctl25",
+        "ctl26",
+        "ctl27",
+        "ctl28",
+        "ctl29",
+        "ctl30",
+        "ctl31",
+    ];
+    let (d, s, t) = (
+        (word >> 17) & 0x1f,
+        (word >> 27) & 0x1f,
+        (word >> 22) & 0x1f,
+    );
+    if name == "mov" && d == 0 && s == 0 {
+        return Ok(split_text(base, bytes, 4, "nop".to_string()));
+    }
+    let custom = word & 0x3f == 50;
+    let reg = |idx: u32, coproc: bool| -> String {
+        if coproc {
+            format!("c{idx}")
+        } else {
+            REGS[idx as usize].to_string()
+        }
+    };
+    let imm16 = ((word >> 6) & 0xffff) as u16;
+    let mut operands = String::new();
+    for arg in args.chars() {
+        match arg {
+            ',' => operands.push_str(", "),
+            '(' | ')' => operands.push(arg),
+            'd' => operands.push_str(&reg(d, custom && word & 0x4000 == 0)),
+            's' => operands.push_str(&reg(s, custom && word & 0x1_0000 == 0)),
+            't' => operands.push_str(&reg(t, custom && word & 0x8000 == 0)),
+            'i' => operands.push_str(&(imm16 as i16).to_string()),
+            'u' => operands.push_str(&imm16.to_string()),
+            'o' => operands.push_str(&format!(
+                "{:#010x}",
+                base.wrapping_add(4)
+                    .wrapping_add(imm16 as i16 as i64 as u64)
+            )),
+            'p' => operands.push_str(&t.to_string()),
+            'j' | 'b' => operands.push_str(&((word >> 6) & 0x1f).to_string()),
+            'l' => operands.push_str(&((word >> 6) & 0xff).to_string()),
+            'm' => operands.push_str(&format!(
+                "{:#010x}",
+                (base & 0xf000_0000) | (((word >> 6) & 0x3ff_ffff) as u64) << 2
+            )),
+            'c' => operands.push_str(CTL[((word >> 6) & 0x1f) as usize]),
+            _ => operands.push_str("unknown"),
+        }
+    }
+    let text = if args.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {operands}")
+    };
+    Ok(split_text(base, bytes, 4, text))
+}
+const NIOS2_OPCODES: &[(&str, &str, u32, u32)] = &[
+    ("mov", "d,s", 0x0001883a, 0x07c1f83f),
+    ("movhi", "t,u", 0x00000034, 0xf800003f),
+    ("movui", "t,u", 0x00000014, 0xf800003f),
+    ("movi", "t,i", 0x00000004, 0xf800003f),
+    ("nop", "", 0x0001883a, 0xffffffff),
+    ("add", "d,s,t", 0x0001883a, 0x0001f83f),
+    ("addi", "t,s,i", 0x00000004, 0x0000003f),
+    ("and", "d,s,t", 0x0000703a, 0x0001f83f),
+    ("andhi", "t,s,u", 0x0000002c, 0x0000003f),
+    ("andi", "t,s,u", 0x0000000c, 0x0000003f),
+    ("beq", "s,t,o", 0x00000026, 0x0000003f),
+    ("bge", "s,t,o", 0x0000000e, 0x0000003f),
+    ("bgeu", "s,t,o", 0x0000002e, 0x0000003f),
+    ("blt", "s,t,o", 0x00000016, 0x0000003f),
+    ("bltu", "s,t,o", 0x00000036, 0x0000003f),
+    ("bne", "s,t,o", 0x0000001e, 0x0000003f),
+    ("br", "o", 0x00000006, 0x0000003f),
+    ("break", "b", 0x003da03a, 0xfffff03f),
+    ("bret", "", 0xf000483a, 0xffffffff),
+    ("flushd", "i(s)", 0x0000003b, 0x0000003f),
+    ("flushda", "i(s)", 0x0000001b, 0x0000003f),
+    ("flushi", "s", 0x0000603a, 0x07fff83f),
+    ("flushp", "", 0x0000203a, 0xffffffff),
+    ("initd", "i(s)", 0x00000033, 0x0000003f),
+    ("initda", "i(s)", 0x00000013, 0x0000003f),
+    ("initi", "s", 0x0001483a, 0x07fff83f),
+    ("call", "m", 0x00000000, 0x0000003f),
+    ("callr", "s", 0x003ee83a, 0x07fff83f),
+    ("cmpeq", "d,s,t", 0x0001003a, 0x0001f83f),
+    ("cmpeqi", "t,s,i", 0x00000020, 0x0000003f),
+    ("cmpge", "d,s,t", 0x0000403a, 0x0001f83f),
+    ("cmpgei", "t,s,i", 0x00000008, 0x0000003f),
+    ("cmpgeu", "d,s,t", 0x0001403a, 0x0001f83f),
+    ("cmpgeui", "t,s,u", 0x00000028, 0x0000003f),
+    ("cmplt", "d,s,t", 0x0000803a, 0x0001f83f),
+    ("cmplti", "t,s,i", 0x00000010, 0x0000003f),
+    ("cmpltu", "d,s,t", 0x0001803a, 0x0001f83f),
+    ("cmpltui", "t,s,u", 0x00000030, 0x0000003f),
+    ("cmpne", "d,s,t", 0x0000c03a, 0x0001f83f),
+    ("cmpnei", "t,s,i", 0x00000018, 0x0000003f),
+    ("div", "d,s,t", 0x0001283a, 0x0001f83f),
+    ("divu", "d,s,t", 0x0001203a, 0x0001f83f),
+    ("jmp", "s", 0x0000683a, 0x07fff83f),
+    ("jmpi", "m", 0x00000001, 0x0000003f),
+    ("ldb", "t,i(s)", 0x00000007, 0x0000003f),
+    ("ldbio", "t,i(s)", 0x00000027, 0x0000003f),
+    ("ldbu", "t,i(s)", 0x00000003, 0x0000003f),
+    ("ldbuio", "t,i(s)", 0x00000023, 0x0000003f),
+    ("ldh", "t,i(s)", 0x0000000f, 0x0000003f),
+    ("ldhio", "t,i(s)", 0x0000002f, 0x0000003f),
+    ("ldhu", "t,i(s)", 0x0000000b, 0x0000003f),
+    ("ldhuio", "t,i(s)", 0x0000002b, 0x0000003f),
+    ("ldl", "t,i(s)", 0x0000001f, 0x0000003f),
+    ("ldw", "t,i(s)", 0x00000017, 0x0000003f),
+    ("ldwio", "t,i(s)", 0x00000037, 0x0000003f),
+    ("mul", "d,s,t", 0x0001383a, 0x0001f83f),
+    ("muli", "t,s,i", 0x00000024, 0x0000003f),
+    ("mulxss", "d,s,t", 0x0000f83a, 0x0001f83f),
+    ("mulxsu", "d,s,t", 0x0000b83a, 0x0001f83f),
+    ("mulxuu", "d,s,t", 0x0000383a, 0x0001f83f),
+    ("nextpc", "d", 0x0000e03a, 0xffc1f83f),
+    ("nor", "d,s,t", 0x0000303a, 0x0001f83f),
+    ("or", "d,s,t", 0x0000b03a, 0x0001f83f),
+    ("orhi", "t,s,u", 0x00000034, 0x0000003f),
+    ("ori", "t,s,u", 0x00000014, 0x0000003f),
+    ("rdctl", "d,c", 0x0001303a, 0xffc1f83f),
+    ("rdprs", "t,s,i", 0x00000038, 0x0000003f),
+    ("ret", "", 0xf800283a, 0xffffffff),
+    ("rol", "d,s,t", 0x0000183a, 0x0001f83f),
+    ("roli", "d,s,j", 0x0000103a, 0x07c1f83f),
+    ("ror", "d,s,t", 0x0000583a, 0x0001f83f),
+    ("sll", "d,s,t", 0x0000983a, 0x0001f83f),
+    ("slli", "d,s,j", 0x0000903a, 0x07c1f83f),
+    ("sra", "d,s,t", 0x0001d83a, 0x0001f83f),
+    ("srai", "d,s,j", 0x0001d03a, 0x07c1f83f),
+    ("srl", "d,s,t", 0x0000d83a, 0x0001f83f),
+    ("srli", "d,s,j", 0x0000d03a, 0x07c1f83f),
+    ("stb", "t,i(s)", 0x00000005, 0x0000003f),
+    ("stbio", "t,i(s)", 0x00000025, 0x0000003f),
+    ("stc", "t,i(s)", 0x0000001d, 0x0000003f),
+    ("sth", "t,i(s)", 0x0000000d, 0x0000003f),
+    ("sthio", "t,i(s)", 0x0000002d, 0x0000003f),
+    ("stw", "t,i(s)", 0x00000015, 0x0000003f),
+    ("stwio", "t,i(s)", 0x00000035, 0x0000003f),
+    ("sub", "d,s,t", 0x0001c83a, 0x0001f83f),
+    ("sync", "", 0x0001b03a, 0x07fff83f),
+    ("trap", "b", 0x003b683a, 0xfffff83f),
+    ("eret", "", 0xef80083a, 0xffffffff),
+    ("custom", "l,d,s,t", 0x00000032, 0x0000003f),
+    ("wrctl", "c,s", 0x0001703a, 0x07fff83f),
+    ("wrprs", "d,s", 0x0000a03a, 0x07c1f83f),
+    ("xor", "d,s,t", 0x0000f03a, 0x0001f83f),
+    ("xorhi", "t,s,u", 0x0000003c, 0x0000003f),
+    ("xori", "t,s,u", 0x0000001c, 0x0000003f),
+];
+
+fn decode_lh5801(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let fd = bytes[0] == 0xfd;
+    let off = usize::from(fd);
+    if bytes.len() <= off {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let byte = bytes[off];
+    let mut found = None;
+    for &(mnem, opcode, fmt) in LH5801_DESCS {
+        let fd_ok = match fmt & 0x000c {
+            0 => !fd,
+            4 => fd,
+            8 => true,
+            _ => false,
+        };
+        if !fd_ok {
+            continue;
+        }
+        let reg = fmt & 0x0070;
+        if reg == 0x0010 && (byte >> 4) % 4 == 3 {
+            continue;
+        }
+        let mut masked = byte;
+        if reg == 0x0010 {
+            masked &= 0xcf;
+        }
+        if fmt & 0x0080 != 0 {
+            masked &= 0xf1;
+        }
+        if fmt & 0x0100 != 0 {
+            masked &= 0xef;
+        }
+        if masked == opcode || (fmt & 0x0200 != 0 && byte & 1 == 0 && (0xc0..=0xf6).contains(&byte))
+        {
+            found = Some((mnem, fmt));
+            break;
+        }
+    }
+    let Some((mnem, fmt)) = found else {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    };
+    let imm = |i: usize| bytes.get(off + 1 + i).copied().unwrap_or(0);
+    let mnem = if fmt & 0x0080 != 0 {
+        format!(
+            "{}{}{}",
+            &mnem[..1],
+            "chzv".as_bytes()[((byte >> 2) % 4) as usize] as char,
+            if byte & 2 != 0 { 's' } else { 'r' }
+        )
+    } else {
+        mnem.to_string()
+    };
+    let reg_text = match fmt & 0x0070 {
+        0x0020 => "a".to_string(),
+        0x0030 => "s".to_string(),
+        0x0040 => "p".to_string(),
+        _ => {
+            let name = "xyu".as_bytes()[(((byte >> 4) & 3) % 3) as usize] as char;
+            match fmt & 0x0c00 {
+                0 => name.to_string(),
+                0x0400 => format!("{name}l"),
+                0x0800 => format!("{name}h"),
+                _ => {
+                    if fmt & 0x0008 != 0 {
+                        format!("{}({name})", if fd { "#" } else { "" })
+                    } else {
+                        "(null)".to_string()
+                    }
+                }
+            }
+        }
+    };
+    let masked_fmt = fmt & !0x0c00 & !0x0080 & !0x000c;
+    let hash = if fd { "#" } else { "" };
+    let text = match masked_fmt {
+        0x0200 => format!("{mnem} {byte:02x}h"),
+        0 => mnem.clone(),
+        0x0010 | 0x0020 | 0x0030 | 0x0040 => format!("{mnem} {reg_text}"),
+        1 => format!("{mnem} {:02x}h", imm(0)),
+        0x0011 | 0x0021 | 0x0031 | 0x0041 => format!("{mnem} {reg_text}, {:02x}h", imm(0)),
+        0x0101 => format!(
+            "{mnem} {}{:02x}h",
+            if byte & 0x10 != 0 { '-' } else { '+' },
+            imm(0)
+        ),
+        2 => {
+            if fmt & 0x0008 != 0 {
+                format!("{mnem} {hash}({:02x}{:02x}h)", imm(0), imm(1))
+            } else {
+                format!("{mnem} {:02x}{:02x}h", imm(0), imm(1))
+            }
+        }
+        3 => {
+            if fmt & 0x0008 != 0 {
+                format!(
+                    "{mnem} {hash}({:02x}{:02x}h), {:02x}h",
+                    imm(0),
+                    imm(1),
+                    imm(2)
+                )
+            } else {
+                "imm3 invalid format".to_string()
+            }
+        }
+        _ => format!("{mnem}, BUG: unknown format 0x{fmt:x} -> 0x{masked_fmt:x}"),
+    };
+    let size = off + 1 + (fmt & 3) as usize;
+    Ok(split_text(base, bytes, size, text))
+}
+const LH5801_DESCS: &[(&str, u8, u16)] = &[
+    ("adc", 0x02, 0x0410),
+    ("adc", 0x82, 0x0810),
+    ("adc", 0x03, 0x0c18),
+    ("adc", 0xa3, 0x000a),
+    ("adi", 0xb3, 0x0021),
+    ("adi", 0x4f, 0x0c19),
+    ("adi", 0xef, 0x000b),
+    ("dca", 0x8c, 0x0c18),
+    ("adr", 0xca, 0x0014),
+    ("sbc", 0x00, 0x0410),
+    ("sbc", 0x80, 0x0810),
+    ("sbc", 0x01, 0x0c18),
+    ("sbc", 0xa1, 0x000a),
+    ("sbi", 0xb1, 0x0021),
+    ("dcs", 0x0c, 0x0c18),
+    ("and", 0x09, 0x0c18),
+    ("and", 0xa9, 0x000a),
+    ("ani", 0xb9, 0x0021),
+    ("ani", 0x49, 0x0c19),
+    ("ani", 0xe9, 0x000b),
+    ("ora", 0x0b, 0x0c18),
+    ("ora", 0xab, 0x000a),
+    ("ori", 0xbb, 0x0021),
+    ("ori", 0x4b, 0x0c19),
+    ("ori", 0xeb, 0x000b),
+    ("eor", 0x0d, 0x0c18),
+    ("eor", 0xad, 0x000a),
+    ("eai", 0xbd, 0x0001),
+    ("inc", 0xdd, 0x0020),
+    ("inc", 0x40, 0x0410),
+    ("inc", 0x40, 0x0814),
+    ("inc", 0x44, 0x0010),
+    ("dec", 0xdf, 0x0020),
+    ("dec", 0x42, 0x0410),
+    ("dec", 0x42, 0x0814),
+    ("dec", 0x46, 0x0010),
+    ("cpa", 0x06, 0x0410),
+    ("cpa", 0x86, 0x0810),
+    ("cpa", 0x07, 0x0c18),
+    ("cpa", 0xa7, 0x000a),
+    ("cpi", 0x4e, 0x0411),
+    ("cpi", 0x4c, 0x0811),
+    ("cpi", 0xb7, 0x0021),
+    ("bit", 0x0f, 0x0c18),
+    ("bit", 0xaf, 0x000a),
+    ("bii", 0xbf, 0x0021),
+    ("bii", 0x4d, 0x0c19),
+    ("bii", 0xed, 0x000b),
+    ("lda", 0x04, 0x0410),
+    ("lda", 0x84, 0x0810),
+    ("lda", 0x05, 0x0c18),
+    ("lda", 0xa5, 0x000a),
+    ("lde", 0x47, 0x0010),
+    ("lin", 0x45, 0x0010),
+    ("ldi", 0x4a, 0x0411),
+    ("ldi", 0x48, 0x0811),
+    ("ldi", 0xb5, 0x0021),
+    ("ldi", 0xaa, 0x0032),
+    ("ldx", 0x08, 0x0014),
+    ("ldx", 0x48, 0x0034),
+    ("ldx", 0x58, 0x0044),
+    ("sta", 0x0a, 0x0410),
+    ("sta", 0x08, 0x0810),
+    ("sta", 0x0e, 0x0c18),
+    ("sta", 0xae, 0x000a),
+    ("sde", 0x43, 0x0010),
+    ("sin", 0x41, 0x0010),
+    ("stx", 0x4a, 0x0014),
+    ("stx", 0x4e, 0x0034),
+    ("stx", 0x5e, 0x0044),
+    ("psh", 0xc8, 0x0024),
+    ("psh", 0x88, 0x0014),
+    ("pop", 0x8a, 0x0024),
+    ("pop", 0x0a, 0x0014),
+    ("att", 0xec, 0x0004),
+    ("tta", 0xaa, 0x0004),
+    ("tin", 0xf5, 0x0000),
+    ("cin", 0xf7, 0x0000),
+    ("rol", 0xdd, 0x0000),
+    ("ror", 0xd1, 0x0000),
+    ("shl", 0xd9, 0x0000),
+    ("shr", 0xd5, 0x0000),
+    ("drl", 0xd7, 0x0000),
+    ("drr", 0xd3, 0x0000),
+    ("aex", 0xf1, 0x0000),
+    ("am0", 0xce, 0x0004),
+    ("am1", 0xde, 0x0004),
+    ("cdv", 0x8e, 0x0004),
+    ("atp", 0xcc, 0x0004),
+    ("sdp", 0xc1, 0x0004),
+    ("rdp", 0xc0, 0x0004),
+    ("spu", 0xe1, 0x0000),
+    ("rpu", 0xe3, 0x0000),
+    ("spv", 0xa8, 0x0000),
+    ("rpv", 0xb8, 0x0000),
+    ("ita", 0xba, 0x0004),
+    ("rie", 0xbe, 0x0004),
+    ("sie", 0x81, 0x0004),
+    ("hlt", 0xb1, 0x0004),
+    ("off", 0x4c, 0x0004),
+    ("nop", 0x38, 0x0000),
+    ("sec", 0xfb, 0x0000),
+    ("rec", 0xf9, 0x0000),
+    ("jmp", 0xba, 0x0002),
+    ("bch", 0x8e, 0x0101),
+    ("bcc", 0x81, 0x0181),
+    ("lop", 0x88, 0x0001),
+    ("sjp", 0xbe, 0x0002),
+    ("vej", 0xc0, 0x0200),
+    ("vcc", 0xc1, 0x0081),
+    ("vmj", 0xcd, 0x0001),
+    ("rtn", 0x9a, 0x0000),
+    ("rti", 0x8a, 0x0000),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9128,6 +9795,37 @@ mod tests {
             (Arch::I4004, &[0x20, 0x34], "fim r0r1, 0x34", 2),
             (Arch::I4004, &[0x21], "src r0", 1),
             (Arch::I4004, &[0xfe], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn v810_nios2_lh5801_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::V810, &[0x00, 0x00], "mov r0, r0", 2),
+            (Arch::V810, &[0x00], "invalid", 1),
+            (Arch::V810, &[0xff, 0xff], "invalid", 1),
+            (Arch::V810, &[0x00, 0xa0], "invalid", 1),
+            (
+                Arch::V810,
+                &[0x00, 0xa0, 0x34, 0x12],
+                "movea 0x1234, r0, r0",
+                4,
+            ),
+            (Arch::V810, &[0x00, 0x66], "reti", 2),
+            (Arch::Nios2, &[0x00, 0x00, 0x00, 0x00], "call 0x00000000", 4),
+            (Arch::Nios2, &[0x06, 0x00, 0x00, 0x00], "br 0x00000004", 4),
+            (Arch::Nios2, &[0x00], "truncated", 1),
+            (Arch::Nios2, &[0xff, 0xff, 0xff, 0xff], "invalid", 1),
+            (Arch::Lh5801, &[0x00], "sbc xl", 1),
+            (Arch::Lh5801, &[0xfd], "invalid", 1),
+            (Arch::Lh5801, &[0xb3], "adi a, 00h", 1),
+            (Arch::Lh5801, &[0xb3, 0x34], "adi a, 34h", 2),
+            (Arch::Lh5801, &[0xff], "invalid", 1),
+            (Arch::Lh5801, &[0xc0], "vej c0h", 1),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

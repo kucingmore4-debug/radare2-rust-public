@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-271 / 558 done.
+274 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 46 / 90 done
+- Architectures: 49 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -107,7 +107,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] jdh8 (round 31; jdh8dis.c port incl. whole-buffer size and truncated-invalid; diff_probe.py 64/64 with propeller/sm5xx)
 - [ ] kvx
 - [ ] lanai
-- [ ] lh5801
+- [x] lh5801
 - [x] lm32
 - [ ] loongarch
 - [ ] lua
@@ -121,7 +121,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] mips_gnu
 - [x] msp430
 - [ ] nds32
-- [ ] nios2
+- [x] nios2
 - [x] null (round 29; registers as arch "none", every byte decodes one-byte invalid, no regs; diff_probe.py 5/5)
 - [x] or1k
 - [x] pdp11
@@ -151,7 +151,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] tricore
 - [x] tricore_cs
 - [x] uxn (round 30; 256-mnemonic table + operand-length quirks from uxndisass.inc.c; diff_probe.py 22/22 with ws)
-- [ ] v810
+- [x] v810
 - [ ] v850
 - [ ] vax
 - [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
