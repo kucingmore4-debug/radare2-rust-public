@@ -1392,3 +1392,18 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   reverse scan, movh.a/lea state thread-local, plain `tricore`
   is GNU while `tricore.cs` stays capstone). The stale parity
   summary arch count (82) was corrected on the way to 86/90.
+
+## Round 50 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 49, so
+  symdiff stays 3,397 and the headline stays 114/120. Re-checked
+  the only-ref/only-ours split against the saved reference lists:
+  only-ours are `fcn.*` prologue extras, and the 66 arm64-libcocos
+  `sym.plt.*` only-ref are exactly the `b`-reached stubs whose
+  seeding was already measured net-negative (~2,480 extras), so
+  no proven-negative approach was retried. Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites.
+- prg is force-only in the reference (check always false), so
+  round 50 adds the forced-format path (`rabin2 -F`) instead of
+  claiming PRG by content; unknown `-F` names autodetect and a
+  failed forced check is an open error, matching the reference.

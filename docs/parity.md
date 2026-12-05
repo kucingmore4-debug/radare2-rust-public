@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-311 / 558 done.
+314 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 69 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -17,7 +17,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - Language plugins: 0 / 17 done
 - Egg plugins: 0 / 6 done
 - Breakpoint plugins: 9 / 9 done
-- Analysis plugins: 0 / 14 done
+- Analysis plugins: 1 / 14 done
 - Core plugins: 1 / 5 done
 - ESIL plugins: 3 / 3 done
 - Hash / transform plugins: 51 / 51 done
@@ -226,8 +226,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] pe64
 - [x] pebble (round 18; Pebble app + resource packs, 256/512-entry tables; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] pef (round 20; "Joy!peff", pwpc, pidata unpacker + reloc bytecode VM, loader imports/exports, main/init/fini entries; diff_probe.py 11/11 on game.pef; reference bintype is "cfm" (rclass), ours "pef")
-- [ ] prg
-- [ ] prj
+- [x] prg (round 50; no magic, forced via `rabin2 -F prg`/`parse_forced`, 6502/8, RWX section + entry at load address, 0xffff base = 0; diff_probe.py 43/43 with prj/anal_null)
+- [x] prj (round 50; RPRJ magic >= 8 bytes, info-only, no sections/entries/strings, bits 64; diff_probe.py 43/43)
 - [x] psxexe
 - [x] pyc
 - [ ] qnx
@@ -455,7 +455,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] anal_gopclntab
 - [ ] anal_jmptbl_arm64
 - [ ] anal_jni
-- [ ] anal_null
+- [x] anal_null (round 50; `a:null` no-op, `a:null?` help line in shell; diff_probe.py 43/43)
 - [ ] anal_path
 - [ ] anal_sbpf
 - [ ] anal_six

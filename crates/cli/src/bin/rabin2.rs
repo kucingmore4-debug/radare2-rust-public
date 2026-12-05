@@ -68,12 +68,22 @@ struct Args {
     /// JSON output.
     #[arg(short, long)]
     json: bool,
+
+    /// Force the bin plugin by name (e.g. prg, which has no magic).
+    #[arg(short = 'F', long = "force")]
+    force: Option<String>,
 }
 
 fn main() -> Result<()> {
     r2cli::reset_sigpipe();
     let args = Args::parse();
-    let core = open_core(Some(&args.file), false)?;
+    let mut core = open_core(Some(&args.file), false)?;
+    if let Some(name) = &args.force
+        && !core.reload_bin_forced(name)
+    {
+        eprintln!("ERROR: Cannot open file");
+        std::process::exit(1);
+    }
     let any = args.info
         || args.sections
         || args.segments

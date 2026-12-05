@@ -198,6 +198,10 @@ fn dispatch_parsed(core: &mut Core, p: &Parsed) -> Result<Outcome> {
         "p8" => cmd_hex(core, &args),
         "ps" => cmd_string(core, &args),
         "aaa" => cmd_analyze(core),
+        // anal_null plugin: `a:null` does nothing, `a:null?` is
+        // its help line (libr/anal/p/anal_null.c).
+        "a:null" => Ok(Outcome::empty()),
+        "a:null?" => Ok(Outcome::text("| a:null    do nothing")),
         "java" => crate::java::cmd_java(core, &p.args),
         "afl" => cmd_functions(core, p.json),
         "af" => cmd_add_function(core, &args),
@@ -831,6 +835,13 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&run(&mut c, "ij")).unwrap();
         assert_eq!(j["size"], 26);
         assert!(run(&mut c, "iz").contains("hello world, hello radare!"));
+    }
+
+    #[test]
+    fn anal_null_plugin() {
+        let mut c = core();
+        assert_eq!(run(&mut c, "a:null"), "");
+        assert_eq!(run(&mut c, "a:null?"), "| a:null    do nothing");
     }
 
     #[test]

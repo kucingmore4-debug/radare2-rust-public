@@ -63,6 +63,8 @@ pub enum BinFormat {
     Java,
     Dyldcache,
     XnuKernelcache,
+    Prg,
+    Prj,
     Null,
 }
 
@@ -128,6 +130,8 @@ impl BinFormat {
             BinFormat::Java => "java",
             BinFormat::Dyldcache => "dyldcache",
             BinFormat::XnuKernelcache => "kernelcache",
+            BinFormat::Prg => "prg",
+            BinFormat::Prj => "prj",
             BinFormat::Null => "null",
         }
     }
@@ -138,6 +142,7 @@ impl BinFormat {
             BinFormat::Sms => 8,
             BinFormat::Msx => 8,
             BinFormat::Avr => 8,
+            BinFormat::Prg => 8,
             BinFormat::Bios => 16,
             BinFormat::Sfc => 16,
             BinFormat::Tic => 16,

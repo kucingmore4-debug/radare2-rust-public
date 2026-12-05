@@ -244,6 +244,29 @@ impl Core {
         }
     }
 
+    /// Re-parse the open file with a forced bin plugin name
+    /// (`rabin2 -F prg`). False when the forced plugin's check
+    /// fails, like the reference refusing to open the file.
+    pub fn reload_bin_forced(&mut self, name: &str) -> bool {
+        let data = match self.io.as_slice() {
+            Some(data) => data.to_vec(),
+            None => match self.read_all() {
+                Ok(data) => data,
+                Err(_) => return false,
+            },
+        };
+        if r2bin::parse_forced(&data, name).is_err() {
+            return false;
+        }
+        self.bin = Some(BinInfo::parse_forced(&data, name));
+        if let Some(bin) = &self.bin {
+            self.config.set_str("asm.arch", bin.arch.clone());
+            self.config.set_str("arch.endian", bin.endian.clone());
+            self.config.set_int("asm.bits", bin.bits as i64);
+        }
+        true
+    }
+
     /// Whole file contents, for the operations that scan it end to end.
     fn read_all(&self) -> Result<Vec<u8>> {
         Ok(self.io.read_vec_at(0, self.size() as usize)?)

@@ -1,0 +1,38 @@
+{
+  "arm64-v8a/libgame.so": {
+    "ours": {
+      "ms": 1418.5725946666664,
+      "rss_mib": 44.22265625
+    }
+  },
+  "arm64-v8a/libcocos2dcpp.so": {
+    "ours": {
+      "ms": 7427.261993666666,
+      "rss_mib": 160.30338541666666
+    }
+  },
+  "arm64-v8a/libUE4.so": {
+    "ours": {
+      "ms": 17870.842837999997,
+      "rss_mib": 404.58203125
+    }
+  },
+  "armeabi-v7a/libgame.so": {
+    "ours": {
+      "ms": 1348.2112686666667,
+      "rss_mib": 24.138020833333332
+    }
+  },
+  "armeabi-v7a/libcocos2dcpp.so": {
+    "ours": {
+      "ms": 10190.522691,
+      "rss_mib": 112.98697916666667
+    }
+  },
+  "armeabi-v7a/libUE4.so": {
+    "ours": {
+      "ms": 10547.840733000001,
+      "rss_mib": 111.87109375
+    }
+  }
+}

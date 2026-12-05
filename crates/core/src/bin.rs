@@ -58,6 +58,8 @@ pub enum FileFormat {
     Java,
     Dyldcache,
     XnuKernelcache,
+    Prg,
+    Prj,
     Null,
     #[default]
     Unknown,
@@ -120,6 +122,8 @@ impl std::fmt::Display for FileFormat {
             FileFormat::Java => "java",
             FileFormat::Dyldcache => "dyldcache",
             FileFormat::XnuKernelcache => "kernelcache",
+            FileFormat::Prg => "prg",
+            FileFormat::Prj => "prj",
             FileFormat::Null => "null",
             FileFormat::Unknown => "unknown",
         };
@@ -244,7 +248,19 @@ pub struct PltLayout {
 
 impl BinInfo {
     pub fn parse(data: &[u8]) -> Self {
-        let Ok(bin) = r2bin::parse_light(data) else {
+        Self::from_parsed(r2bin::parse_light(data))
+    }
+
+    /// Like `parse`, but with a forced bin plugin name
+    /// (`rabin2 -F prg`); a failed forced check yields the null
+    /// format, and callers that must report the failure use
+    /// `r2bin::parse_forced` first.
+    pub fn parse_forced(data: &[u8], name: &str) -> Self {
+        Self::from_parsed(r2bin::parse_forced(data, name))
+    }
+
+    fn from_parsed(parsed: r2bin::Result<r2bin::BinFile>) -> Self {
+        let Ok(bin) = parsed else {
             // No plugin recognized the file: the reference's
             // dummy null bin loader claims it (format "null").
             return BinInfo {
@@ -316,6 +332,8 @@ impl BinInfo {
                 r2bin::BinFormat::Java => FileFormat::Java,
                 r2bin::BinFormat::Dyldcache => FileFormat::Dyldcache,
                 r2bin::BinFormat::XnuKernelcache => FileFormat::XnuKernelcache,
+                r2bin::BinFormat::Prg => FileFormat::Prg,
+                r2bin::BinFormat::Prj => FileFormat::Prj,
                 r2bin::BinFormat::Coff => FileFormat::Unknown,
                 r2bin::BinFormat::Null => FileFormat::Null,
             },
@@ -421,6 +439,9 @@ impl BinInfo {
                 r2bin::BinFormat::Dyldcache => "iOS".into(),
                 // And for kernelcaches (os iOS, subsys xnu).
                 r2bin::BinFormat::XnuKernelcache => "iOS".into(),
+                r2bin::BinFormat::Prg => "c64".into(),
+                // The reference reports no OS (or arch) for PRJ.
+                r2bin::BinFormat::Prj => "".into(),
                 _ => "darwin".into(),
             },
             entry: info.entry,
@@ -472,6 +493,9 @@ impl BinInfo {
                 .filter_map(|r| r.addend.map(|a| (r.addr, a as u64)))
                 .collect(),
         };
+        if info.format == r2bin::BinFormat::Prj {
+            out.arch = String::new();
+        }
         out.symbols = Self::map_symbols(&bin, info.arch, out.plt.as_ref());
         out
     }

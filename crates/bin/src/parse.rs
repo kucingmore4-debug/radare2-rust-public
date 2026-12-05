@@ -75,6 +75,87 @@ pub fn parse_light(data: &[u8]) -> Result<BinFile> {
     })
 }
 
+/// Parse with a forced bin plugin name (`rabin2 -F <name>`). Only
+/// `prg` (no magic; its check always fails, so forcing is the only
+/// way to load it) and `prj` are forceable here; an unknown name
+/// falls back to autodetection, like the reference, while a known
+/// name whose check fails is an error.
+pub fn parse_forced(data: &[u8], name: &str) -> Result<BinFile> {
+    let mut bin = match name {
+        "prg" => from_prg(data),
+        "prj" => {
+            if data.len() < 8 || !data.starts_with(b"RPRJ") {
+                return Err(Error::Unsupported("not a prj file".into()));
+            }
+            from_prj()
+        }
+        _ => return parse_light(data),
+    };
+    fill_entries(&mut bin);
+    Ok(bin)
+}
+
+/// Commodore 64 PRG (`libr/bin/p/bin_prg.c`): a little-endian u16
+/// load address (0xffff means 0) followed by the program image,
+/// exposed as one RWX `prg` section and the entry point. Files
+/// under two bytes have no section but still report the entry.
+fn from_prg(data: &[u8]) -> BinFile {
+    let base = rd16le0(data, 0);
+    let baddr = if base != u16::MAX { base as u64 } else { 0 };
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Prg,
+            arch: Arch::M6502,
+            bits: 8,
+            endian: Endian::Little,
+            entry: baddr,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+    if data.len() >= 2 {
+        let size = (data.len() - 2) as u64;
+        out.sections.push(Section {
+            name: "prg".to_string(),
+            vaddr: baddr,
+            paddr: 2,
+            size,
+            vsize: size,
+            perm: Perm::RWX,
+            flags: 0,
+            is_segment: false,
+            is_data: false,
+        });
+    }
+    out.entries.push(Entry {
+        baddr,
+        ..Entry::program(2, baddr)
+    });
+    out
+}
+
+/// Radare2 project (`libr/bin/p/bin_prj.c`): info only, no
+/// sections, entries or strings; arch is unset, bits 64.
+fn from_prj() -> BinFile {
+    BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Prj,
+            arch: Arch::Any,
+            bits: 64,
+            endian: Endian::Little,
+            entry: 0,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    }
+}
+
 /// Virtual address to file offset through the section table, or
 /// `None` when no section holds the address.
 fn v2p(sections: &[Section], vaddr: u64) -> Option<u64> {
@@ -153,6 +234,8 @@ fn fill_entries(bin: &mut BinFile) {
             // list: empty there means the reference shows no entry.
             | BinFormat::Elf32
             | BinFormat::Elf64
+            // PRJ has no entries callback in the reference.
+            | BinFormat::Prj
     ) {
         return;
     }
@@ -197,6 +280,11 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // two-byte check the reference `r_bin_plugin_te.check` uses. They are
     // parsed by hand below (from_te) instead of goblin, so the reference's
     // own stripped-size rebase math can be reproduced exactly.
+    // Radare2 project files start with "RPRJ" and need at least
+    // the 8-byte header the reference check reads (bin_prj.c).
+    if data.len() >= 8 && data.starts_with(b"RPRJ") {
+        return Ok(vec![from_prj()]);
+    }
     if data.starts_with(b"VZ") {
         return Ok(vec![from_te(data)?]);
     }
@@ -13206,6 +13294,54 @@ fn from_dyldcache(data: &[u8], _extract: bool) -> Result<BinFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prg_forced_and_prj_magic() {
+        // PRG: load address 0x0801, one RWX section, entry there.
+        let bin = parse_forced(&[0x01, 0x08, 0x0b, 0x08, 0x0a, 0x00], "prg").unwrap();
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!(info.format, BinFormat::Prg);
+        assert_eq!(info.arch, Arch::M6502);
+        assert_eq!(info.bits, 8);
+        assert_eq!(bin.sections.len(), 1);
+        assert_eq!(bin.sections[0].name, "prg");
+        assert_eq!(bin.sections[0].paddr, 2);
+        assert_eq!(bin.sections[0].vaddr, 0x801);
+        assert_eq!(bin.sections[0].size, 4);
+        assert_eq!(bin.sections[0].perm, Perm::RWX);
+        assert_eq!(bin.entries[0].paddr, 2);
+        assert_eq!(bin.entries[0].vaddr, 0x801);
+        // 0xffff load address means base 0; under two bytes, no section.
+        let bin = parse_forced(&[0xff, 0xff, 1, 2], "prg").unwrap();
+        assert_eq!(bin.entries[0].vaddr, 0);
+        let bin = parse_forced(&[0x01], "prg").unwrap();
+        assert!(bin.sections.is_empty());
+        assert_eq!(bin.entries[0].vaddr, 0);
+        // PRG has no magic: autodetection must not claim it.
+        assert_ne!(
+            parse(&[0x01, 0x08, 0x0b, 0x08])
+                .ok()
+                .and_then(|b| b.format()),
+            Some(BinFormat::Prg)
+        );
+        // PRJ: RPRJ magic, info only, no entries; forced check fails
+        // on other data, unknown forced names autodetect.
+        let bin = parse(b"RPRJ\x01\x00\x00\x00hello").unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Prj));
+        assert!(bin.sections.is_empty() && bin.entries.is_empty());
+        assert!(parse_forced(b"nope-nope", "prj").is_err());
+        assert_eq!(
+            parse_forced(b"RPRJ\x01\x00\x00\x00x", "bogus")
+                .unwrap()
+                .format(),
+            Some(BinFormat::Prj)
+        );
+        // Short RPRJ prefix is not a project file.
+        assert_ne!(
+            parse(b"RPRJ\x01").ok().and_then(|b| b.format()),
+            Some(BinFormat::Prj)
+        );
+    }
 
     fn elf64_minimal() -> Vec<u8> {
         let mut b = vec![0u8; 64];
