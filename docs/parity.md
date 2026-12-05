@@ -4,7 +4,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-307 / 558 done.
+309 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
@@ -105,7 +105,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] i8080
 - [x] java (round 25; Arch::Java, 32-bit, regs pc/sp/bp/r0 + l0-l15, fallback decoder over the 256-entry reference opcode table; rasm2 -a java -d battery + pd mnemonic/size exact vs reference, see docs/round25/parity.md)
 - [x] jdh8 (round 31; jdh8dis.c port incl. whole-buffer size and truncated-invalid; diff_probe.py 64/64 with propeller/sm5xx)
-- [ ] kvx
+- [x] kvx (round 48; kv3.opc table port, VLIW bundle slot serving with thread-local bundle cache, extension-opens-slot and failed-bundle shadowing quirks; diff_probe.py 469945/469945 with pyc)
 - [x] lanai (round 43; lanai-opc table pre-sorted by reference compare_opcodes, zero-padded 4-byte decode, unmatched word as hex; diff_probe.py 232161/232161 with vax/s390_gnu)
 - [x] lh5801
 - [x] lm32
@@ -132,7 +132,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] ppc_nz (round 44; nzasm.c 47-mnemonic assembler with bits/endian session config, decode via ppc capstone like the reference; diff_probe.py 420234/420234)
 - [x] propeller (round 31; propeller_disas.c port incl. clkset/(null)/subx bugs and con-0 nop; diff_probe.py 64/64)
 - [x] ptx (round 39; sass table, default cpu sm_86 so sm_90/sm_110 forms invalid, 16-byte size; diff_probe.py 26709/26709)
-- [ ] pyc
+- [x] pyc (round 48; decode requires a pyc bin/code object in the reference, one-byte invalid without one; diff_probe.py 469945/469945)
 - [x] riscv
 - [x] riscv_cs
 - [x] rsp (round 40; rsp_idec.c escape-table decoder incl. COP2 vector forms and IMEM target masking; diff_probe.py 98251/98251)

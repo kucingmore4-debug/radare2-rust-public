@@ -1026,6 +1026,9 @@ impl Disassembler {
                 Arch::Wasm | Arch::Fslsp | Arch::Dis | Arch::Cil | Arch::Pickle | Arch::Ebc
             ) {
                 64
+            } else if self.arch == Arch::Kvx {
+                // A kvx bundle is up to 8 syllables.
+                32
             } else {
                 16
             };

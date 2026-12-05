@@ -90,6 +90,8 @@ pub enum Arch {
     Cris,
     V850,
     Nds32,
+    Kvx,
+    Pyc,
 }
 
 impl Arch {
@@ -184,6 +186,8 @@ impl Arch {
             Arch::Cris => "cris",
             Arch::V850 => "v850",
             Arch::Nds32 => "nds32",
+            Arch::Kvx => "kvx",
+            Arch::Pyc => "pyc",
         }
     }
 
@@ -233,6 +237,8 @@ impl Arch {
             "cris" => Arch::Cris,
             "v850" => Arch::V850,
             "nds32" => Arch::Nds32,
+            "kvx" => Arch::Kvx,
+            "pyc" => Arch::Pyc,
             "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
             "none" => Arch::Null,
@@ -357,6 +363,7 @@ impl Arch {
             | Arch::Cris
             | Arch::V850
             | Arch::Nds32
+            | Arch::Pyc
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -374,6 +381,7 @@ impl Arch {
             | Arch::X86Nasm
             | Arch::LoongArch
             | Arch::Sbpf
+            | Arch::Kvx
             | Arch::Ptx => 64,
         }
     }
@@ -480,6 +488,8 @@ impl Arch {
                 | Arch::Cris
                 | Arch::V850
                 | Arch::Nds32
+                | Arch::Kvx
+                | Arch::Pyc
         )
     }
 
@@ -552,6 +562,8 @@ impl Arch {
                 | Arch::Cris
                 | Arch::V850
                 | Arch::Nds32
+                | Arch::Kvx
+                | Arch::Pyc
         )
     }
 
@@ -643,6 +655,8 @@ impl Arch {
             Arch::Cris,
             Arch::V850,
             Arch::Nds32,
+            Arch::Kvx,
+            Arch::Pyc,
         ]
     }
 }

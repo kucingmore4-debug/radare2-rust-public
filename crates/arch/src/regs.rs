@@ -660,6 +660,17 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "t4", "r21", "t5", "r22", "t6", "r23", "t7", "r24", "t8", "r25", "t9", "r26", "p0",
             "r27", "p1", "r28", "s9", "fp", "r29", "gp", "r30", "lp", "lr", "r31", "sp", "pc",
         ],
+        // kvx plugin regs: r0-r63 (sp=r12, ra) plus pc.
+        Arch::Kvx => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "r26", "r27", "r28", "r29", "r30", "r31", "r32", "r33", "r34", "r35", "r36", "r37",
+            "r38", "r39", "r40", "r41", "r42", "r43", "r44", "r45", "r46", "r47", "r48", "r49",
+            "r50", "r51", "r52", "r53", "r54", "r55", "r56", "r57", "r58", "r59", "r60", "r61",
+            "r62", "r63", "ra", "pc",
+        ],
+        // pyc plugin regs: a0-a3, r0, sp, pc, bp.
+        Arch::Pyc => &["a0", "a1", "a2", "a3", "r0", "sp", "pc", "bp"],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -693,7 +704,9 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Sbpf
         | Arch::Cris
         | Arch::V850
-        | Arch::Nds32 => "pc",
+        | Arch::Nds32
+        | Arch::Kvx
+        | Arch::Pyc => "pc",
         Arch::Java
         | Arch::Null
         | Arch::Uxn
@@ -771,6 +784,8 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Cris => "r14",
         Arch::V850 => "sp",
         Arch::Nds32 => "sp",
+        Arch::Kvx => "r12",
+        Arch::Pyc => "sp",
         Arch::TriCore => "a10",
         Arch::Java
         | Arch::Null

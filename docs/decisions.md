@@ -1367,3 +1367,16 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   one byte; nds32 words always big-endian, FPU switch
   fallthrough to fls/fss, plugin invalid/unknown
   post-processing, 32-bit unsigned branch targets).
+
+## Round 48 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 47, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- kvx/pyc arch ports preserve reference behavior (kvx bundle
+  serving from session state, here thread-local; extension
+  syllable opens a fresh slot; failed bundle shadows following
+  addresses; odd/even decoders swapped; pyc decode false
+  without a bin code object). kvx probe uses reference `r2 pD`
+  because reference rasm2 advances two bytes past a failed
+  bundle decode, unlike pd.

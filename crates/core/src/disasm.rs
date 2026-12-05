@@ -55,6 +55,8 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("cris", _) => Arch::Cris,
         ("v850", _) => Arch::V850,
         ("nds32", _) => Arch::Nds32,
+        ("kvx", _) => Arch::Kvx,
+        ("pyc", _) => Arch::Pyc,
         ("tricore" | "tricore_cs", _) => Arch::TriCore,
         ("6502" | "m6502", _) => Arch::M6502,
         ("6502_cs" | "6502.cs", _) => Arch::M6502Cs,
