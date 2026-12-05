@@ -93,6 +93,8 @@ pub fn parse_forced(data: &[u8], name: &str) -> Result<BinFile> {
         "pcap" => from_pcap(data).ok_or_else(|| Error::Unsupported("not a pcap file".into()))?,
         "som" => from_som(data).ok_or_else(|| Error::Unsupported("not a som file".into()))?,
         "vsf" => from_vsf(data).ok_or_else(|| Error::Unsupported("not a vsf file".into()))?,
+        "lua" => from_lua(data).ok_or_else(|| Error::Unsupported("not a lua file".into()))?,
+        "xbe" => from_xbe(data).ok_or_else(|| Error::Unsupported("not a xbe file".into()))?,
         _ => return parse_light(data),
     };
     fill_entries(&mut bin);
@@ -1425,6 +1427,798 @@ fn from_vsf(data: &[u8]) -> Option<BinFile> {
     Some(out)
 }
 
+/// Compiled Lua (`libr/bin/p/bin_lua.c` + `format/lua/lua.c`):
+/// 5.3/5.4/5.5 headers, recursive function prototypes. Sections
+/// are segments in the reference (`rabin2 -SS`), emitted
+/// post-order (nested prototypes before their parent), as are
+/// the per-function symbols. A valid header loads even when the
+/// root function then fails to parse; whatever nested functions
+/// completed stay listed and no entry is reported.
+struct LuaHeader {
+    ver: u8,
+    is_le: bool,
+    int_size: usize,
+    size_size: usize,
+    instruction_size: usize,
+    lua_int_size: usize,
+    lua_number_size: usize,
+    header_size: usize,
+    symbols: Vec<Symbol>,
+}
+
+fn lua_symbol(name: String, addr: u64, size: u64, kind: SymbolKind) -> Symbol {
+    Symbol {
+        name,
+        addr,
+        size,
+        kind,
+        bind: SymbolBind::Unknown,
+        is_import: false,
+    }
+}
+
+fn lua_header(data: &[u8]) -> Option<LuaHeader> {
+    if !data.starts_with(b"\x1bLua") {
+        return None;
+    }
+    let mut lh = LuaHeader {
+        ver: 0,
+        is_le: true,
+        int_size: 4,
+        size_size: 8,
+        instruction_size: 4,
+        lua_int_size: 8,
+        lua_number_size: 8,
+        header_size: 0,
+        symbols: Vec::new(),
+    };
+    let mut pos = 4usize;
+    let mark = |lh: &mut LuaHeader, pos: usize, name: &str, start: usize| {
+        if pos > start {
+            lh.symbols.push(lua_symbol(
+                name.to_string(),
+                start as u64,
+                (pos - start) as u64,
+                SymbolKind::Unknown,
+            ));
+        }
+        pos
+    };
+    let byte = |data: &[u8], pos: &mut usize| -> Option<u8> {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        Some(b)
+    };
+    let valid_size = |data: &[u8], pos: &mut usize| -> Option<usize> {
+        let n = byte(data, pos)? as usize;
+        matches!(n, 2 | 4 | 8).then_some(n)
+    };
+    let read_int = |data: &[u8], pos: &mut usize, size: usize, le: bool| -> Option<u64> {
+        let bytes = data.get(*pos..*pos + size)?;
+        *pos += size;
+        let mut v = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            v |= (b as u64) << (8 * if le { i } else { size - 1 - i });
+        }
+        Some(v)
+    };
+    let mut where_ = mark(&mut lh, pos, "lua-header", 0);
+    lh.ver = byte(data, &mut pos)?;
+    if !(0x53..=0x55).contains(&lh.ver) {
+        return None;
+    }
+    where_ = mark(&mut lh, pos, "lua-version", where_);
+    byte(data, &mut pos)?; // format, unchecked
+    where_ = mark(&mut lh, pos, "lua-format", where_);
+    if data.get(pos..pos + 6)? != b"\x19\x93\r\n\x1a\n" {
+        return None;
+    }
+    pos += 6;
+    where_ = mark(&mut lh, pos, "stringterminators", where_);
+    // checkInteger with endian detection: try current, flip once.
+    let check_int = |lh: &mut LuaHeader,
+                     data: &[u8],
+                     pos: &mut usize,
+                     size: usize,
+                     expected: u64,
+                     detect: bool|
+     -> bool {
+        let mask = u64::MAX >> (64 - size * 8);
+        let start = *pos;
+        let Some(v) = read_int(data, pos, size, lh.is_le) else {
+            return false;
+        };
+        if v == expected & mask {
+            return true;
+        }
+        if detect {
+            lh.is_le = !lh.is_le;
+            *pos = start;
+            return read_int(data, pos, size, lh.is_le) == Some(expected & mask);
+        }
+        false
+    };
+    if lh.ver == 0x53 || lh.ver == 0x55 {
+        lh.int_size = valid_size(data, &mut pos)?;
+        where_ = mark(&mut lh, pos, "int-size", where_);
+        if lh.ver == 0x53 {
+            lh.size_size = valid_size(data, &mut pos)?;
+            where_ = mark(&mut lh, pos, "size-size", where_);
+        } else {
+            let size = lh.int_size;
+            if !check_int(&mut lh, data, &mut pos, size, (-0x5678i64) as u64, true) {
+                return None;
+            }
+            where_ = mark(&mut lh, pos, "check-c-int", where_);
+        }
+    }
+    lh.instruction_size = valid_size(data, &mut pos)?;
+    where_ = mark(&mut lh, pos, "instruction-size", where_);
+    if lh.instruction_size != 4 {
+        return None;
+    }
+    if lh.ver == 0x55 {
+        let size = lh.instruction_size;
+        if !check_int(&mut lh, data, &mut pos, size, 0x1234_5678, false) {
+            return None;
+        }
+        where_ = mark(&mut lh, pos, "check-instruction", where_);
+    }
+    lh.lua_int_size = valid_size(data, &mut pos)?;
+    where_ = mark(&mut lh, pos, "lua-int-size", where_);
+    if lh.ver != 0x55 {
+        lh.lua_number_size = valid_size(data, &mut pos)?;
+        where_ = mark(&mut lh, pos, "lua-number-size", where_);
+    }
+    let expected = if lh.ver == 0x55 {
+        (-0x5678i64) as u64
+    } else {
+        0x5678
+    };
+    let (size, detect) = (lh.lua_int_size, lh.ver != 0x55);
+    if !check_int(&mut lh, data, &mut pos, size, expected, detect) {
+        return None;
+    }
+    where_ = mark(&mut lh, pos, "check-int", where_);
+    if lh.ver == 0x55 {
+        lh.lua_number_size = valid_size(data, &mut pos)?;
+        where_ = mark(&mut lh, pos, "lua-number-size", where_);
+    }
+    let num_bits = read_int(data, &mut pos, lh.lua_number_size, lh.is_le)?;
+    let want = if lh.ver == 0x55 { -370.5 } else { 370.5 };
+    if f64::from_bits(num_bits) != want {
+        return None;
+    }
+    where_ = mark(&mut lh, pos, "check-number", where_);
+    byte(data, &mut pos)?; // upvalues
+    where_ = mark(&mut lh, pos, "upvalues", where_);
+    lh.header_size = where_;
+    Some(lh)
+}
+
+struct LuaFunc {
+    offset: usize,
+    name: String,
+    line_offset: usize,
+    lastline_offset: usize,
+    code_offset: usize,
+    code_start: usize,
+    code_size: u64,
+    code_count_size: u64,
+    const_offset: usize,
+    const_count_size: u64,
+    upvalue_offset: usize,
+    upvalue_count_size: u64,
+    protos_offset: usize,
+    protos_count_size: u64,
+    debug_offset: usize,
+    size: usize,
+}
+
+struct LuaParser<'a> {
+    lh: &'a LuaHeader,
+    data: &'a [u8],
+    strings: Vec<BinString>,
+    stored: Vec<(usize, usize)>,
+    funcs: Vec<LuaFunc>,
+}
+
+impl LuaParser<'_> {
+    fn has(&self, offset: usize, len: usize) -> bool {
+        offset <= self.data.len() && len <= self.data.len() - offset
+    }
+
+    fn read_count(&self, offset: &mut usize) -> Option<(u64, u64)> {
+        let start = *offset;
+        let mut n = 0u64;
+        if self.lh.ver >= 0x54 {
+            loop {
+                if !self.has(*offset, 1) || *offset - start >= 10 {
+                    return None;
+                }
+                let b = self.data[*offset];
+                *offset += 1;
+                if n > (u64::MAX - (b & 0x7f) as u64) / 128 {
+                    return None;
+                }
+                n = (n << 7) | (b & 0x7f) as u64;
+                let cont = if self.lh.ver == 0x55 {
+                    b & 0x80 != 0
+                } else {
+                    b & 0x80 == 0
+                };
+                if !cont {
+                    break;
+                }
+            }
+        } else {
+            let size = self.lh.int_size;
+            if !self.has(*offset, size) {
+                return None;
+            }
+            for i in 0..size {
+                let shift = 8 * if self.lh.is_le { i } else { size - 1 - i };
+                n |= (self.data[*offset + i] as u64) << shift;
+            }
+            *offset += size;
+        }
+        Some((n, (*offset - start) as u64))
+    }
+
+    /// Returns (next offset, content offset, content length).
+    /// `collect` mirrors the reference strings callback.
+    fn parse_string(&mut self, mut offset: usize, collect: bool) -> Option<(usize, usize, usize)> {
+        let mut n: u64;
+        if self.lh.ver >= 0x54 {
+            n = self.read_count(&mut offset)?.0;
+        } else {
+            if !self.has(offset, 1) {
+                return None;
+            }
+            n = self.data[offset] as u64;
+            offset += 1;
+            if n == 0xff {
+                let size = self.lh.size_size;
+                if !self.has(offset, size) {
+                    return None;
+                }
+                // parseSize is little-endian regardless of header.
+                n = 0;
+                for i in 0..size {
+                    n |= (self.data[offset + i] as u64) << (8 * i);
+                }
+                offset += size;
+            }
+        }
+        let stored_nul = self.lh.ver == 0x55;
+        let mut content = offset;
+        if n == 0 {
+            if !stored_nul {
+                return Some((offset, content, 0));
+            }
+            let index = self.read_count(&mut offset)?.0;
+            if index > self.stored.len() as u64 {
+                return None;
+            }
+            if index == 0 {
+                return Some((offset, content, 0));
+            }
+            let (off, len) = self.stored[index as usize - 1];
+            content = off;
+            n = len as u64;
+        } else {
+            n -= 1;
+            let n = usize::try_from(n).ok()?;
+            if !self.has(offset, n)
+                || (stored_nul && (!self.has(offset + n, 1) || self.data[offset + n] != 0))
+            {
+                return None;
+            }
+            if stored_nul {
+                self.stored.push((offset, n));
+            }
+            offset += n + stored_nul as usize;
+            if collect {
+                self.strings.push(BinString {
+                    addr: content as u64,
+                    value: String::from_utf8_lossy(&self.data[content..content + n]).into_owned(),
+                });
+            }
+            return Some((offset, content, n));
+        }
+        Some((offset, content, n as usize))
+    }
+
+    fn parse_constants(&mut self, mut offset: usize) -> Option<(usize, u64)> {
+        let (count, width) = self.read_count(&mut offset)?;
+        if count > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        for _ in 0..count {
+            if !self.has(offset, 1) {
+                return None;
+            }
+            let mut ty = self.data[offset];
+            offset += 1;
+            if self.lh.ver >= 0x54 {
+                if ty == 1 || ty == 17 {
+                    continue;
+                }
+                if ty == 3 || ty == 19 {
+                    ty ^= 16;
+                }
+            }
+            let n = match ty {
+                0 => 0,
+                1 => 1,
+                3 => self.lh.lua_number_size,
+                19 => {
+                    if self.lh.ver == 0x55 {
+                        self.read_count(&mut offset)?;
+                        0
+                    } else {
+                        self.lh.lua_int_size
+                    }
+                }
+                4 | 20 => {
+                    offset = self.parse_string(offset, true)?.0;
+                    0
+                }
+                _ => return None,
+            };
+            if !self.has(offset, n) {
+                return None;
+            }
+            offset += n;
+        }
+        Some((offset, width))
+    }
+
+    fn parse_upvalues(&self, mut offset: usize) -> Option<(usize, u64)> {
+        let (count, width) = self.read_count(&mut offset)?;
+        let each: u64 = if self.lh.ver >= 0x54 { 3 } else { 2 };
+        let bytes = count.checked_mul(each)?;
+        if bytes > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        Some((offset + bytes as usize, width))
+    }
+
+    fn align(&self, offset: &mut usize, align: usize) -> Option<()> {
+        let padding = (align - *offset % align) % align;
+        if !self.has(*offset, padding) {
+            return None;
+        }
+        *offset += padding;
+        Some(())
+    }
+
+    fn parse_debug(&mut self, mut offset: usize) -> Option<usize> {
+        let (count, _) = self.read_count(&mut offset)?;
+        let each: u64 = if self.lh.ver >= 0x54 {
+            1
+        } else {
+            self.lh.int_size as u64
+        };
+        let bytes = count.checked_mul(each)?;
+        if bytes > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        offset += bytes as usize;
+        if self.lh.ver >= 0x54 {
+            let (count, _) = self.read_count(&mut offset)?;
+            if count > ((self.data.len() - offset) / 2) as u64 {
+                return None;
+            }
+            if self.lh.ver == 0x55 && count != 0 {
+                self.align(&mut offset, self.lh.int_size)?;
+                let bytes = count.checked_mul((self.lh.int_size * 2) as u64)?;
+                if bytes > (self.data.len() - offset) as u64 {
+                    return None;
+                }
+                offset += bytes as usize;
+            } else {
+                for _ in 0..count {
+                    self.read_count(&mut offset)?;
+                    self.read_count(&mut offset)?;
+                }
+            }
+        }
+        let (count, _) = self.read_count(&mut offset)?;
+        if count > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        for _ in 0..count {
+            offset = self.parse_string(offset, true)?.0;
+            self.read_count(&mut offset)?;
+            self.read_count(&mut offset)?;
+        }
+        let (count, _) = self.read_count(&mut offset)?;
+        if count > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        for _ in 0..count {
+            offset = self.parse_string(offset, true)?.0;
+        }
+        Some(offset)
+    }
+
+    fn parse_function(&mut self, offset: usize, depth: usize) -> Option<usize> {
+        let start = offset;
+        let mut offset = offset;
+        let mut name = String::new();
+        if self.lh.ver != 0x55 {
+            let (next, content, len) = self.parse_string(offset, false)?;
+            offset = next;
+            name = String::from_utf8_lossy(&self.data[content..content + len]).into_owned();
+        }
+        let line_offset = offset;
+        self.read_count(&mut offset)?;
+        let lastline_offset = offset;
+        self.read_count(&mut offset)?;
+        if !self.has(offset, 3) {
+            return None;
+        }
+        offset += 3; // numParams, isVarArg, maxStackSize
+        let code_offset = offset;
+        let (code_size, code_count_size) = self.read_count(&mut offset)?;
+        if self.lh.ver == 0x55 {
+            self.align(&mut offset, self.lh.instruction_size)?;
+        }
+        let code_bytes = code_size.checked_mul(self.lh.instruction_size as u64)?;
+        if code_bytes > (self.data.len() - offset) as u64 {
+            return None;
+        }
+        let code_start = offset;
+        offset += code_bytes as usize;
+        let const_offset = offset;
+        let (next, const_count_size) = self.parse_constants(offset)?;
+        offset = next;
+        let upvalue_offset = offset;
+        let (next, upvalue_count_size) = self.parse_upvalues(offset)?;
+        offset = next;
+        let protos_offset = offset;
+        let (count, protos_count_size) = self.read_count(&mut offset)?;
+        if count > (self.data.len() - offset) as u64 || depth >= 200 {
+            return None;
+        }
+        for _ in 0..count {
+            offset = self.parse_function(offset, depth + 1)?;
+        }
+        if self.lh.ver == 0x55 {
+            let (next, content, len) = self.parse_string(offset, true)?;
+            offset = next;
+            name = String::from_utf8_lossy(&self.data[content..content + len]).into_owned();
+        }
+        let debug_offset = offset;
+        offset = self.parse_debug(offset)?;
+        self.funcs.push(LuaFunc {
+            offset: start,
+            name,
+            line_offset,
+            lastline_offset,
+            code_offset,
+            code_start,
+            code_size,
+            code_count_size,
+            const_offset,
+            const_count_size,
+            upvalue_offset,
+            upvalue_count_size,
+            protos_offset,
+            protos_count_size,
+            debug_offset,
+            size: offset - start,
+        });
+        Some(offset)
+    }
+}
+
+fn is_lua(data: &[u8]) -> bool {
+    data.starts_with(b"\x1bLua")
+}
+
+fn from_lua(data: &[u8]) -> Option<BinFile> {
+    let lh = lua_header(data)?;
+    let mut parser = LuaParser {
+        lh: &lh,
+        data,
+        strings: Vec::new(),
+        stored: Vec::new(),
+        funcs: Vec::new(),
+    };
+    let root_ok = parser.parse_function(lh.header_size, 0).is_some();
+    let funcs = parser.funcs;
+    let strings = parser.strings;
+    let entry = if root_ok {
+        funcs.last().map_or(0, |f| f.code_start as u64)
+    } else {
+        0
+    };
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Lua,
+            arch: Arch::Lua,
+            bits: (lh.instruction_size * 8) as u32,
+            endian: if lh.is_le {
+                Endian::Little
+            } else {
+                Endian::Big
+            },
+            entry,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        strings,
+        ..Default::default()
+    };
+    let segment = |name: String, addr: usize, size: usize, perm: Perm| Section {
+        name,
+        vaddr: addr as u64,
+        paddr: addr as u64,
+        size: size as u64,
+        vsize: size as u64,
+        perm,
+        flags: 0,
+        is_segment: true,
+        is_data: false,
+    };
+    out.segments.push(segment(
+        "lua-header".to_string(),
+        0,
+        lh.header_size,
+        Perm::R,
+    ));
+    out.symbols.extend(lh.symbols.iter().cloned());
+    for f in &funcs {
+        let label = if f.name.is_empty() {
+            format!("0x{:x}", f.offset)
+        } else {
+            f.name.clone()
+        };
+        out.segments.push(segment(
+            format!("header.{label}"),
+            f.offset,
+            f.code_offset - f.offset,
+            Perm::R,
+        ));
+        out.segments.push(segment(
+            format!("code.{label}"),
+            f.code_offset,
+            f.const_offset - f.code_offset,
+            Perm::RX,
+        ));
+        out.segments.push(segment(
+            format!("consts.{label}"),
+            f.const_offset,
+            f.upvalue_offset - f.const_offset,
+            Perm::R,
+        ));
+        out.segments.push(segment(
+            format!("upvalues.{label}"),
+            f.upvalue_offset,
+            f.protos_offset - f.upvalue_offset,
+            Perm::R,
+        ));
+        out.segments.push(segment(
+            format!("debuginfo.{label}"),
+            f.debug_offset,
+            f.offset + f.size - f.debug_offset,
+            Perm::R,
+        ));
+        let sym_label = label.replace('@', "_");
+        let fields: [(&str, usize, u64, SymbolKind); 10] = [
+            (
+                "lineDefined",
+                f.line_offset,
+                (f.lastline_offset - f.line_offset) as u64,
+                SymbolKind::Unknown,
+            ),
+            (
+                "lastLineDefined",
+                f.lastline_offset,
+                (f.code_offset - 3 - f.lastline_offset) as u64,
+                SymbolKind::Unknown,
+            ),
+            ("numParams", f.code_offset - 3, 1, SymbolKind::Unknown),
+            ("isVarArg", f.code_offset - 2, 1, SymbolKind::Unknown),
+            ("maxStackSize", f.code_offset - 1, 1, SymbolKind::Unknown),
+            (
+                "codesize",
+                f.code_offset,
+                f.code_count_size,
+                SymbolKind::Unknown,
+            ),
+            (
+                "func",
+                f.code_start,
+                lh.instruction_size as u64 * f.code_size,
+                SymbolKind::Func,
+            ),
+            (
+                "constsize",
+                f.const_offset,
+                f.const_count_size,
+                SymbolKind::Unknown,
+            ),
+            (
+                "upvaluesize",
+                f.upvalue_offset,
+                f.upvalue_count_size,
+                SymbolKind::Unknown,
+            ),
+            (
+                "prototypesize",
+                f.protos_offset,
+                f.protos_count_size,
+                SymbolKind::Unknown,
+            ),
+        ];
+        for (field, addr, size, kind) in fields {
+            out.symbols.push(lua_symbol(
+                format!("{field}.{sym_label}"),
+                addr as u64,
+                size,
+                kind,
+            ));
+        }
+    }
+    if root_ok {
+        out.entries.push(Entry::program(entry, entry));
+    }
+    Some(out)
+}
+
+/// Microsoft Xbox XBE (`libr/bin/p/bin_xbe.c`): 376-byte header,
+/// section table, kernel thunk table XOR-obfuscated with the
+/// retail/debug/Chihiro keys selected from the stored entry
+/// point. Library versions have no `BinFile` field (like SOM
+/// libs) and are not retained.
+fn is_xbe(data: &[u8]) -> bool {
+    data.starts_with(b"XBEH")
+}
+
+fn from_xbe(data: &[u8]) -> Option<BinFile> {
+    if !is_xbe(data) || data.len() < 376 {
+        return None;
+    }
+    let le32 = |off: usize| rd32le0(data, off);
+    let base = le32(260);
+    let sections_count = le32(284);
+    let sechdr_addr = le32(288);
+    let stored_ep = le32(296);
+    let kernel_thunk_addr = le32(344);
+    let (ep_key, kt_key): (u32, u32) = if stored_ep & 0xf000_0000 == 0x4000_0000 {
+        (0x40b5_c16e, 0x2290_059d)
+    } else if (stored_ep ^ 0xa8fc_57ab) > 0x0100_0000 {
+        (0x9485_9d4b, 0xefb1_f152)
+    } else {
+        (0xa8fc_57ab, 0x5b6d_40b6)
+    };
+    let ep = stored_ep ^ ep_key;
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Xbe,
+            arch: Arch::X86,
+            bits: 32,
+            endian: Endian::Little,
+            entry: ep as u64,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+    out.entries.push(Entry {
+        baddr: base as u64,
+        ..Entry::program((ep as u64).wrapping_sub(base as u64), ep as u64)
+    });
+
+    // Sections: any table/name failure drops the whole list,
+    // like the reference sections_vec error path.
+    let mut sects: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::new();
+    if (1..=255).contains(&sections_count) {
+        let addr = sechdr_addr.wrapping_sub(base) as usize;
+        let table_bytes = sections_count as usize * 56;
+        if addr <= data.len() && table_bytes <= data.len() - addr {
+            for i in 0..sections_count as usize {
+                let off = addr + i * 56;
+                sects.push((
+                    le32(off),
+                    le32(off + 4),
+                    le32(off + 8),
+                    le32(off + 12),
+                    le32(off + 16),
+                    le32(off + 20),
+                ));
+            }
+        }
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    let mut sections_ok = !sects.is_empty();
+    for (i, &(flags, vaddr, vsize, offset, size, name_addr)) in sects.iter().enumerate() {
+        let name_off = name_addr.wrapping_sub(base) as usize;
+        if name_off > data.len() || 256 > data.len() - name_off {
+            sections_ok = false;
+            break;
+        }
+        let raw = &data[name_off..name_off + 256];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(255);
+        let name_bytes = &raw[..end];
+        let printable = name_bytes
+            .iter()
+            .all(|&b| (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
+        let name = if printable {
+            String::from_utf8_lossy(name_bytes).into_owned()
+        } else {
+            String::new()
+        };
+        let mut perm = Perm::R;
+        if flags & 0x04 != 0 {
+            perm = Perm(perm.0 | Perm::X.0);
+        }
+        if flags & 0x01 != 0 {
+            perm = Perm(perm.0 | Perm::W.0);
+        }
+        sections.push(Section {
+            name: format!("{name}.{i}"),
+            vaddr: vaddr as u64,
+            paddr: offset as u64,
+            size: size as u64,
+            vsize: vsize as u64,
+            perm,
+            flags: 0,
+            is_segment: false,
+            is_data: false,
+        });
+    }
+    if sections_ok {
+        out.sections = sections;
+    }
+
+    // Kernel thunk symbols: the thunk table must sit inside a
+    // section and the full 378-entry table must fit in the file.
+    let kt_addr = kernel_thunk_addr ^ kt_key;
+    if sechdr_addr >= base && !sects.is_empty() {
+        let holder = sects
+            .iter()
+            .find(|&&(_, vaddr, vsize, _, _, _)| {
+                kt_addr >= vaddr && (kt_addr as u64) < vaddr as u64 + vsize as u64
+            })
+            .copied();
+        if let Some((_, vaddr, _, offset, _, _)) = holder {
+            let addr = offset as usize + (kt_addr - vaddr) as usize;
+            if addr <= data.len() && 378 * 4 <= data.len() - addr {
+                for i in 0..378usize {
+                    let thunk = le32(addr + i * 4);
+                    if thunk == 0 {
+                        break;
+                    }
+                    let index = thunk ^ 0x8000_0000;
+                    if thunk & 0x8000_0000 != 0 && (1..=378).contains(&index) {
+                        let vaddr = kt_addr as u64 + 4 * i as u64;
+                        out.symbols.push(Symbol {
+                            name: format!(
+                                "kt.{}",
+                                crate::xbe_kernel::XBE_KERNEL[index as usize - 1]
+                            ),
+                            addr: vaddr,
+                            size: 4,
+                            kind: SymbolKind::Unknown,
+                            bind: SymbolBind::Unknown,
+                            is_import: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Virtual address to file offset through the section table, or
 /// `None` when no section holds the address.
 fn v2p(sections: &[Section], vaddr: u64) -> Option<u64> {
@@ -1512,6 +2306,10 @@ fn fill_entries(bin: &mut BinFile) {
             // SOM entries are explicit (empty without spaces).
             | BinFormat::Som
             | BinFormat::Vsf
+            // Lua/XBE entries are explicit (Lua empty when the
+            // root function fails to parse).
+            | BinFormat::Lua
+            | BinFormat::Xbe
     ) {
         return;
     }
@@ -1583,6 +2381,17 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     }
     if is_vsf(data)
         && let Some(f) = from_vsf(data)
+    {
+        return Ok(vec![f]);
+    }
+    // Compiled Lua 5.3/5.4/5.5 and Xbox XBE magics.
+    if is_lua(data)
+        && let Some(f) = from_lua(data)
+    {
+        return Ok(vec![f]);
+    }
+    if is_xbe(data)
+        && let Some(f) = from_xbe(data)
     {
         return Ok(vec![f]);
     }
@@ -14796,6 +15605,88 @@ mod tests {
         assert_ne!(
             parse(&pet).ok().and_then(|b| b.format()),
             Some(BinFormat::Vsf)
+        );
+    }
+
+    #[test]
+    fn lua_and_xbe() {
+        // Lua 5.3: header + one function with a string constant.
+        let mut lua = b"\x1bLua\x53\x00\x19\x93\r\n\x1a\n".to_vec();
+        lua.extend_from_slice(&[4, 8, 4, 8, 8]);
+        lua.extend_from_slice(&0x5678i64.to_le_bytes());
+        lua.extend_from_slice(&370.5f64.to_le_bytes());
+        lua.push(1); // upvalues
+        let i32le = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+        lua.push(10);
+        lua.extend_from_slice(b"@main.lua");
+        i32le(&mut lua, 0);
+        i32le(&mut lua, 0);
+        lua.extend_from_slice(&[0, 1, 2]);
+        i32le(&mut lua, 1);
+        let code_start = lua.len() as u64;
+        lua.extend_from_slice(&0x26u32.to_le_bytes());
+        i32le(&mut lua, 1);
+        lua.push(4);
+        lua.push(6);
+        lua.extend_from_slice(b"hello");
+        i32le(&mut lua, 1);
+        lua.extend_from_slice(&[1, 0]);
+        i32le(&mut lua, 0); // protos
+        i32le(&mut lua, 0);
+        i32le(&mut lua, 0);
+        i32le(&mut lua, 0);
+        let bin = parse(&lua).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Lua));
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!((info.arch, info.bits), (Arch::Lua, 32));
+        assert_eq!(bin.entries[0].vaddr, code_start);
+        assert_eq!(bin.segments[0].name, "lua-header");
+        assert!(bin.segments.iter().any(|s| s.name == "code.@main.lua"));
+        assert!(
+            bin.symbols
+                .iter()
+                .any(|s| s.name == "func._main.lua" && s.kind == SymbolKind::Func)
+        );
+        assert_eq!(bin.strings.len(), 1);
+        assert_eq!(bin.strings[0].value, "hello");
+        assert_ne!(
+            parse(&lua[..20]).ok().and_then(|b| b.format()),
+            Some(BinFormat::Lua)
+        );
+
+        // XBE retail: one .text section, two kernel thunks.
+        let mut xbe = vec![0u8; 0x2000];
+        xbe[0..4].copy_from_slice(b"XBEH");
+        let w =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let base = 0x10000u32;
+        w(&mut xbe, 260, base);
+        w(&mut xbe, 284, 1); // sections
+        w(&mut xbe, 288, base + 0x178);
+        w(&mut xbe, 296, 0x11000 ^ 0xa8fc_57ab);
+        w(&mut xbe, 344, 0x11400 ^ 0x5b6d_40b6);
+        for (j, v) in [5, 0x11000, 0x800, 0x1000, 0x800, base + 0x230, 1, 0, 0]
+            .iter()
+            .enumerate()
+        {
+            w(&mut xbe, 0x178 + j * 4, *v);
+        }
+        xbe[0x230..0x236].copy_from_slice(b".text\0");
+        w(&mut xbe, 0x1400, 0x8000_0001);
+        w(&mut xbe, 0x1404, 0x8000_000e);
+        let bin = parse(&xbe).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Xbe));
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!((info.arch, info.bits, info.entry), (Arch::X86, 32, 0x11000));
+        assert_eq!(bin.sections[0].name, ".text.0");
+        assert_eq!(bin.sections[0].perm, Perm::RWX);
+        assert_eq!(bin.entries[0].paddr, 0x1000);
+        assert_eq!(bin.entries[0].baddr, base as u64);
+        let syms: Vec<_> = bin.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(syms, ["kt.AvGetSavedDataAddress", "kt.ExAllocatePool"]);
+        assert_ne!(
+            parse(&xbe[..100]).ok().and_then(|b| b.format()),
+            Some(BinFormat::Xbe)
         );
     }
 

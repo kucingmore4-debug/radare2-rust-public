@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-318 / 558 done.
+320 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 73 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 75 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -197,7 +197,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] java (round 25; JVM .class parser: constant pool (incl. double-slot Long/Double), interfaces, fields, methods, class attributes; sections/symbols/imports/entries/strings verified vs reference rabin2 on game/minimal/noattr fixtures; diff_probe.py 89/89)
 - [ ] ldr_linux
 - [x] le (round 20; LX/LE + MZ-wrapped LX, 176-byte header, legal + iterated page sections, resident + non-resident symbols, 6 fixup shapes; diff_probe.py 30/30 across game.le/game2.le/game3.le; reference has no bintype for LE)
-- [ ] lua
+- [x] lua (round 53; 5.3/5.4/5.5 headers + recursive protos, segments/symbols/entries post-order, const/debug strings; diff_probe.py 55/55 with xbe)
 - [x] mach0
 - [x] mach064
 - [x] mbn
@@ -250,7 +250,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] write_mach064
 - [ ] write_pe
 - [ ] write_pe64
-- [ ] xbe
+- [x] xbe (round 53; retail/debug/Chihiro XOR entry + kernel thunk symbols, sections; diff_probe.py 55/55; libs have no BinFile field)
 - [x] xcoff64 (round 18; AIX XCOFF64: big-endian headers, section VA placement, aux-symbol skip; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] xnu_kernelcache (round 23; arm64 Mach-O detection MH_FILESET / MH_PIE+prelink, kernel address undecoration, numbered sections, pa2va-gated entry; diff_probe_kc.py 22/22 vs reference rabin2; kexts not ported)
 - [ ] xtac

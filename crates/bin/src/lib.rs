@@ -9,6 +9,7 @@ pub mod pyc;
 pub mod pyc_magic;
 pub mod strings;
 pub mod types;
+pub(crate) mod xbe_kernel;
 
 pub use error::{Error, Result};
 pub use parse::{

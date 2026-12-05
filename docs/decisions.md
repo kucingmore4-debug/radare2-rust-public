@@ -1432,3 +1432,18 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   (316 -> 318/558). SOM unnamed symbols load by default in the
   reference (empty/unknown names shown); SOM libs have no field
   in our BinFile (imports carry the DL names).
+
+## Round 53 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 52, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 53 instead lands bin_lua + bin_xbe
+  (318 -> 320/558). Lua sections are reference segments
+  (`rabin2 -SS`), emitted post-order with the per-function
+  symbols; a valid Lua header loads even if the root function
+  then fails. XBE library versions have no field in our
+  BinFile (like SOM libs).

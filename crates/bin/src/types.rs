@@ -69,6 +69,8 @@ pub enum BinFormat {
     Pcap,
     Som,
     Vsf,
+    Lua,
+    Xbe,
     Null,
 }
 
@@ -140,6 +142,8 @@ impl BinFormat {
             BinFormat::Pcap => "pcap",
             BinFormat::Som => "som",
             BinFormat::Vsf => "vsf",
+            BinFormat::Lua => "lua",
+            BinFormat::Xbe => "xbe",
             BinFormat::Null => "null",
         }
     }
@@ -154,6 +158,8 @@ impl BinFormat {
             BinFormat::Dis => 32,
             BinFormat::Som => 32,
             BinFormat::Vsf => 8,
+            BinFormat::Lua => 32,
+            BinFormat::Xbe => 32,
             BinFormat::Bios => 16,
             BinFormat::Sfc => 16,
             BinFormat::Tic => 16,
@@ -231,6 +237,7 @@ pub enum Arch {
     Java,
     Dis,
     Hppa,
+    Lua,
     Any,
     Unknown(u32),
 }
@@ -267,6 +274,7 @@ impl Arch {
             Arch::Java => "java".into(),
             Arch::Dis => "dis".into(),
             Arch::Hppa => "hppa".into(),
+            Arch::Lua => "lua".into(),
             Arch::Any => "any".into(),
             Arch::Unknown(v) => format!("unknown({v:#x})"),
         }
