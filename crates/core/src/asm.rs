@@ -9,6 +9,9 @@ fn target_arch(arch: &str, bits: u32) -> Result<Arch> {
         ("x86" | "x86_64" | "amd64" | "x64", 64) => Ok(Arch::X86_64),
         ("arm64" | "aarch64", _) => Ok(Arch::Aarch64),
         ("wasm" | "wasm32" | "webassembly", _) => Ok(Arch::Wasm),
+        // The null asm plugin has no assemble callback either:
+        // the reference falls back to x86 (rasm2 -a null nop = 90).
+        ("null", 64) => Ok(Arch::X86_64),
         _ => Err(Error::Unsupported(format!(
             "assembler only supports x86/64, aarch64 and wasm, got {arch}/{bits}"
         ))),
@@ -334,6 +337,14 @@ mod tests {
                 0x02, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6
             ]
         );
+    }
+
+    #[test]
+    fn null_asm_falls_back_to_x86() {
+        // Round 29: rasm2 -a null nop assembles as x86 in the
+        // reference (the null asm plugin has no callback).
+        assert_eq!(assemble("null", 64, "nop").unwrap(), [0x90]);
+        assert!(assemble("none", 64, "nop").is_err());
     }
 
     #[test]

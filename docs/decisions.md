@@ -1112,3 +1112,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   3,481 -> 3,397 with the `str` prologue head). Only
   `.data.rel.ro` RELATIVE slots are retained, as `(slot, target)`
   pairs, to keep RSS flat.
+
+## Round 29 differential decisions (2026-12-05)
+- ARM PLT seeding source is the sweep, full stop: seeding from
+  expansion-added targets only regressed armeabi libcocos symdiff
+  1,439 -> 12,173 and from clean-walk targets only 1,439 -> 8,537.
+  Most stub callers are broken walks, yet the reference lists
+  their stubs via its `aac` sweep. The 933 only-ours stubs are
+  sweep sync difference; do not retry seeding-source variants.
+- AArch64 `adrp`+`add` ICOD seeding has no gain on the fixtures
+  (1/3 reference functions among 4,272/10,193 non-function
+  targets, none with a strong prologue).
+- `case.*` creation by byte-table switch pattern is
+  net-negative: 552 pattern hits on arm64 libcocos, reference
+  case functions for exactly one switch.

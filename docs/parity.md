@@ -4,14 +4,14 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-250 / 558 done.
+253 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 27 / 90 done
-- Binary formats: 66 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Architectures: 28 / 90 done
+- Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
-- Assembler plugins: 4 / 42 done
+- Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
 - Debug backends: 0 / 13 done
 - Language plugins: 0 / 17 done
@@ -122,7 +122,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] msp430
 - [ ] nds32
 - [ ] nios2
-- [ ] null
+- [x] null (round 29; registers as arch "none", every byte decodes one-byte invalid, no regs; diff_probe.py 5/5)
 - [ ] or1k
 - [ ] pdp11
 - [ ] pic
@@ -215,7 +215,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] ningba (round 15; the reference prints no bintype line)
 - [x] nro
 - [x] nso (round 16; header/sections/entries verified 5/5 vs reference `r2 -e io.cache=true` — reference rabin2 itself cannot open NSO; MOD0 symbols deferred)
-- [ ] null
+- [x] null (round 29; dummy loader claims unrecognized files, format "null"; diff_probe.py 5/5)
 - [x] off
 - [x] omf (round 20; THEADR/LHEADR + LNAMES/SEGDEF/PUBDEF/LEDATA, 16/32-bit, _start entry; diff_probe.py 20/20 across game.omf/game2.omf)
 - [x] p9
@@ -340,7 +340,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] mips
 - [ ] msp430
 - [ ] nds32
-- [ ] null
+- [x] null (round 29; pseudo plugin with no callback, falls back to x86 like the reference; diff_probe.py 5/5)
 - [ ] pickle
 - [ ] ppc
 - [ ] ptx

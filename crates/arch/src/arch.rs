@@ -36,6 +36,7 @@ pub enum Arch {
     Sh,
     TriCore,
     Java,
+    Null,
 }
 
 impl Arch {
@@ -74,6 +75,9 @@ impl Arch {
             Arch::Sh => "sh",
             Arch::TriCore => "tricore",
             Arch::Java => "java",
+            // The reference null arch plugin registers under the
+            // arch name "none" (libr/arch/p/null/plugin.c).
+            Arch::Null => "none",
         }
     }
 
@@ -119,6 +123,7 @@ impl Arch {
             "sh" | "sh_cs" | "sh4" | "sh4a" => Arch::Sh,
             "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
+            "none" => Arch::Null,
             _ => return None,
         })
     }
@@ -150,6 +155,7 @@ impl Arch {
             | Arch::TriCore
             | Arch::Java => 32,
             Arch::X86_64
+            | Arch::Null
             | Arch::Aarch64
             | Arch::Riscv64
             | Arch::Mips64
@@ -201,6 +207,7 @@ impl Arch {
                 | Arch::Z80
                 | Arch::Java
                 | Arch::Wasm
+                | Arch::Null
         )
     }
 
@@ -219,6 +226,7 @@ impl Arch {
                 | Arch::Z80
                 | Arch::Java
                 | Arch::Wasm
+                | Arch::Null
         )
     }
 
@@ -255,6 +263,7 @@ impl Arch {
             Arch::Gb,
             Arch::Z80,
             Arch::Java,
+            Arch::Null,
         ]
     }
 }

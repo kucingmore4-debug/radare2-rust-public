@@ -63,6 +63,7 @@ pub enum BinFormat {
     Java,
     Dyldcache,
     XnuKernelcache,
+    Null,
 }
 
 impl BinFormat {
@@ -127,6 +128,7 @@ impl BinFormat {
             BinFormat::Java => "java",
             BinFormat::Dyldcache => "dyldcache",
             BinFormat::XnuKernelcache => "kernelcache",
+            BinFormat::Null => "null",
         }
     }
 

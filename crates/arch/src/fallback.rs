@@ -18,6 +18,12 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Bpf => decode_bpf(bytes, base),
         Arch::Java => decode_java(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
+        // The null arch has no decode callback: every byte is a
+        // one-byte invalid instruction, as in the reference.
+        Arch::Null => {
+            get(bytes, 0)?;
+            Ok(Instruction::new(base, bytes[..1].to_vec(), "invalid", ""))
+        }
         _ => Err(Error::UnsupportedArch(format!(
             "no fallback decoder for {}",
             arch.name()

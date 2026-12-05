@@ -58,6 +58,7 @@ pub enum FileFormat {
     Java,
     Dyldcache,
     XnuKernelcache,
+    Null,
     #[default]
     Unknown,
 }
@@ -119,6 +120,7 @@ impl std::fmt::Display for FileFormat {
             FileFormat::Java => "java",
             FileFormat::Dyldcache => "dyldcache",
             FileFormat::XnuKernelcache => "kernelcache",
+            FileFormat::Null => "null",
             FileFormat::Unknown => "unknown",
         };
         f.write_str(s)
@@ -243,7 +245,10 @@ pub struct PltLayout {
 impl BinInfo {
     pub fn parse(data: &[u8]) -> Self {
         let Ok(bin) = r2bin::parse_light(data) else {
+            // No plugin recognized the file: the reference's
+            // dummy null bin loader claims it (format "null").
             return BinInfo {
+                format: FileFormat::Null,
                 arch: "x86".into(),
                 bits: 64,
                 endian: "little".into(),
@@ -312,6 +317,7 @@ impl BinInfo {
                 r2bin::BinFormat::Dyldcache => FileFormat::Dyldcache,
                 r2bin::BinFormat::XnuKernelcache => FileFormat::XnuKernelcache,
                 r2bin::BinFormat::Coff => FileFormat::Unknown,
+                r2bin::BinFormat::Null => FileFormat::Null,
             },
             arch: match info.arch {
                 r2bin::Arch::X86 | r2bin::Arch::X86_64 => "x86".into(),
@@ -652,8 +658,11 @@ mod tests {
 
     #[test]
     fn unknown_format() {
+        // Round 29: unrecognized input is claimed by the null bin
+        // loader, like the reference (rabin2 -I reports format null).
         let info = BinInfo::parse(b"hello world, not a binary");
-        assert_eq!(info.format, FileFormat::Unknown);
+        assert_eq!(info.format, FileFormat::Null);
+        assert_eq!(info.format.to_string(), "null");
     }
 
     #[test]

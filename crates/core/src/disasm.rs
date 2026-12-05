@@ -55,6 +55,11 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("chip8", _) => Arch::Chip8,
         ("bf" | "brainfuck", _) => Arch::Bf,
         ("java", _) => Arch::Java,
+        ("none", _) => Arch::Null,
+        // The null asm plugin has no disassemble callback, so the
+        // reference falls back to the default x86 arch.
+        ("null", 32) => Arch::X86,
+        ("null", _) => Arch::X86_64,
         ("wasm" | "wasm32" | "webassembly", _) => Arch::Wasm,
         ("i8080" | "8080", _) => Arch::I8080,
         ("gb" | "gameboy", _) => Arch::Gb,
@@ -182,6 +187,20 @@ mod tests {
             assert_eq!(insns[0].mnemonic, mnemonic, "{arch}");
             assert_eq!(insns[0].op_str, op_str, "{arch}");
         }
+    }
+
+    #[test]
+    fn null_arch_decodes_invalid_and_null_asm_falls_back() {
+        // Round 29: arch "none" (the null arch plugin) decodes
+        // every byte as a one-byte invalid; asm "null" has no
+        // callback and falls back to x86, like the reference.
+        let d = Disassembler::new("none", 64).unwrap();
+        let insns = d.disasm(&[0x00, 0xff], 0, 10).unwrap();
+        assert_eq!(insns.len(), 2);
+        assert!(insns.iter().all(|i| i.mnemonic == "invalid"));
+        let d = Disassembler::new("null", 64).unwrap();
+        let insns = d.disasm(&[0x90], 0, 10).unwrap();
+        assert_eq!(insns[0].mnemonic, "nop");
     }
 
     #[test]

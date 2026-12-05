@@ -2,6 +2,32 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 29 — coordinator (2026-12-05)
+
+- Local HEAD `de66740` (code), parity **253/558** (null
+  arch/asm/bin landed; probe 5/5 vs reference, see
+  `docs/round29/parity.md`). Lib tests **465 pass**, fmt clean,
+  clippy 0 warnings.
+- Differential: local partial only; symdiff unchanged **3,397**
+  (224 / 435 / 1,299 / 1,439). No `aaa` code landed: ARM PLT
+  seeding from expansion-only targets (1,439 -> 12,173) and from
+  clean-walk targets (1,439 -> 8,537) were measured and rejected,
+  AArch64 adrp/add ICOD seeding has no reachable gain, and the
+  `case.*` pattern occurs 552 times with case functions created
+  for only one. Last verified full headline remains **114/120**
+  (round 26); reference `aaa` on libUE4 not run locally (known
+  timeout). See `docs/round29/analysis.md`.
+- Benchmarks: ours re-measured in pinned worktree
+  `target/bench29`; ratios vs round-28 reference legs **67.7x /
+  64.7x / 50.3x / 23.0x** (libUE4 ref not run, times out), within
+  noise, RSS flat. See `docs/round29/benchmarks.md`.
+- Private repo remains unpushed; differential local only; public
+  code-only mirror synced after the round (free CI monitored).
+- Next (round 30): block-splitting claiming + AArch64 ICOD follow,
+  `aaef`, vtable `std::__func` offset, CP-resolved `pd`, next
+  parity items. Local differential only; sync public mirror
+  after.
+
 ## Round 28 — coordinator (2026-12-05)
 
 - Local HEAD `a86b665` (code), parity **250/558** (`core_java`
