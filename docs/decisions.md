@@ -1293,3 +1293,18 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   bare-mnemonic TODO formats, unsigned branch targets, and the
   plugin not registered in the installed reference so
   source-verified like malbolge) rather than "fixing" them.
+
+## Round 43 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 42, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- lanai/vax/s390_gnu arch ports preserve reference behavior
+  (lanai table pre-sorted by compare_opcodes, zero-padded
+  4-byte decode, unmatched word as hex; vax 8-byte plugin
+  buffer with buffer[1] zeroed before matching so two-byte
+  opcodes never match, and zeros where a crossing multi-byte
+  fetch prints uninitialized stack in the reference;
+  s390.gnu best-match scan from the first major-opcode entry,
+  zarch filtering, under-6-byte one-byte invalid, unknown
+  two-byte invalid) rather than "fixing" them.

@@ -75,6 +75,9 @@ pub enum Arch {
     H8300,
     BpfMr,
     DalvikNs,
+    Lanai,
+    Vax,
+    S390Gnu,
 }
 
 impl Arch {
@@ -154,6 +157,9 @@ impl Arch {
             Arch::H8300 => "h8300",
             Arch::BpfMr => "bpf.mr",
             Arch::DalvikNs => "dalvik.ns",
+            Arch::Lanai => "lanai",
+            Arch::Vax => "vax",
+            Arch::S390Gnu => "s390.gnu",
         }
     }
 
@@ -238,6 +244,9 @@ impl Arch {
             "h8300" => Arch::H8300,
             "bpf.mr" | "bpf_mr" => Arch::BpfMr,
             "dalvik.ns" | "dalvik_ns" => Arch::DalvikNs,
+            "lanai" => Arch::Lanai,
+            "vax" => Arch::Vax,
+            "s390.gnu" | "s390_gnu" => Arch::S390Gnu,
             _ => return None,
         })
     }
@@ -305,6 +314,8 @@ impl Arch {
             | Arch::Dalvik
             | Arch::BpfMr
             | Arch::DalvikNs
+            | Arch::Lanai
+            | Arch::Vax
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -314,6 +325,7 @@ impl Arch {
             | Arch::Sparc64
             | Arch::S390
             | Arch::PowerPc64
+            | Arch::S390Gnu
             | Arch::Ptx => 64,
         }
     }
@@ -339,6 +351,8 @@ impl Arch {
             | Arch::Lm32
             | Arch::Dis
             | Arch::H8300
+            | Arch::Lanai
+            | Arch::S390Gnu
             | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
@@ -404,6 +418,9 @@ impl Arch {
                 | Arch::H8300
                 | Arch::BpfMr
                 | Arch::DalvikNs
+                | Arch::Lanai
+                | Arch::Vax
+                | Arch::S390Gnu
         )
     }
 
@@ -462,6 +479,9 @@ impl Arch {
                 | Arch::H8300
                 | Arch::BpfMr
                 | Arch::DalvikNs
+                | Arch::Lanai
+                | Arch::Vax
+                | Arch::S390Gnu
         )
     }
 
@@ -537,6 +557,9 @@ impl Arch {
             Arch::H8300,
             Arch::BpfMr,
             Arch::DalvikNs,
+            Arch::Lanai,
+            Arch::Vax,
+            Arch::S390Gnu,
         ]
     }
 }

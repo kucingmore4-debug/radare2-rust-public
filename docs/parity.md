@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-292 / 558 done.
+295 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 67 / 90 done
+- Architectures: 70 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -106,7 +106,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] java (round 25; Arch::Java, 32-bit, regs pc/sp/bp/r0 + l0-l15, fallback decoder over the 256-entry reference opcode table; rasm2 -a java -d battery + pd mnemonic/size exact vs reference, see docs/round25/parity.md)
 - [x] jdh8 (round 31; jdh8dis.c port incl. whole-buffer size and truncated-invalid; diff_probe.py 64/64 with propeller/sm5xx)
 - [ ] kvx
-- [ ] lanai
+- [x] lanai (round 43; lanai-opc table pre-sorted by reference compare_opcodes, zero-padded 4-byte decode, unmatched word as hex; diff_probe.py 232161/232161 with vax/s390_gnu)
 - [x] lh5801
 - [x] lm32
 - [ ] loongarch
@@ -138,7 +138,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] rsp (round 40; rsp_idec.c escape-table decoder incl. COP2 vector forms and IMEM target masking; diff_probe.py 98251/98251)
 - [x] s1c88 (round 39; three 256-entry tables incl. ce/cf prefixes, banked relative targets; diff_probe.py 26709/26709)
 - [x] s390
-- [ ] s390_gnu
+- [x] s390_gnu (round 43; s390-opc.tab best-match scan from first major-opcode entry, zarch mode, <6-byte input one-byte invalid, unknown two-byte invalid; diff_probe.py 232161/232161)
 - [ ] sbpf_cs
 - [ ] sh
 - [x] sh_cs
@@ -153,7 +153,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] uxn (round 30; 256-mnemonic table + operand-length quirks from uxndisass.inc.c; diff_probe.py 22/22 with ws)
 - [x] v810
 - [ ] v850
-- [ ] vax
+- [x] vax (round 43; votstrs table, 8-byte plugin buffer with buffer[1] zeroed before matching so two-byte opcodes never match, crossing multi-byte fetches read zeros where reference prints uninitialized stack; diff_probe.py 232161/232161)
 - [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
 - [x] ws (round 30; wsdis.c port incl. push-prints-size and flow overrun; diff_probe.py 22/22 with uxn)
 - [x] x86

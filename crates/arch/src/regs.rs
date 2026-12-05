@@ -591,6 +591,21 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "r4h", "r4l", "r5", "r5h", "r5l", "r6", "r6h", "r6l", "r7", "r7h", "r7l", "pc", "ccr",
             "I", "U1", "H", "U2", "N", "Z", "V", "C",
         ],
+        // lanai plugin regs: r0-r19 (the profile stops there).
+        Arch::Lanai => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "sp",
+        ],
+        // vax plugin regs, aliases included as listed.
+        Arch::Vax => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "ap",
+            "r13", "fp", "r14", "sp", "r15", "pc", "ps",
+        ],
+        // s390.gnu plugin regs: sb/sl/fp/ip/sp/lr/pc aliases, r0-r15.
+        Arch::S390Gnu => &[
+            "sb", "sl", "fp", "ip", "sp", "lr", "pc", "r0", "r1", "r2", "r3", "r4", "r5", "r6",
+            "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -653,6 +668,8 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::H8300
         | Arch::Rsp => "pc",
         Arch::Dalvik | Arch::DalvikNs => "ip",
+        Arch::Lanai => "r2",
+        Arch::Vax | Arch::S390Gnu => "pc",
         Arch::BpfMr => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
@@ -712,6 +729,7 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Rsp
         | Arch::Lh5801 => "sp",
         Arch::BpfMr => "gp",
+        Arch::Lanai | Arch::Vax | Arch::S390Gnu => "sp",
         Arch::H8300 => "r7",
         Arch::Pic => "stkptr",
         Arch::Amd29k => "gp1",
