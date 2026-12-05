@@ -52,6 +52,9 @@ pub enum Arch {
     Pdp11,
     Lm32,
     Or1k,
+    Msp430,
+    Snes,
+    I4004,
 }
 
 impl Arch {
@@ -108,6 +111,9 @@ impl Arch {
             Arch::Pdp11 => "pdp11",
             Arch::Lm32 => "lm32",
             Arch::Or1k => "or1k",
+            Arch::Msp430 => "msp430",
+            Arch::Snes => "snes",
+            Arch::I4004 => "i4004",
         }
     }
 
@@ -169,14 +175,17 @@ impl Arch {
             "pdp11" => Arch::Pdp11,
             "lm32" => Arch::Lm32,
             "or1k" => Arch::Or1k,
+            "msp430" => Arch::Msp430,
+            "snes" => Arch::Snes,
+            "i4004" => Arch::I4004,
             _ => return None,
         })
     }
 
     pub fn bits(self) -> u8 {
         match self {
-            Arch::Sm5xx => 4,
-            Arch::Cosmac => 8,
+            Arch::Sm5xx | Arch::I4004 => 4,
+            Arch::Cosmac | Arch::Snes => 8,
             Arch::I8080
             | Arch::Gb
             | Arch::Z80
@@ -184,7 +193,8 @@ impl Arch {
             | Arch::Mcs96
             | Arch::E0c62
             | Arch::Xap
-            | Arch::Pdp11 => 16,
+            | Arch::Pdp11
+            | Arch::Msp430 => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -245,7 +255,8 @@ impl Arch {
             | Arch::Tms320
             | Arch::M68000
             | Arch::Mcore
-            | Arch::Lm32 => Endian::Big,
+            | Arch::Lm32
+            | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
     }
@@ -287,6 +298,9 @@ impl Arch {
                 | Arch::Pdp11
                 | Arch::Lm32
                 | Arch::Or1k
+                | Arch::Msp430
+                | Arch::Snes
+                | Arch::I4004
         )
     }
 
@@ -321,6 +335,9 @@ impl Arch {
                 | Arch::Pdp11
                 | Arch::Lm32
                 | Arch::Or1k
+                | Arch::Msp430
+                | Arch::Snes
+                | Arch::I4004
         )
     }
 
@@ -373,6 +390,9 @@ impl Arch {
             Arch::Pdp11,
             Arch::Lm32,
             Arch::Or1k,
+            Arch::Msp430,
+            Arch::Snes,
+            Arch::I4004,
         ]
     }
 }

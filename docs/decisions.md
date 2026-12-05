@@ -1182,3 +1182,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `sri` invalid and break/scall undecodable, invalid size =
   whole remaining buffer; or1k little-endian word) rather than
   "fixing" them.
+
+## Round 35 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 34, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- msp430/snes/i4004 arch ports preserve reference behavior
+  (msp430 plugin strips every `#`/`&`/`%` from printed text,
+  extension words zero when absent, emulated instructions in
+  reference order; snes M/X flags start clear and the stateless
+  decoder cannot track `rep`/`sep` across instructions,
+  truncated input is one-byte `truncated`; i4004 two-byte form
+  with missing second byte is one-byte `invalid`) rather than
+  "fixing" them.

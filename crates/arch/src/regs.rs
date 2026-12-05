@@ -153,8 +153,19 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
             "r26", "r27", "r28", "r29", "pc", "sp", "fp",
         ],
-        // or1k plugin has no regs callback.
-        Arch::Or1k => &[],
+        // or1k/snes plugins have no regs callback.
+        Arch::Or1k | Arch::Snes => &[],
+        // msp430 plugin regs: r0-r15 plus pc/sp/sr aliases and flags.
+        Arch::Msp430 => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "pc", "sp", "sr", "c", "z", "n", "v",
+        ],
+        // i4004 plugin regs (regs.h): r0-r15, pair regs, PC + stack PCs.
+        Arch::I4004 => &[
+            "r0", "r1", "r0r1", "r2", "r3", "r2r3", "r4", "r5", "r4r5", "r6", "r7", "r6r7", "r8",
+            "r9", "r8r9", "r10", "r11", "r10r11", "r12", "r13", "r12r13", "r14", "r15", "r14r15",
+            "PC", "PC1", "PC2", "PC3", "PC4", "PC5", "PC6", "PC7",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -197,7 +208,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Xap
         | Arch::Pdp11
         | Arch::Lm32
-        | Arch::Or1k => "pc",
+        | Arch::Or1k
+        | Arch::Msp430
+        | Arch::Snes => "pc",
+        Arch::I4004 => "PC",
         Arch::Cosmac => "r0",
     }
 }
@@ -238,7 +252,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::E0c62
         | Arch::Xap
         | Arch::Lm32
-        | Arch::Or1k => "sp",
+        | Arch::Or1k
+        | Arch::Msp430
+        | Arch::Snes => "sp",
+        Arch::I4004 => "PC1",
         Arch::Pdp11 => "r6",
         Arch::Cosmac => "r1",
         Arch::Mcs96 => "r3",

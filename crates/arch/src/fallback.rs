@@ -32,6 +32,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Pdp11 => decode_pdp11(bytes, base),
         Arch::Lm32 => decode_lm32(bytes, base),
         Arch::Or1k => decode_or1k(bytes, base),
+        Arch::Msp430 => decode_msp430(bytes, base),
+        Arch::Snes => decode_snes(bytes, base),
+        Arch::I4004 => decode_i4004(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -7596,6 +7599,608 @@ const OR1K_EXTRA: &[&[(u32, u32, &str, u8)]] = &[
     OR1K_EXTRA_0X39,
 ];
 
+// Round 35: msp430/snes/i4004 arch decoders, ported from
+// libr/arch/p/{msp430,snes,i4004}. Msp430: little-endian word,
+// extension words read as zero when absent, emulated
+// instructions as in msp430_disas.c, and the plugin strips every
+// '#', '&' and '%' from the printed text. Snes: optable.h with
+// the M/X flags clear (the stateless decoder cannot track
+// rep/sep across instructions); truncated input is a one-byte
+// `truncated`. I4004: two-byte forms with a missing second byte
+// are a one-byte `invalid`, as rasm2 shows them.
+
+fn decode_msp430(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    const REGS: [&str; 16] = [
+        "pc", "sp", "sr", "cg", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+        "r14", "r15",
+    ];
+    let instr = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let word = |i: usize| -> u16 {
+        match (bytes.get(i), bytes.get(i + 1)) {
+            (Some(&lo), Some(&hi)) => u16::from_le_bytes([lo, hi]),
+            _ => 0,
+        }
+    };
+    let (op1, op2) = (word(2), word(4));
+    let opcode = instr >> 12;
+    let (as_, ad, bw) = ((instr >> 4) & 3, (instr >> 7) & 1, (instr >> 6) & 1);
+    let (src, dst) = (((instr >> 8) & 0xf) as usize, (instr & 0xf) as usize);
+    let invalid = || split_text(base, bytes, 2, "invalid".to_string());
+    let (mut name, mut operands, size): (String, String, usize) = match opcode {
+        0 => return Ok(invalid()),
+        1 => {
+            if instr & 0x0f80 > 0x0300 {
+                return Ok(invalid());
+            }
+            let one = (instr >> 7) & 7;
+            let name = ["rrc", "swpb", "rra", "sxt", "push", "call", "reti"][one as usize];
+            if one == 6 {
+                (name.to_string(), String::new(), 2)
+            } else {
+                let (operands, size) = match as_ {
+                    0 => (
+                        if dst == 3 {
+                            "#0".to_string()
+                        } else {
+                            REGS[dst].to_string()
+                        },
+                        2,
+                    ),
+                    1 => match dst {
+                        3 => ("#1".to_string(), 2),
+                        0 => (format!("0x{op1:04x}"), 4),
+                        2 => (format!("&0x{op1:04x}"), 4),
+                        _ => (format!("0x{op1:x}({})", REGS[dst]), 4),
+                    },
+                    2 => (
+                        match dst {
+                            2 => "#4".to_string(),
+                            3 => "#2".to_string(),
+                            _ => format!("@{}", REGS[dst]),
+                        },
+                        2,
+                    ),
+                    _ => (format!("#0x{op1:04x}"), 4),
+                };
+                (name.to_string(), operands, size)
+            }
+        }
+        2 | 3 => {
+            let cond = (instr >> 10) & 7;
+            let name = ["jnz", "jeq", "jnc", "jc", "jn", "jge", "jl", "jmp"][cond as usize];
+            let addr = instr & 0x3ff;
+            let operands = if addr >= 0x300 {
+                format!("$-0x{:04x}", 0x400 - ((addr & 0x1ff) * 2 + 2))
+            } else {
+                format!("$+0x{:04x}", (addr & 0x1ff) * 2 + 2)
+            };
+            (name.to_string(), operands, 2)
+        }
+        _ => {
+            let two = [
+                "", "", "", "", "mov", "add", "addc", "subc", "sub", "cmp", "dadd", "bit", "bic",
+                "bis", "xor", "and",
+            ][opcode as usize];
+            let name = format!("{two}{}", if bw != 0 { ".b" } else { "" });
+            let (src_text, src_word, mut size) = match as_ {
+                0 => (
+                    if src == 3 {
+                        "#0".to_string()
+                    } else {
+                        REGS[src].to_string()
+                    },
+                    false,
+                    2,
+                ),
+                1 => match src {
+                    0 => (format!("0x{op1:04x}"), true, 4),
+                    3 => ("#1".to_string(), false, 2),
+                    2 => (format!("&0x{op1:04x}"), true, 4),
+                    _ => (format!("0x{op1:x}({})", REGS[src]), true, 4),
+                },
+                2 => (
+                    match src {
+                        2 => "#4".to_string(),
+                        3 => "#2".to_string(),
+                        _ => format!("@{}", REGS[src]),
+                    },
+                    false,
+                    2,
+                ),
+                _ => match src {
+                    2 => ("#8".to_string(), false, 2),
+                    3 => ("#-1".to_string(), false, 2),
+                    0 => (format!("#0x{op1:04x}"), true, 4),
+                    _ => (format!("@{}+", REGS[src]), false, 2),
+                },
+            };
+            let dst_text = if ad == 0 {
+                REGS[dst].to_string()
+            } else {
+                let op = if src_word {
+                    size = 6;
+                    op2
+                } else {
+                    size = 4;
+                    op1
+                };
+                match dst {
+                    0 => format!("0x{op:04x}"),
+                    2 => format!("&0x{op:04x}"),
+                    _ => format!("0x{op:x}({})", REGS[dst]),
+                }
+            };
+            (name, format!("{src_text}, {dst_text}"), size)
+        }
+    };
+    if opcode >= 4 {
+        // decode_emulation, in the reference's order.
+        let dot_b = if bw != 0 { ".b" } else { "" };
+        let first = operands
+            .split_once(", ")
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_else(|| operands.clone());
+        let second = operands
+            .split_once(", ")
+            .map(|(head, _)| head.to_string())
+            .unwrap_or_else(|| operands.clone());
+        let emu: Option<(String, String)> = if opcode == 6 && as_ == 0 && src == 3 {
+            Some((format!("adc{dot_b}"), REGS[dst].to_string()))
+        } else if opcode == 4 && as_ == 0 && src == 3 {
+            if ad == 0 && dst == 3 {
+                Some(("nop".to_string(), String::new()))
+            } else {
+                Some((format!("clr{dot_b}"), first))
+            }
+        } else if opcode == 4 && as_ == 3 && src == 1 {
+            if dst == 0 {
+                Some(("ret".to_string(), String::new()))
+            } else {
+                Some((format!("pop{dot_b}"), first))
+            }
+        } else if opcode == 4 && ad == 0 && dst == 0 {
+            Some(("br".to_string(), second))
+        } else if opcode == 12 && as_ == 2 && src == 2 && dst == 2 && ad == 0 {
+            Some(("clrn".to_string(), String::new()))
+        } else if opcode == 12 && as_ == 2 && src == 3 && dst == 2 && ad == 0 {
+            Some(("clrz".to_string(), String::new()))
+        } else if opcode == 12 && as_ == 3 && src == 2 && dst == 2 && ad == 0 {
+            Some(("dint".to_string(), String::new()))
+        } else if opcode == 13 && as_ == 3 && src == 2 && dst == 2 && ad == 0 {
+            Some(("eint".to_string(), String::new()))
+        } else if opcode == 10 && as_ == 0 && src == 3 {
+            Some((format!("dadc{dot_b}"), first))
+        } else if opcode == 8 && as_ == 1 && src == 3 {
+            Some((format!("dec{dot_b}"), first))
+        } else if opcode == 8 && as_ == 2 && src == 3 {
+            Some((format!("decd{dot_b}"), first))
+        } else if opcode == 5 && as_ == 1 && src == 3 {
+            Some((format!("inc{dot_b}"), first))
+        } else if opcode == 5 && as_ == 2 && src == 3 {
+            Some((format!("incd{dot_b}"), first))
+        } else if opcode == 14 && as_ == 3 && src == 3 {
+            Some((format!("inv{dot_b}"), first))
+        } else if opcode == 5 && src == dst {
+            Some((format!("rla{dot_b}"), second))
+        } else if opcode == 6 && src == dst {
+            Some((format!("rlc{dot_b}"), second))
+        } else if opcode == 7 && as_ == 0 && src == 3 {
+            Some((format!("sbc{dot_b}"), first))
+        } else if opcode == 13 && as_ == 1 && src == 3 && dst == 2 && ad == 0 {
+            Some(("setc".to_string(), String::new()))
+        } else if opcode == 13 && as_ == 2 && src == 2 && dst == 2 && ad == 0 {
+            Some(("setn".to_string(), String::new()))
+        } else if opcode == 13 && as_ == 2 && src == 3 && dst == 2 && ad == 0 {
+            Some(("setz".to_string(), String::new()))
+        } else if opcode == 9 && as_ == 0 && src == 3 {
+            Some((format!("tst{dot_b}"), first))
+        } else {
+            None
+        };
+        if let Some((n, o)) = emu {
+            name = n;
+            operands = o;
+        }
+    }
+    let text = if operands.is_empty() {
+        name
+    } else {
+        format!("{name} {operands}")
+    };
+    let text: String = text
+        .chars()
+        .filter(|c| !matches!(c, '#' | '&' | '%'))
+        .collect();
+    Ok(split_text(base, bytes, size, text))
+}
+
+fn decode_snes(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (fmt, flags) = SNES_OP[op as usize];
+    let size = match flags {
+        5 | 6 => 3,
+        n => n as usize,
+    };
+    if bytes.len() < size {
+        return Ok(split_text(base, bytes, 1, "truncated".to_string()));
+    }
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0) as u32;
+    let le16 = b(1) | (b(2) << 8);
+    let fill = |values: &[u32]| -> String {
+        let mut out = fmt.to_string();
+        for v in values {
+            for pat in ["%02x", "%04x", "%06x", "%02X"] {
+                if let Some(pos) = out.find(pat) {
+                    let width = pat[2..3].parse::<usize>().unwrap_or(2);
+                    let rendered = if pat.ends_with('X') {
+                        format!("{v:0width$X}")
+                    } else {
+                        format!("{v:0width$x}")
+                    };
+                    out.replace_range(pos..pos + pat.len(), &rendered);
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let text = match flags {
+        1 => fmt.to_string(),
+        2 => {
+            if op % 0x20 == 0x10 || op == 0x80 {
+                fill(&[(base as u32)
+                    .wrapping_add(2)
+                    .wrapping_add(b(1) as u8 as i8 as i32 as u32)])
+            } else {
+                fill(&[b(1)])
+            }
+        }
+        3 => {
+            if op == 0x44 || op == 0x54 {
+                fill(&[b(1), b(2)])
+            } else if op == 0x82 {
+                fill(&[(base as u32)
+                    .wrapping_add(3)
+                    .wrapping_add(le16 as u16 as i16 as i32 as u32)])
+            } else {
+                fill(&[le16])
+            }
+        }
+        4 => fill(&[b(1) | (b(2) << 8) | (b(3) << 16)]),
+        _ => format!("{fmt} #0x{le16:04x}"),
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+fn decode_i4004(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let byte = get(bytes, 0)?;
+    let (high, low) = (byte >> 4, byte & 0xf);
+    let size = match high {
+        1 | 4 | 5 | 7 => 2,
+        2 => {
+            if low & 1 != 0 {
+                1
+            } else {
+                2
+            }
+        }
+        _ => 1,
+    };
+    if bytes.len() < size {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let next = bytes.get(1).copied().unwrap_or(0);
+    let text = match high {
+        0 => {
+            if low != 0 {
+                "invalid".to_string()
+            } else {
+                "nop".to_string()
+            }
+        }
+        1 => format!("jcn 0x{low:x} 0x{next:x}"),
+        2 => {
+            if size == 1 {
+                format!("src r{}", (low & 0xe) >> 1)
+            } else {
+                format!("fim r{}r{}, 0x{next:x}", low & 0xe, (low & 0xe) + 1)
+            }
+        }
+        3 => {
+            if low & 1 != 0 {
+                format!("jin r{}r{}", low & 0xe, (low & 0xe) + 1)
+            } else {
+                format!("fin r{}r{}", low & 0xe, (low & 0xe) + 1)
+            }
+        }
+        4 => format!("jun 0x{:x}", ((low as u16) << 8) | next as u16),
+        5 => format!("jms 0x{:x}", ((low as u16) << 8) | next as u16),
+        6 => format!("inc r{low}"),
+        7 => format!("isz r{low}, 0x{next:x}"),
+        8 => format!("add r{low}"),
+        9 => format!("sub r{low}"),
+        10 => format!("ld r{low}"),
+        11 => format!("xch r{low}"),
+        12 => format!("bbl 0x{low:x}"),
+        13 => format!("ldm 0x{low:x}"),
+        14 => [
+            "wrm", "wmp", "wrr", "wpm", "wr0", "wr1", "wr2", "wr3", "sbm", "rdm", "rdr", "adm",
+            "rd0", "rd1", "rd2", "rd3",
+        ][low as usize]
+            .to_string(),
+        _ => [
+            "clb", "clc", "iac", "cmc", "cma", "ral", "rar", "tcc", "dac", "tcs", "stc", "daa",
+            "kbp", "dcl", "invalid", "invalid",
+        ][low as usize]
+            .to_string(),
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+// snes optable.h: (format, flags) 1=8bit 2=16bit 3=24bit 4=32bit 5=imm_m 6=imm_x; M/X start clear.
+const SNES_OP: [(&str, u8); 256] = [
+    ("brk 0x%02x", 2),
+    ("ora (0x%02x,x)", 2),
+    ("cop 0x%02x", 2),
+    ("ora 0x%02x,s", 2),
+    ("tsb 0x%02x", 2),
+    ("ora 0x%02x", 2),
+    ("asl 0x%02x", 2),
+    ("ora [0x%02x]", 2),
+    ("php", 1),
+    ("ora", 5),
+    ("asl a", 1),
+    ("phd", 1),
+    ("tsb 0x%04x", 3),
+    ("ora 0x%04x", 3),
+    ("asl 0x%04x", 3),
+    ("ora 0x%06x", 4),
+    ("bpl 0x%06x", 2),
+    ("ora (0x%02x),y", 2),
+    ("ora (0x%02x)", 2),
+    ("ora (0x%02x,s),y", 2),
+    ("trb 0x%02x", 2),
+    ("ora 0x%02x,x", 2),
+    ("asl 0x%02x,x", 2),
+    ("ora [0x%02x],y", 2),
+    ("clc", 1),
+    ("ora 0x%04x,y", 3),
+    ("inc a", 1),
+    ("tas", 1),
+    ("trb 0x%04x", 3),
+    ("ora 0x%04x,x", 3),
+    ("asl 0x%04x,x", 3),
+    ("ora 0x%06x,x", 4),
+    ("jsr 0x%04x", 3),
+    ("and (0x%02x,x)", 2),
+    ("jsr 0x%06x", 4),
+    ("and 0x%02x,s", 2),
+    ("bit 0x%02x", 2),
+    ("and 0x%02x", 2),
+    ("rol 0x%02x", 2),
+    ("and [0x%02x]", 2),
+    ("plp", 1),
+    ("and", 5),
+    ("rol a", 1),
+    ("pld", 1),
+    ("bit 0x%04x", 3),
+    ("and 0x%04x", 3),
+    ("rol 0x%04x", 3),
+    ("and 0x%06x", 4),
+    ("bmi 0x%06x", 2),
+    ("and (0x%02x),y", 2),
+    ("and (0x%02x)", 2),
+    ("and (0x%02x,s),y", 2),
+    ("bit 0x%02x,x", 2),
+    ("and 0x%02x,x", 2),
+    ("rol 0x%02x,x", 2),
+    ("and [0x%02x],y", 2),
+    ("sec", 1),
+    ("and 0x%04x,y", 3),
+    ("dec a", 1),
+    ("tsa", 1),
+    ("bit 0x%04x,x", 3),
+    ("and 0x%04x,x", 3),
+    ("rol 0x%04x,x", 3),
+    ("and 0x%06x,x", 4),
+    ("rti", 1),
+    ("eor (0x%02x,x)", 2),
+    ("wdm 0x%02X", 2),
+    ("eor 0x%02x,s", 2),
+    ("mvp 0x%02x,0x%02x", 3),
+    ("eor 0x%02x", 2),
+    ("lsr 0x%02x", 2),
+    ("eor [0x%02x]", 2),
+    ("pha", 1),
+    ("eor", 5),
+    ("lsr a", 1),
+    ("phk", 1),
+    ("jmp 0x%04x", 3),
+    ("eor 0x%04x", 3),
+    ("lsr 0x%04x", 3),
+    ("eor 0x%06x", 4),
+    ("bvc 0x%06x", 2),
+    ("eor (0x%02x),y", 2),
+    ("eor (0x%02x)", 2),
+    ("eor (0x%02x,s),y", 2),
+    ("mvn 0x%02x,0x%02x", 3),
+    ("eor 0x%02x,x", 2),
+    ("lsr 0x%02x,x", 2),
+    ("eor [0x%02x],y", 2),
+    ("cli", 1),
+    ("eor 0x%04x,y", 3),
+    ("phy", 1),
+    ("tad", 1),
+    ("jmp 0x%06x", 4),
+    ("eor 0x%04x,x", 3),
+    ("lsr 0x%04x,x", 3),
+    ("eor 0x%06x,x", 4),
+    ("rts", 1),
+    ("adc (0x%02x,x)", 2),
+    ("per 0x%04x", 3),
+    ("adc 0x%02x,s", 2),
+    ("stz 0x%02x", 2),
+    ("adc 0x%02x", 2),
+    ("ror 0x%02x", 2),
+    ("adc [0x%02x]", 2),
+    ("pla", 1),
+    ("adc", 5),
+    ("ror a", 1),
+    ("rtl", 1),
+    ("jmp (0x%04x)", 3),
+    ("adc 0x%04x", 3),
+    ("ror 0x%04x", 3),
+    ("adc 0x%06x", 4),
+    ("bvs 0x%06x", 2),
+    ("adc (0x%02x),y", 2),
+    ("adc (0x%02x)", 2),
+    ("adc (0x%02x,s),y", 2),
+    ("stz 0x%02x,x", 2),
+    ("adc 0x%02x,x", 2),
+    ("ror 0x%02x,x", 2),
+    ("adc [0x%02x],y", 2),
+    ("sei", 1),
+    ("adc 0x%04x,y", 3),
+    ("ply", 1),
+    ("tda", 1),
+    ("jmp (0x%04x,x)", 3),
+    ("adc 0x%04x,x", 3),
+    ("ror 0x%04x,x", 3),
+    ("adc 0x%06x,x", 4),
+    ("bra 0x%06x", 2),
+    ("sta (0x%02x,x)", 2),
+    ("brl 0x%06x", 3),
+    ("sta 0x%02x,s", 2),
+    ("sty 0x%02x", 2),
+    ("sta 0x%02x", 2),
+    ("stx 0x%02x", 2),
+    ("sta [0x%02x]", 2),
+    ("dey", 1),
+    ("bit", 5),
+    ("txa", 1),
+    ("phb", 1),
+    ("sty 0x%04x", 3),
+    ("sta 0x%04x", 3),
+    ("stx 0x%04x", 3),
+    ("sta 0x%06x", 4),
+    ("bcc 0x%06x", 2),
+    ("sta (0x%02x),y", 2),
+    ("sta (0x%02x)", 2),
+    ("sta (0x%02x,s),y", 2),
+    ("sty 0x%02x,x", 2),
+    ("sta 0x%02x,x", 2),
+    ("stx 0x%02x,y", 2),
+    ("sta [0x%02x],y", 2),
+    ("tya", 1),
+    ("sta 0x%04x,y", 3),
+    ("txs", 1),
+    ("txy", 1),
+    ("stz 0x%04x", 3),
+    ("sta 0x%04x,x", 3),
+    ("stz 0x%04x,x", 3),
+    ("sta 0x%06x,x", 4),
+    ("ldy", 6),
+    ("lda (0x%02x,x)", 2),
+    ("ldx", 6),
+    ("lda 0x%02x,s", 2),
+    ("ldy 0x%02x", 2),
+    ("lda 0x%02x", 2),
+    ("ldx 0x%02x", 2),
+    ("lda [0x%02x]", 2),
+    ("tay", 1),
+    ("lda", 5),
+    ("tax", 1),
+    ("plb", 1),
+    ("ldy 0x%04x", 3),
+    ("lda 0x%04x", 3),
+    ("ldx 0x%04x", 3),
+    ("lda 0x%06x", 4),
+    ("bcs 0x%06x", 2),
+    ("lda (0x%02x),y", 2),
+    ("lda (0x%02x)", 2),
+    ("lda (0x%02x,s),y", 2),
+    ("ldy 0x%02x,x", 2),
+    ("lda 0x%02x,x", 2),
+    ("ldx 0x%02x,y", 2),
+    ("lda [0x%02x],y", 2),
+    ("clv", 1),
+    ("lda 0x%04x,y", 3),
+    ("tsx", 1),
+    ("tyx", 1),
+    ("ldy 0x%04x,x", 3),
+    ("lda 0x%04x,x", 3),
+    ("ldx 0x%04x,y", 3),
+    ("lda 0x%06x,x", 4),
+    ("cpy", 6),
+    ("cmp (0x%02x,x)", 2),
+    ("rep #0x%02x", 2),
+    ("cmp 0x%02x,s", 2),
+    ("cpy 0x%02x", 2),
+    ("cmp 0x%02x", 2),
+    ("dec 0x%02x", 2),
+    ("cmp [0x%02x]", 2),
+    ("iny", 1),
+    ("cmp", 5),
+    ("dex", 1),
+    ("wai", 1),
+    ("cpy 0x%04x", 3),
+    ("cmp 0x%04x", 3),
+    ("dec 0x%04x", 3),
+    ("cmp 0x%06x", 4),
+    ("bne 0x%06x", 2),
+    ("cmp (0x%02x),y", 2),
+    ("cmp (0x%02x)", 2),
+    ("cmp (0x%02x,s),y", 2),
+    ("pei (0x%02x)", 2),
+    ("cmp 0x%02x,x", 2),
+    ("dec 0x%02x,x", 2),
+    ("cmp [0x%02x],y", 2),
+    ("cld", 1),
+    ("cmp 0x%04x,y", 3),
+    ("phx", 1),
+    ("stp", 1),
+    ("jmp [0x%04x]", 3),
+    ("cmp 0x%04x,x", 3),
+    ("dec 0x%04x,x", 3),
+    ("cmp 0x%06x,x", 4),
+    ("cpx", 6),
+    ("sbc (0x%02x,x)", 2),
+    ("sep #0x%02x", 2),
+    ("sbc 0x%02x,s", 2),
+    ("cpx 0x%02x", 2),
+    ("sbc 0x%02x", 2),
+    ("inc 0x%02x", 2),
+    ("sbc [0x%02x]", 2),
+    ("inx", 1),
+    ("sbc", 5),
+    ("nop", 1),
+    ("swa", 1),
+    ("cpx 0x%04x", 3),
+    ("sbc 0x%04x", 3),
+    ("inc 0x%04x", 3),
+    ("sbc 0x%06x", 4),
+    ("beq 0x%06x", 2),
+    ("sbc (0x%02x),y", 2),
+    ("sbc (0x%02x)", 2),
+    ("sbc (0x%02x,s),y", 2),
+    ("pea 0x%04x", 3),
+    ("sbc 0x%02x,x", 2),
+    ("inc 0x%02x,x", 2),
+    ("sbc [0x%02x],y", 2),
+    ("sed", 1),
+    ("sbc 0x%04x,y", 3),
+    ("plx", 1),
+    ("xce", 1),
+    ("jsr (0x%04x,x)", 3),
+    ("sbc 0x%04x,x", 3),
+    ("inc 0x%04x,x", 3),
+    ("sbc 0x%06x,x", 4),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8487,6 +9092,42 @@ mod tests {
             (Arch::Or1k, &[0xff, 0xff, 0xff, 0xff], "l.cust8", 4),
             (Arch::Or1k, &[0, 0, 0, 0x1c], "invalid", 4),
             (Arch::Or1k, &[0, 0], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn msp430_snes_i4004_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Msp430, &[0x03, 0x43], "nop", 2),
+            (Arch::Msp430, &[0x30, 0x41], "ret", 2),
+            (Arch::Msp430, &[0x1c, 0x43], "mov 1, r12", 2),
+            (Arch::Msp430, &[0x00, 0x43], "clr pc", 2),
+            (Arch::Msp430, &[0xff, 0x3f], "jmp $-0x0000", 2),
+            (Arch::Msp430, &[0x00, 0x00], "invalid", 2),
+            (Arch::Msp430, &[0x00], "invalid", 1),
+            (
+                Arch::Msp430,
+                &[0xff, 0xff, 0xff, 0xff],
+                "and.b @r15+, 0xffff(r15)",
+                4,
+            ),
+            (Arch::Snes, &[0x00, 0x00], "brk 0x00", 2),
+            (Arch::Snes, &[0x00], "truncated", 1),
+            (Arch::Snes, &[0x10, 0xfe], "bpl 0x000000", 2),
+            (Arch::Snes, &[0x69, 0x34, 0x12], "adc #0x1234", 3),
+            (Arch::Snes, &[0x44, 0x34, 0x12], "mvp 0x34,0x12", 3),
+            (Arch::Snes, &[0x42, 0xab], "wdm 0xAB", 2),
+            (Arch::I4004, &[0x00], "nop", 1),
+            (Arch::I4004, &[0x01], "invalid", 1),
+            (Arch::I4004, &[0x1f, 0x34], "jcn 0xf 0x34", 2),
+            (Arch::I4004, &[0x20], "invalid", 1),
+            (Arch::I4004, &[0x20, 0x34], "fim r0r1, 0x34", 2),
+            (Arch::I4004, &[0x21], "src r0", 1),
+            (Arch::I4004, &[0xfe], "invalid", 1),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();
