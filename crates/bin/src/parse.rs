@@ -53,7 +53,7 @@ pub fn parse(data: &[u8]) -> Result<BinFile> {
 
 /// Parse every binary in `data` (one entry, or one per fat Mach-O slice).
 pub fn parse_all(data: &[u8]) -> Result<Vec<BinFile>> {
-    let mut out = parse_all_depth(data, 0, true)?;
+    let mut out = parse_all_depth(data, 0, true, None)?;
     for bin in &mut out {
         fill_entries(bin);
     }
@@ -65,7 +65,24 @@ pub fn parse_all(data: &[u8]) -> Result<Vec<BinFile>> {
 /// them on every open scans whole data sections and keeps every string
 /// alive for the duration of the parse.
 pub fn parse_light(data: &[u8]) -> Result<BinFile> {
-    parse_all_depth(data, 0, false).and_then(|mut v| {
+    parse_all_depth(data, 0, false, None).and_then(|mut v| {
+        let mut bin = v
+            .drain(..)
+            .next()
+            .ok_or_else(|| Error::Parse("empty input".into()))?;
+        fill_entries(&mut bin);
+        Ok(bin)
+    })
+}
+
+/// Like `parse_light`, but with the on-disk file name, so the
+/// extension-gated weak formats (TIC-80 `.tic`, MSX `.rom`/`.mx1`)
+/// match the reference checks, which refuse any other name
+/// (`bin_tic.c`, `bin_msx.c` — both note the false-positive risk
+/// without the gate). Callers without a name keep the old ungated
+/// weak guess.
+pub fn parse_light_named(data: &[u8], filename: &str) -> Result<BinFile> {
+    parse_all_depth(data, 0, false, Some(filename)).and_then(|mut v| {
         let mut bin = v
             .drain(..)
             .next()
@@ -2593,6 +2610,10 @@ fn fill_entries(bin: &mut BinFile) {
             | BinFormat::Qnx
             | BinFormat::Fs
             | BinFormat::Io
+            // MDMP entries are explicit (one per embedded PE);
+            // XTAC has no entries callback in the reference.
+            | BinFormat::Mdmp
+            | BinFormat::Xtac
     ) {
         return;
     }
@@ -2653,7 +2674,12 @@ fn pe_without_clr(data: &[u8]) -> Option<Vec<u8>> {
     Some(patched)
 }
 
-fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile>> {
+fn parse_all_depth(
+    data: &[u8],
+    depth: u32,
+    extract: bool,
+    filename: Option<&str>,
+) -> Result<Vec<BinFile>> {
     if depth > MAX_FAT_DEPTH {
         return Err(Error::Unsupported("fat binary nested too deep".into()));
     }
@@ -2678,7 +2704,7 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
         && let Some(mut all) = crate::xtr::xtr_xalz_extractall(data)
         && let Some(first) = all.drain(..).next()
     {
-        return parse_all_depth(&first.data, depth + 1, extract);
+        return parse_all_depth(&first.data, depth + 1, extract, None);
     }
     // Inferno Dis bytecode: OP-encoded XMAGIC/SMAGIC, size > 12.
     // A magic match that fails to load falls through, as in the
@@ -2691,6 +2717,23 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // Packet capture: pcap magic (either endian, usec/nsec).
     if is_pcap(data)
         && let Some(f) = from_pcap(data)
+    {
+        return Ok(vec![f]);
+    }
+    // Windows minidump: "MDMP\x93\xa7" magic; a magic match that
+    // fails to load falls through, as in the reference plugin
+    // check/load split.
+    if data.len() >= 6
+        && data.starts_with(b"MDMP\x93\xa7")
+        && let Some(f) = crate::mdmp::parse_mdmp(data, extract)
+    {
+        return Ok(vec![f]);
+    }
+    // Compiled XTA cache: "XTAC" magic, larger than the 56-byte
+    // header; a magic match that fails to load falls through.
+    if data.len() > 56
+        && data.starts_with(b"XTAC")
+        && let Some(f) = crate::xtac::parse_xtac(data, extract)
     {
         return Ok(vec![f]);
     }
@@ -3004,7 +3047,9 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
                     if off >= data.len() || off >= end {
                         continue;
                     }
-                    if let Ok(mut inner) = parse_all_depth(&data[off..end], depth + 1, extract) {
+                    if let Ok(mut inner) =
+                        parse_all_depth(&data[off..end], depth + 1, extract, None)
+                    {
                         out.append(&mut inner);
                     }
                 }
@@ -3019,16 +3064,16 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
         Object::Archive(_) => Err(Error::Unsupported("archive".into())),
         Object::Unknown(magic) => {
             // Weak plugins, tried last like the reference `weak_guess`
-            // plugins: SMD ("SEGA" at 0x100), MSX ("AB"/0xFE, without
-            // the reference's filename gate — this parser has no
-            // filename), TIC-80 chunk walk, brainfuck text.
-            if let Some(bin) = weak_format(data) {
+            // plugins: SMD ("SEGA" at 0x100), MSX ("AB"/0xFE, gated
+            // on `.rom`/`.mx1` like `bin_msx.c`), TIC-80 chunk walk
+            // (gated on `.tic` like `bin_tic.c`), brainfuck text.
+            if let Some(bin) = weak_format(data, filename) {
                 return Ok(vec![bin]);
             }
             Err(Error::Unsupported(format!("unknown magic {magic:#x}")))
         }
         _ => {
-            if let Some(bin) = weak_format(data) {
+            if let Some(bin) = weak_format(data, filename) {
                 return Ok(vec![bin]);
             }
             Err(Error::Unsupported("unrecognized object".into()))
@@ -5414,15 +5459,17 @@ fn pef_load_relocs(
 
 /// Weak (magic-less or extension-gated) formats, tried only after
 /// every strong check and the goblin parse have failed, like the
-/// reference `weak_guess` plugins.
-fn weak_format(data: &[u8]) -> Option<BinFile> {
+/// reference `weak_guess` plugins. `filename` is the on-disk name
+/// when known; the extension gates (`.tic`, `.rom`/`.mx1`) apply
+/// only then, matching `bin_tic.c`/`bin_msx.c`.
+fn weak_format(data: &[u8], filename: Option<&str>) -> Option<BinFile> {
     if is_smd(data) {
         return Some(from_smd(data));
     }
-    if is_msx(data) {
+    if filename.is_none_or(|f| f.ends_with(".rom") || f.ends_with(".mx1")) && is_msx(data) {
         return Some(from_msx(data));
     }
-    if is_tic(data) {
+    if filename.is_none_or(|f| f.ends_with(".tic")) && is_tic(data) {
         return Some(from_tic(data));
     }
     if is_bf(data) {
@@ -12022,6 +12069,52 @@ fn from_bf(_data: &[u8]) -> BinFile {
     }
 }
 
+/// PE section `(paddr, size, vsize)` as the reference parser
+/// computes them (`libr/bin/format/pe/pe.c`): `size` starts as
+/// `SizeOfRawData` and `vsize` as `VirtualSize` (or `SizeOfRawData`
+/// when that is 0), then `vsize` is rounded up to
+/// `SectionAlignment`; `paddr` is rounded down to a
+/// `min(FileAlignment, 0x200)` sector (growing `size` by the same
+/// amount) and `size` is rounded up to that sector, capped by the
+/// bytes available in the file.
+pub(crate) fn pe_section_sizes(
+    size_of_raw_data: u32,
+    virtual_size: u32,
+    pointer_to_raw_data: u32,
+    section_alignment: u32,
+    file_alignment: u32,
+    pe_size: u64,
+) -> (u64, u64, u64) {
+    let mut paddr = pointer_to_raw_data as u64;
+    let mut size = size_of_raw_data as u64;
+    let mut vsize = if virtual_size != 0 {
+        virtual_size as u64
+    } else {
+        size_of_raw_data as u64
+    };
+    let sa = section_alignment as u64;
+    if sa != 0 {
+        let diff = vsize % sa;
+        if diff != 0 {
+            vsize += sa - diff;
+        }
+    }
+    let fa = (file_alignment as u64).min(0x200);
+    if fa != 0 {
+        let diff = paddr % fa;
+        if diff != 0 {
+            paddr -= diff;
+            size += diff;
+        }
+        let rem = size % fa;
+        if rem != 0 && pe_size > 0 && paddr < pe_size {
+            let avail = pe_size - paddr;
+            size = (size + fa - rem).min(size.max(avail));
+        }
+    }
+    (paddr, size, vsize)
+}
+
 fn from_pe(pe: &goblin::pe::PE<'_>, data: &[u8], extract: bool) -> BinFile {
     let base = pe.image_base;
     let mut out = BinFile {
@@ -12043,13 +12136,28 @@ fn from_pe(pe: &goblin::pe::PE<'_>, data: &[u8], extract: bool) -> BinFile {
         ..Default::default()
     };
 
+    let (section_alignment, file_alignment) = match &pe.header.optional_header {
+        Some(opt) => (
+            opt.windows_fields.section_alignment,
+            opt.windows_fields.file_alignment,
+        ),
+        None => (0, 0),
+    };
     for s in &pe.sections {
+        let (paddr, size, vsize) = pe_section_sizes(
+            s.size_of_raw_data,
+            s.virtual_size,
+            s.pointer_to_raw_data,
+            section_alignment,
+            file_alignment,
+            data.len() as u64,
+        );
         out.sections.push(Section {
             name: s.name().unwrap_or("").to_string(),
             vaddr: base.saturating_add(s.virtual_address as u64),
-            paddr: s.pointer_to_raw_data as u64,
-            size: s.size_of_raw_data as u64,
-            vsize: s.virtual_size as u64,
+            paddr,
+            size,
+            vsize,
             perm: pe_perm(s.characteristics),
             flags: s.characteristics as u64,
             is_segment: false,
@@ -12058,10 +12166,13 @@ fn from_pe(pe: &goblin::pe::PE<'_>, data: &[u8], extract: bool) -> BinFile {
     }
 
     for imp in &pe.imports {
+        // The reference import address is the FirstThunk (IAT) slot
+        // (`bin_pe_parse_imports`: `FirstThunk + i * 4`), which is
+        // goblin's `offset`, not the hint/name-table `rva`.
         out.imports.push(Import {
             name: imp.name.to_string(),
             lib: imp.dll.to_string(),
-            addr: base.saturating_add(imp.rva as u64),
+            addr: base.saturating_add(imp.offset as u64),
         });
     }
     for exp in &pe.exports {

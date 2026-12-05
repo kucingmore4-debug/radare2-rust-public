@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-335 / 558 done.
+338 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 89 / 95 done (includes 9 demanglers and 11 writers/extractors)
+- Binary formats: 92 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 14 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -181,7 +181,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] demangle_objc
 - [x] demangle_pascal
 - [x] demangle_rust
-- [ ] demangle_swift
+- [x] demangle_swift (round 59; port of the reference internal demangler in libr/bin/mangling/swift-sd.c, trylib=false path, crates/bin/src/swift.rs; R2R cases from test/db/formats/mangling/swift in crates/bin/tests/demangle.rs; diff_probe.py 53/53 with mdmp/xtac; symbols needing the external swift-demangle program do not match)
 - [x] dex (round 22; header + id tables with reference clamping, class-data walk for field/method symbols, imports for unclaimed methods, onCreate/main entries, table strings; diff_probe.py 42/42 across game/minimal/nocode.dex; reference bintype is "class" (rclass), ours "dex")
 - [x] dis (round 51; OP-encoded XMAGIC/SMAGIC header, code/types/data/link sections, entry_pc entry, malformed instr/type/link fails load; diff_probe.py 48/48 with pcap)
 - [x] dmp64
@@ -202,7 +202,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] mach064
 - [x] mbn
 - [x] mclf (round 19; LE + BE fixtures; diff vs reference rabin2 -I/-S/-s/-i/-e/-z: sections, 4/3 symbols, 100 imports, Thumb-cleared entry)
-- [ ] mdmp
+- [x] mdmp (round 59; header/stream parsing with the reference load-failure quirks, Memory64-only get_paddr, embedded PE images with PointerToRawData patched to VirtualAddress, sections from memory/module/PE ranges, export+import symbols, one program entry per PE bin with hpaddr = pe_paddr + haddr and baddr unset; TLS callbacks, OS string and mdmp.* sdb keys not carried; diff_probe.py 53/53 with demangle_swift/xtac)
 - [ ] mdt
 - [x] menuet (round 15)
 - [x] msx
@@ -253,7 +253,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] xbe (round 53; retail/debug/Chihiro XOR entry + kernel thunk symbols, sections; diff_probe.py 55/55; libs have no BinFile field)
 - [x] xcoff64 (round 18; AIX XCOFF64: big-endian headers, section VA placement, aux-symbol skip; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] xnu_kernelcache (round 23; arm64 Mach-O detection MH_FILESET / MH_PIE+prelink, kernel address undecoration, numbered sections, pa2va-gated entry; diff_probe_kc.py 22/22 vs reference rabin2; kexts not ported)
-- [ ] xtac
+- [x] xtac (round 59; 56-byte header, x86->arm64 address pairs, UTF-16 names, BLCK stub chain, linked list validated only; header + blck_code_N/trans_code_N sections; x86.%08x symbols of x86_rva + baddr, which wraps to rva - 1 with no base address set; diff_probe.py 53/53 with demangle_swift/mdmp)
 - [x] xtr_dyldcache (round 56; check always fails, extract/extractall with LC_SEGMENT-only payload copy and first-command patch quirks, Mach-O arch/bits/subtype/filetype metadata; diff_probe.py 22/22)
 - [x] xtr_ftab (round 55; check always fails, GNS1-first extract/extractall with arch/bits metadata in crates/bin/src/xtr.rs; diff_probe.py 17/17 with xtr_xalz/xtr_pemixed)
 - [x] xtr_pemixed (round 55; check always fails, DOS/native-CLR-zeroed/.NET split, IL-only rejected; goblin CLR retry in parse; diff_probe.py 17/17)

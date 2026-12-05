@@ -1,6 +1,11 @@
 //! Rust symbol demangling (the `demangle_rust` bin plugin): legacy
 //! `_ZN...E` and v0 `_R...` mangled names, via the `rustc-demangle`
 //! crate — the same demangler rustc itself uses.
+
+/// Swift demangling lives in [`crate::swift`]: a port of the
+/// reference's internal Swift demangler.
+pub use crate::swift::demangle_swift;
+
 /// Demangle a Rust-mangled symbol, or return None when it is not one.
 /// The result omits the trailing hash: `_RNvNtCs5idftIiyDHi_10rustmangle3foo3bar`
 /// demangles to `rustmangle::foo::bar`, matching the reference's `is` output.

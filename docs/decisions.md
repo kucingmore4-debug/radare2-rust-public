@@ -1527,3 +1527,23 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   version 0 (`Unsupported fixups version: 1` otherwise), and
   seg_perms stores `perms & 7` verbatim. treebuf is an unbounded
   0xff-fill sparse backend at the exact `treebuf://` URI.
+
+## Round 59 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 56, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 59 instead lands demangle_swift +
+  mdmp + xtac (335 -> 338/558), leaving only mdt, pdb, symbols
+  in bin. The probe caught four general fixes: the mdmp PE
+  patch wrote to the wrong section-header field (+16 not +20),
+  PE `vsize` is rounded up to `SectionAlignment`, PE import
+  addresses use the FirstThunk slot (goblin `offset`, not the
+  hint/name `rva`), and the weak-format `tic`/`msx` checks need
+  their filename gates (threaded through `parse_light_named` /
+  `BinInfo::parse_named`, used by `Core::reload_bin`).
+  xtac symbol names wrap to `x86_rva - 1` because the
+  reference's unset `baddr` is `UT64_MAX`.

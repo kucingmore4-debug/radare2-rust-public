@@ -256,3 +256,99 @@ fn msvc_demangles_match_reference() {
         assert_eq!(r2bin::demangle::demangle_msvc(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn swift_demangles_match_reference() {
+    // Expected spellings are the reference's own R2R cases in
+    // test/db/formats/mangling/swift (`iD swift ...` with
+    // `bin.demangle.trylib=false`, i.e. the internal demangler this
+    // port reproduces).
+    let cases = [
+        ("$sSi", "Swift.Int"),
+        ("$sSd", "Swift.Double"),
+        ("$sSf", "Swift.Float"),
+        ("$sSb", "Swift.Bool"),
+        ("$sSu", "Swift.UInt"),
+        ("$sSS", "Swift.String"),
+        ("$sSa", "Swift.Array"),
+        ("$sSq", "Swift.Optional"),
+        ("$sSD", "Swift.Dictionary"),
+        ("$sSH", "Swift.Set"),
+        ("_$sSo8UIButtonC", "__C.UIButton"),
+        ("_$sSo11UITableViewC", "__C.UITableView"),
+        ("_TtCs12_SwiftObject", "Swift._SwiftObject"),
+        ("_TtCs7_NSZone", "Swift._NSZone"),
+        (
+            "_$s10HomeWallet0A13DeeplinkModelV10launchIDFASSSgvM",
+            "HomeWallet.DeeplinkModel.launchIDFA(...SgvM)",
+        ),
+        (
+            "_$s10HomeWallet0A12FileProviderC013getContentsOfC04with4type10Foundation4DataVSgSS_SStF",
+            "HomeWallet.FileProvider.getContentsOf.with.type__String(...tF)",
+        ),
+        (
+            "_$s10HomeWallet0A13DeeplinkModelV6pageIdSSSgvpfi",
+            "HomeWallet.DeeplinkModel.pageId(...Sgvpfi)",
+        ),
+        (
+            "_$s10CartFacade0aB13ModalItemViewC14moreItemsLabelSo7UILabelCSgvgTq",
+            "CartFacade.'.ModalItemView.moreItemsLabel.UILabel(...gvgTq)",
+        ),
+        (
+            "$s9CryptoKit4P384O12KeyAgreementO07PrivateD0V20compactRepresentableAGSb_tcfC",
+            "CryptoKit.P384.KeyAgreement.Private(...cfC)",
+        ),
+        (
+            "$s9CryptoKit8Curve448O7SigningO9PublicKeyV17rawRepresentationAGx_tKc10Foundation15ContiguousBytesRzlufC",
+            "CryptoKit.Curve448.Signing.PublicKey.rawRepresentation.Foundation.ContiguousBytes(...lufC)",
+        ),
+        (
+            "s9CryptoKit8Curve448O7SigningO9PublicKeyV16isValidSignature_3forSbx_q_t10Foundation12DataProtocolRzAjKR_r0_lF",
+            "CryptoKit.Curve448.Signing.PublicKey.isValidSignature.for.Foundation.DataProtocol...r0_lF",
+        ),
+        (
+            "$s9CryptoKit8Curve448O7SigningO9PublicKeyV17rawRepresentation10Foundation4DataVvg",
+            "CryptoKit.Curve448.Signing.PublicKey.rawRepresentation.Foundation.Data...Vvg",
+        ),
+        (
+            "s16IOSSecuritySuite11FailedCheckO30restrictedDirectoriesWriteableyA2CmFWC",
+            "IOSSecuritySuite.FailedCheck.restrictedDirectoriesWriteable(...A2CmFWC)",
+        ),
+        (
+            "s16IOSSecuritySuiteAAC14denySymbolHook_2at10imageSlideySS_SPySo11mach_headerVGSitFZ",
+            "IOSSecuritySuite..denySymbolHook.at.imageSlide(...eaderVGSitFZ)",
+        ),
+        (
+            "s16IOSSecuritySuiteAAC16amIRuntimeHooked13dyldAllowList14detectionClass8selector02isJ6MethodSbSaySSG_yXlXp10ObjectiveC8SelectorVSbtFZ",
+            "IOSSecuritySuite..amIRuntimeHooked.dyldAllowList(...XlXp10ObjectiveC8SelectorVSbtFZ)",
+        ),
+    ];
+    for (mangled, expected) in cases {
+        assert_eq!(
+            r2bin::demangle::demangle_swift(mangled).as_deref(),
+            Some(expected),
+            "{mangled}"
+        );
+    }
+    // The long PasswordCheck symbol demangles only up to the
+    // internal demangler's give-up point, like the reference.
+    assert_eq!(
+        r2bin::demangle::demangle_swift(
+            "_$s13PasswordCheck11ContentViewV4bodyQrvg7SwiftUI05TupleD0VyAE0D0PAEE7paddingyQrAE4EdgeO3SetV_12CoreGraphics7CGFloatVSgtFQOyAE4TextV_Qo__AiEEAJyQrAN_ARtFQOyAiEE14textFieldStyleyQrqd__AE0oqR0Rd__lFQOyAE06SecureQ0VyATG_AE013RoundedBorderoqR0VQo__Qo_AiEE5alert11isPresented7contentQrAE7BindingVySbG_AE5AlertVyXEtFQOyAE6ButtonVyAiEE12cornerRadius_11antialiasedQrAQ_SbtFQOyAiEE15foregroundColoryQrAE5ColorVSgFQOyAiEE10background_20ignoresSafeAreaEdgesQrqd___ANtAE05ShapeR0Rd__lFQOyAU_A17_Qo__Qo__Qo_G_Qo_tGyXEfU_yycfU_"
+        )
+        .as_deref(),
+        Some(
+            "PasswordCheck.ContentView.body.SwiftUI.Tuple...D0VyAE0D0PAEE7paddingyQrAE4EdgeO3SetV_12CoreGraphics7CGFloatVSgtFQOyAE4TextV_Qo__AiEEAJyQrAN_ARtFQOyAiEE14textFieldStyleyQrqd__AE0oqR0Rd__lFQOyAE06SecureQ0VyATG_AE013RoundedBorderoqR0VQo__Qo_AiEE5alert11isPresented7contentQrAE7BindingVySbG_AE5AlertVyXEtFQOyAE6ButtonVyAiEE12cornerRadius_11antialiasedQrAQ_SbtFQOyAiEE15foregroundColoryQrAE5ColorVSgFQOyAiEE10background_20ignoresSafeAreaEdgesQrqd___ANtAE05ShapeR0Rd__lFQOyAU_A17_Qo__Qo__Qo_G_Qo_tGyXEfU_yycfU_"
+        )
+    );
+    // Non-Swift names are left alone; the internal demangler is
+    // sloppy enough to read `_ZN3foo3barE` as `foo.bar`, which the
+    // reference does too (`iD swift _ZN3foo3barE` -> `foo.bar`).
+    for bad in ["main", "", "TIFFOpen"] {
+        assert_eq!(r2bin::demangle::demangle_swift(bad), None, "{bad}");
+    }
+    assert_eq!(
+        r2bin::demangle::demangle_swift("_ZN3foo3barE").as_deref(),
+        Some("foo.bar")
+    );
+}

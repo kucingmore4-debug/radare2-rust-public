@@ -3,20 +3,23 @@
 pub mod demangle;
 pub mod ebcdic37;
 pub mod error;
+pub mod mdmp;
 pub mod msvc;
 pub mod parse;
 pub mod pyc;
 pub mod pyc_magic;
 pub mod strings;
+pub mod swift;
 pub mod types;
 pub mod write;
 pub(crate) mod xbe_kernel;
+pub mod xtac;
 pub mod xtr;
 
 pub use error::{Error, Result};
 pub use parse::{
     BinFile, JavaClassInfo, JavaCpInfo, JavaMemberInfo, java_class_info, parse, parse_all,
-    parse_forced, parse_light, pcap_command,
+    parse_forced, parse_light, parse_light_named, pcap_command,
 };
 pub use strings::extract_strings;
 pub use types::{

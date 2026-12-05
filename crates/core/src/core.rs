@@ -209,7 +209,11 @@ impl Core {
         // file, since section headers and symbol tables can sit past
         // it, parse the whole file when it fits in memory.
         if let Some(data) = self.io.as_slice() {
-            self.bin = Some(BinInfo::parse(data));
+            let name = self.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            self.bin = Some(match &name {
+                Some(name) => BinInfo::parse_named(data, name),
+                None => BinInfo::parse(data),
+            });
         } else {
             let probe = if self.size() > 512 * 1024 * 1024 {
                 16 * 1024 * 1024
@@ -217,7 +221,11 @@ impl Core {
                 self.size()
             } as usize;
             if let Ok(data) = self.io.read_vec_at(0, probe) {
-                self.bin = Some(BinInfo::parse(&data));
+                let name = self.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                self.bin = Some(match &name {
+                    Some(name) => BinInfo::parse_named(&data, name),
+                    None => BinInfo::parse(&data),
+                });
             }
         }
         if let Some(bin) = &self.bin {

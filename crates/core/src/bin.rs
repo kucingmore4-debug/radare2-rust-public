@@ -70,6 +70,8 @@ pub enum FileFormat {
     Fs,
     Io,
     Null,
+    Mdmp,
+    Xtac,
     #[default]
     Unknown,
 }
@@ -143,6 +145,8 @@ impl std::fmt::Display for FileFormat {
             FileFormat::Fs => "fs",
             FileFormat::Io => "io",
             FileFormat::Null => "null",
+            FileFormat::Mdmp => "mdmp",
+            FileFormat::Xtac => "xtac",
             FileFormat::Unknown => "unknown",
         };
         f.write_str(s)
@@ -269,6 +273,12 @@ impl BinInfo {
         Self::from_parsed(r2bin::parse_light(data))
     }
 
+    /// Like `parse`, but with the on-disk file name, so the
+    /// extension-gated weak formats match the reference checks.
+    pub fn parse_named(data: &[u8], filename: &str) -> Self {
+        Self::from_parsed(r2bin::parse_light_named(data, filename))
+    }
+
     /// Like `parse`, but with a forced bin plugin name
     /// (`rabin2 -F prg`); a failed forced check yields the null
     /// format, and callers that must report the failure use
@@ -363,6 +373,8 @@ impl BinInfo {
                 r2bin::BinFormat::Io => FileFormat::Io,
                 r2bin::BinFormat::Coff => FileFormat::Unknown,
                 r2bin::BinFormat::Null => FileFormat::Null,
+                r2bin::BinFormat::Mdmp => FileFormat::Mdmp,
+                r2bin::BinFormat::Xtac => FileFormat::Xtac,
             },
             arch: match info.arch {
                 r2bin::Arch::X86 | r2bin::Arch::X86_64 => "x86".into(),
@@ -744,6 +756,36 @@ mod tests {
         assert_eq!(info.entry, 0);
         assert!(info.sections.is_empty());
         assert!(info.symbols.is_empty());
+    }
+
+    #[test]
+    fn parse_named_gates_weak_formats_on_extension() {
+        // Round 59: the reference tic/msx checks refuse any name
+        // but .tic / .rom / .mx1 (both note the false-positive risk
+        // without the gate). 64 zero-length TILES chunks walk as a
+        // TIC-80 cartridge, and "AB" + padding walks as an MSX ROM.
+        let mut tic_data = Vec::new();
+        for _ in 0..64 {
+            tic_data.extend_from_slice(&[1, 0, 0, 0]);
+        }
+        assert_eq!(
+            BinInfo::parse_named(&tic_data, "game.tic").format,
+            FileFormat::Tic
+        );
+        assert_ne!(
+            BinInfo::parse_named(&tic_data, "game.dmp").format,
+            FileFormat::Tic
+        );
+        let mut msx_data = b"AB".to_vec();
+        msx_data.resize(32, 0);
+        assert_eq!(
+            BinInfo::parse_named(&msx_data, "game.rom").format,
+            FileFormat::Msx
+        );
+        assert_ne!(
+            BinInfo::parse_named(&msx_data, "game.dmp").format,
+            FileFormat::Msx
+        );
     }
 
     fn plt_bin(
