@@ -1064,3 +1064,42 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   1,692 lines) but not attempted.
 - summary.tsv has NO header row: count all 120 rows
   (`awk -F'\t' '$3 == "match"'` over the whole file).
+
+## Strategy reversal (2026-12-05 14:35 WIB)
+- GitHub Actions usage is at roughly 90% of the free quota, so STOP
+  using GitHub for radare2-rust and test locally only. This reverses
+  the 2026-12-04 GitHub-only testing strategy.
+- Do not push to `origin`, trigger workflows, or use `gh run
+  watch/list/view` for this project. Do not change repository
+  visibility.
+- Use local `cargo test`, `cargo clippy`, `cargo fmt`, and local
+  differential testing only. Prefer quick/partial local differential
+  runs where a full local run is too slow; note explicitly when the
+  reference `aaa` on libUE4 times out.
+- Local HEAD `9818e03` is ahead of `origin/master` by one commit and
+  must remain unpushed until the user explicitly reverses this
+  instruction.
+- Carry this rule in every future round brief.
+
+## Public mirror update (2026-12-05 ~14:39 WIB)
+- The user chose a public code-only mirror:
+  `https://github.com/kucingmore4-debug/radare2-rust-public`.
+  It was exported from private HEAD `9818e03`, secret-scanned, and
+  verified to contain no `.so` files. Only the proprietary game
+  fixture dirs `tests/fixtures/arm64-v8a` and
+  `tests/fixtures/armeabi-v7a` are excluded; the small synthetic
+  parity fixtures are included (94 fixture files, proprietary dirs
+  absent) because lib tests need them.
+- The mirror has `differential.yml` removed. Its public CI test step
+  is `cargo test --locked --workspace --lib --target ...` with
+  seven proprietary-fixture tests skipped. First public CI run
+  `47494986563` failed (all fixtures had been excluded); after the
+  sync-script fix, second public CI run `47495273460` succeeded
+  7/7.
+- The private repository stays unpushed so it burns no Actions
+  minutes; do not flip the private repository public.
+- Differential testing stays local only. After each round, once the
+  local commits are final, run `~/workspace/sync-radare2-public.sh`
+  once to update the public mirror.
+- Public-mirror CI is free/unlimited and may be monitored. Carry
+  this arrangement in every future round brief.

@@ -2,6 +2,34 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 27 — coordinator (2026-12-05)
+
+- Local HEAD `9818e03` (code `5e39b01`), parity **249/558**
+  (`arch_wasm`/`asm_wasm` landed; probe 173/173 vs reference, see
+  `docs/round27/parity.md`). Lib tests **460 pass** (457 + 3 wasm),
+  fmt clean, clippy 0 warnings (`-D warnings`).
+- Differential: no `aaa` code changed; local partial check (fresh
+  local `aaa; afl` vs saved round-26 reference lists) confirms
+  symdiff unchanged **3,481** (246 / 435 / 1,361 / 1,439). Last
+  verified full headline remains **114/120** (round 26); reference
+  `aaa` on libUE4 not run locally (known timeout). See
+  `docs/round27/analysis.md`.
+- Benchmarks: headline `aaa` ratios **64.5x / 78.3x / 52.8x /
+  22.2x** (libUE4 ref not run, times out), ours within noise of
+  round 26, RSS flat. Pinned worktree `target/bench27` via
+  `scripts/rerun27_aaa.py`; see `docs/round27/benchmarks.md`.
+- Strategy reversal 14:35 WIB: GitHub Actions quota ~90% used, so
+  the private repo stays unpushed (local HEAD ahead of
+  origin/master) and differential testing is local-only. Public
+  code-only mirror `kucingmore4-debug/radare2-rust-public`
+  (proprietary fixture dirs excluded, synthetic parity fixtures
+  included, no `.so`, differential.yml removed) carries free CI;
+  sync via `~/workspace/sync-radare2-public.sh` after each round.
+  Details in `docs/decisions.md`.
+- Next (round 28): block-splitting claiming + AArch64 ICOD follow,
+  `aaef`, vtable `std::__func` offset, `core_java`, CP-resolved
+  `pd`. Local differential only; sync public mirror after.
+
 ## Round 26 — coordinator (2026-12-05)
 
 - HEAD `843ef07` (code `67bff4d`, unchanged this round), parity
