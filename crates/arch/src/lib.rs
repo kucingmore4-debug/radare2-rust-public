@@ -14,6 +14,8 @@ mod java_ops;
 pub mod regs;
 pub mod wasm;
 mod wasm_ops;
+pub mod xtensa;
+mod xtensa_gen;
 
 pub use arch::Arch;
 pub use asm::{Assembler, assemble};

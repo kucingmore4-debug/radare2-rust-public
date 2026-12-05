@@ -1579,3 +1579,24 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `dedupe_section_names` helper in `crates/bin/src/parse.rs`,
   mirroring `r_bin_filter_sections_vec` over the combined
   segments-then-sections vector (`__TEXT` -> `__TEXT_1`).
+
+## Round 61 differential decisions (2026-12-06)
+- Xtensa lands as arch 87/90 (341 -> 342/558), probe
+  1056308/1056308. The reference plugin's 4-byte read limit
+  (`INSN_BUFFER_SIZE`) is part of the decode contract: FLIX
+  word 1 is always zero, so FLIX slots 1/2 decode from zeros.
+  The generated table file carries
+  `#![allow(unused_parens, non_upper_case_globals,
+  clippy::all)]` because the transpiler's parenthesised
+  arithmetic and switch-loop encoding trip clippy's `never_loop`
+  (deny by default) and `needless_return` lints; behaviour is
+  verified by the probe, not by lint shape.
+- `.fini_array` targets are now named `entry.finiN` alongside
+  `.init_array` (`name_init_array` generalized), recovering one
+  only-ref on armeabi libcocos; symdiff 3,397 -> 3,396.
+- PLT `b`-tailcall stubs: no seeding landed. The 66 `sym.plt.*`
+  only-ref on arm64 libcocos resist every tested discriminator
+  (inside-function, last-insn, defined-FUNC reloc symbol,
+  vtable pointers, `af@@@i`, `aar`); the rule needs
+  walk-reachability from the round-26 block-split claiming
+  model. Full investigation in `docs/round61/differential.md`.

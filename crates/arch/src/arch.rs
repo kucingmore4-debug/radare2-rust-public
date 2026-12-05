@@ -501,6 +501,7 @@ impl Arch {
                 | Arch::Pyc
                 | Arch::M68kGnu
                 | Arch::TriCoreGnu
+                | Arch::Xtensa
         )
     }
 
@@ -577,6 +578,7 @@ impl Arch {
                 | Arch::Pyc
                 | Arch::M68kGnu
                 | Arch::TriCoreGnu
+                | Arch::Xtensa
         )
     }
 

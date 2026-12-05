@@ -60,6 +60,7 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("m68k.gnu" | "m68k_gnu", _) => Arch::M68kGnu,
         ("tricore", _) => Arch::TriCoreGnu,
         ("tricore.cs" | "tricore_cs", _) => Arch::TriCore,
+        ("xtensa", _) => Arch::Xtensa,
         ("6502" | "m6502", _) => Arch::M6502,
         ("6502_cs" | "6502.cs", _) => Arch::M6502Cs,
         ("chip8", _) => Arch::Chip8,

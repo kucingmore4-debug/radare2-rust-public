@@ -2228,14 +2228,12 @@ impl Core {
     /// in file order over the non-zero entries. A target the sweep did
     /// not find is added as a function: constructors are only reached
     /// from this table, so renaming alone leaves them out.
+    /// Name the `.init_array` / `.fini_array` targets `entry.initN` /
+    /// `entry.finiN`, mirroring the reference's `aa` entries phase:
+    /// a target already listed as `fcn.*` is renamed, a missing one
+    /// in an executable section is added.
     fn name_init_array(&mut self) {
         let Some(bin) = &self.bin else {
-            return;
-        };
-        let Some(sec) = bin.sections.iter().find(|s| s.name == ".init_array") else {
-            return;
-        };
-        let Some(bytes) = self.section_bytes(sec.offset, sec.size) else {
             return;
         };
         let ptr = if self.bits() == 64 { 8 } else { 4 };
@@ -2247,28 +2245,40 @@ impl Core {
             .filter(|s| s.exec && s.size > 0)
             .map(|s| (s.addr, s.addr + s.size))
             .collect();
-        let mut n = 0u64;
-        for chunk in bytes.chunks_exact(ptr) {
-            let target = if ptr == 8 {
-                u64::from_le_bytes(chunk.try_into().unwrap())
-            } else {
-                u32::from_le_bytes(chunk.try_into().unwrap()) as u64 & !1
-            };
-            if target == 0 {
-                continue;
+        // Copy the tables up front: the loop below adds functions,
+        // which needs `&mut self` while `bin` borrows it.
+        let tables: Vec<(&str, Vec<u8>)> = [(".init_array", "init"), (".fini_array", "fini")]
+            .iter()
+            .filter_map(|(sec_name, kind)| {
+                let sec = bin.sections.iter().find(|s| s.name == *sec_name)?;
+                let bytes = self.section_bytes(sec.offset, sec.size)?;
+                Some((*kind, bytes))
+            })
+            .collect();
+        for (kind, bytes) in &tables {
+            let mut n = 0u64;
+            for chunk in bytes.chunks_exact(ptr) {
+                let target = if ptr == 8 {
+                    u64::from_le_bytes(chunk.try_into().unwrap())
+                } else {
+                    u32::from_le_bytes(chunk.try_into().unwrap()) as u64 & !1
+                };
+                if target == 0 {
+                    continue;
+                }
+                if let Some(f) = self
+                    .functions
+                    .iter_mut()
+                    .find(|f| f.addr == target && f.name.starts_with("fcn."))
+                {
+                    f.name = format!("entry.{kind}{n}");
+                } else if !self.functions.iter().any(|f| f.addr == target)
+                    && exec.iter().any(|(lo, hi)| target >= *lo && target < *hi)
+                {
+                    self.add_function(target, Some(format!("entry.{kind}{n}")));
+                }
+                n += 1;
             }
-            if let Some(f) = self
-                .functions
-                .iter_mut()
-                .find(|f| f.addr == target && f.name.starts_with("fcn."))
-            {
-                f.name = format!("entry.init{n}");
-            } else if !self.functions.iter().any(|f| f.addr == target)
-                && exec.iter().any(|(lo, hi)| target >= *lo && target < *hi)
-            {
-                self.add_function(target, Some(format!("entry.init{n}")));
-            }
-            n += 1;
         }
     }
 

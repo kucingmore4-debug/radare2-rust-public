@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-341 / 558 done.
+342 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 86 / 90 done
+- Architectures: 87 / 90 done
 - Binary formats: 95 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 14 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -161,7 +161,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] x86_nz
 - [x] xap
 - [x] xcore_cs
-- [ ] xtensa
+- [x] xtensa (round 61; GNU xtensa-modules.c table port + transpiled field/slot/operand decoders, 32-bit only, no assembler like the reference; plugin 4-byte read limit so FLIX word 1 is always zero; diff_probe.py 1056308/1056308)
 - [x] z80
 
 ## Binary formats (`libr/bin/p/bin_*.c`, 95)
