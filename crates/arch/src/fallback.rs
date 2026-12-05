@@ -5442,7 +5442,8 @@ fn decode_mcs96(bytes: &[u8], base: u64) -> Result<Instruction> {
 }
 
 // (name, mask, load/store, n_args, [(mask, shift, type)])
-const MCORE_OP: &[(&str, u16, u8, u8, &[(u16, u8, u8)])] = &[
+type McoreOp = (&'static str, u16, u8, u8, &'static [(u16, u8, u8)]);
+const MCORE_OP: &[McoreOp] = &[
     ("bkpt", 0x0, 0, 0, &[]),
     ("sync", 0x1, 0, 0, &[]),
     ("rte", 0x2, 0, 0, &[]),
