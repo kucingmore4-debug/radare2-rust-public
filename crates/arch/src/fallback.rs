@@ -47,6 +47,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Ptx => decode_ptx(bytes, base),
         Arch::Lua => decode_lua(bytes, base),
         Arch::S1c88 => decode_s1c88(bytes, base),
+        Arch::I8051 => decode_8051(bytes, base),
+        Arch::Pic => decode_pic(bytes, base),
+        Arch::Rsp => decode_rsp(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -12540,6 +12543,801 @@ fn decode_s1c88(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(insn)
 }
 
+// ---- 8051 (8051_ops.h + 8051_disas.c) ----
+// (op, mask, len, arg1, arg2, arg3, format); arg kinds: 1=@ri 2=rn
+// 3=addr11 4=addr16 5=direct 6=bit 7=imm 8=imm16 9=offset.
+const OPS8051: &[(u8, u8, usize, u8, u8, u8, &str)] = &[
+    (0x00, 0x00, 1, 0, 0, 0, "nop"),
+    (0x01, 0xe0, 2, 3, 0, 0, "ajmp 0x%04x"),
+    (0x02, 0x00, 3, 4, 0, 0, "ljmp 0x%04x"),
+    (0x03, 0x00, 1, 0, 0, 0, "rr a"),
+    (0x04, 0x00, 1, 0, 0, 0, "inc a"),
+    (0x05, 0x00, 2, 5, 0, 0, "inc 0x%02x"),
+    (0x06, 0x01, 1, 1, 0, 0, "inc @r%d"),
+    (0x08, 0x07, 1, 2, 0, 0, "inc r%d"),
+    (0x10, 0x00, 3, 6, 9, 0, "jbc 0x%02x.%d, 0x%04x"),
+    (0x11, 0xe0, 2, 3, 0, 0, "acall 0x%04x"),
+    (0x12, 0x00, 3, 4, 0, 0, "lcall 0x%04x"),
+    (0x13, 0x00, 1, 0, 0, 0, "rrc a"),
+    (0x14, 0x00, 1, 0, 0, 0, "dec a"),
+    (0x15, 0x00, 2, 5, 0, 0, "dec 0x%02x"),
+    (0x16, 0x01, 1, 1, 0, 0, "dec @r%d"),
+    (0x18, 0x07, 1, 2, 0, 0, "dec r%d"),
+    (0x20, 0x00, 3, 6, 9, 0, "jb 0x%02x.%d, 0x%04x"),
+    (0x22, 0x00, 1, 0, 0, 0, "ret"),
+    (0x23, 0x00, 1, 0, 0, 0, "rl a"),
+    (0x24, 0x00, 2, 7, 0, 0, "add a, #0x%02x"),
+    (0x25, 0x00, 2, 5, 0, 0, "add a, 0x%02x"),
+    (0x26, 0x01, 1, 1, 0, 0, "add a, @r%d"),
+    (0x28, 0x07, 1, 2, 0, 0, "add a, r%d"),
+    (0x30, 0x00, 3, 6, 9, 0, "jnb 0x%02x.%d, 0x%04x"),
+    (0x32, 0x00, 1, 0, 0, 0, "reti"),
+    (0x33, 0x00, 1, 0, 0, 0, "rlc a"),
+    (0x34, 0x00, 2, 7, 0, 0, "addc a, #0x%02x"),
+    (0x35, 0x00, 2, 5, 0, 0, "addc a, 0x%02x"),
+    (0x36, 0x01, 1, 1, 0, 0, "addc a, @r%d"),
+    (0x38, 0x07, 1, 2, 0, 0, "addc a, r%d"),
+    (0x40, 0x00, 2, 9, 0, 0, "jc 0x%04x"),
+    (0x42, 0x00, 2, 5, 0, 0, "orl 0x%02x, a"),
+    (0x43, 0x00, 3, 5, 7, 0, "orl 0x%02x, #0x%02x"),
+    (0x44, 0x00, 2, 7, 0, 0, "orl a, #0x%02x"),
+    (0x45, 0x00, 2, 5, 0, 0, "orl a, 0x%02x"),
+    (0x46, 0x01, 1, 1, 0, 0, "orl a, @r%d"),
+    (0x48, 0x07, 1, 2, 0, 0, "orl a, r%d"),
+    (0x50, 0x00, 2, 9, 0, 0, "jnc 0x%04x"),
+    (0x52, 0x00, 2, 5, 0, 0, "anl 0x%02x, a"),
+    (0x53, 0x00, 3, 5, 7, 0, "anl 0x%02x, #0x%02x"),
+    (0x54, 0x00, 2, 7, 0, 0, "anl a, #0x%02x"),
+    (0x55, 0x00, 2, 5, 0, 0, "anl a, 0x%02x"),
+    (0x56, 0x01, 1, 1, 0, 0, "anl a, @r%d"),
+    (0x58, 0x07, 1, 2, 0, 0, "anl a, r%d"),
+    (0x60, 0x00, 2, 9, 0, 0, "jz 0x%04x"),
+    (0x62, 0x00, 2, 5, 0, 0, "xrl 0x%02x, a"),
+    (0x63, 0x00, 3, 5, 7, 0, "xrl 0x%02x, #0x%02x"),
+    (0x64, 0x00, 2, 7, 0, 0, "xrl a, #0x%02x"),
+    (0x65, 0x00, 2, 5, 0, 0, "xrl a, 0x%02x"),
+    (0x66, 0x01, 1, 1, 0, 0, "xrl a, @r%d"),
+    (0x68, 0x07, 1, 2, 0, 0, "xrl a, r%d"),
+    (0x70, 0x00, 2, 9, 0, 0, "jnz 0x%04x"),
+    (0x72, 0x00, 2, 6, 0, 0, "orl c, 0x%02x.%d"),
+    (0x73, 0x00, 1, 0, 0, 0, "jmp @a+dptr"),
+    (0x74, 0x00, 2, 7, 0, 0, "mov a, #0x%02x"),
+    (0x75, 0x00, 3, 5, 7, 0, "mov 0x%02x, #0x%02x"),
+    (0x76, 0x01, 2, 1, 7, 0, "mov @r%d, #0x%02x"),
+    (0x78, 0x07, 2, 2, 7, 0, "mov r%d, #0x%02x"),
+    (0x80, 0x00, 2, 9, 0, 0, "sjmp 0x%04x"),
+    (0x82, 0x00, 2, 6, 0, 0, "anl c, 0x%02x.%d"),
+    (0x83, 0x00, 1, 0, 0, 0, "movc a, @a+pc"),
+    (0x84, 0x00, 1, 0, 0, 0, "div ab"),
+    (0x85, 0x00, 3, 5, 5, 0, "mov 0x%02x, 0x%02x"),
+    (0x86, 0x01, 2, 5, 1, 0, "mov 0x%02x, @r%d"),
+    (0x88, 0x07, 2, 5, 2, 0, "mov 0x%02x, r%d"),
+    (0x90, 0x00, 3, 8, 0, 0, "mov dptr, #0x%04x"),
+    (0x92, 0x00, 2, 6, 0, 0, "mov 0x%02x.%d, c"),
+    (0x93, 0x00, 1, 0, 0, 0, "movc a, @a+dptr"),
+    (0x94, 0x00, 2, 7, 0, 0, "subb a, #0x%02x"),
+    (0x95, 0x00, 2, 5, 0, 0, "subb a, 0x%02x"),
+    (0x96, 0x01, 1, 1, 0, 0, "subb a, @r%d"),
+    (0x98, 0x07, 1, 2, 0, 0, "subb a, r%d"),
+    (0xa0, 0x00, 2, 6, 0, 0, "orl c, /0x%02x.%d"),
+    (0xa2, 0x00, 2, 6, 0, 0, "mov c, 0x%02x.%d"),
+    (0xa3, 0x00, 1, 0, 0, 0, "inc dptr"),
+    (0xa4, 0x00, 1, 0, 0, 0, "mul ab"),
+    (0xa5, 0x00, 1, 0, 0, 0, "reserved"),
+    (0xa6, 0x01, 2, 1, 5, 0, "mov @r%d, 0x%02x"),
+    (0xa8, 0x07, 2, 2, 5, 0, "mov r%d, 0x%02x"),
+    (0xb0, 0x00, 2, 6, 0, 0, "anl c, /0x%02x.%d"),
+    (0xb2, 0x00, 2, 6, 0, 0, "cpl 0x%02x.%d"),
+    (0xb3, 0x00, 1, 0, 0, 0, "cpl c"),
+    (0xb4, 0x00, 3, 7, 9, 0, "cjne a, #0x%02x, 0x%04x"),
+    (0xb5, 0x00, 3, 5, 9, 0, "cjne a, 0x%02x, 0x%04x"),
+    (0xb6, 0x01, 3, 1, 7, 9, "cjne @r%d, #0x%02x, 0x%04x"),
+    (0xb8, 0x07, 3, 2, 7, 9, "cjne r%d, #0x%02x, 0x%04x"),
+    (0xc0, 0x00, 2, 5, 0, 0, "push 0x%02x"),
+    (0xc2, 0x00, 2, 6, 0, 0, "clr 0x%02x.%d"),
+    (0xc3, 0x00, 1, 0, 0, 0, "clr c"),
+    (0xc4, 0x00, 1, 0, 0, 0, "swap a"),
+    (0xc5, 0x00, 2, 5, 0, 0, "xch a, 0x%02x"),
+    (0xc6, 0x01, 1, 1, 0, 0, "xch a, @r%d"),
+    (0xc8, 0x07, 1, 2, 0, 0, "xch a, r%d"),
+    (0xd0, 0x00, 2, 5, 0, 0, "pop 0x%02x"),
+    (0xd2, 0x00, 2, 6, 0, 0, "setb 0x%02x.%d"),
+    (0xd3, 0x00, 1, 0, 0, 0, "setb c"),
+    (0xd4, 0x00, 1, 0, 0, 0, "da a"),
+    (0xd5, 0x00, 3, 5, 9, 0, "djnz 0x%02x, 0x%04x"),
+    (0xd6, 0x01, 1, 1, 0, 0, "xchd a, @r%d"),
+    (0xd8, 0x07, 2, 2, 9, 0, "djnz r%d, 0x%04x"),
+    (0xe0, 0x00, 1, 0, 0, 0, "movx a, @dptr"),
+    (0xe2, 0x01, 1, 1, 0, 0, "movx a, @r%d"),
+    (0xe4, 0x00, 1, 0, 0, 0, "clr a"),
+    (0xe5, 0x00, 2, 5, 0, 0, "mov a, 0x%02x"),
+    (0xe6, 0x01, 1, 1, 0, 0, "mov a, @r%d"),
+    (0xe8, 0x07, 1, 2, 0, 0, "mov a, r%d"),
+    (0xf0, 0x00, 1, 0, 0, 0, "movx @dptr, a"),
+    (0xf2, 0x01, 1, 1, 0, 0, "movx @r%d, a"),
+    (0xf4, 0x00, 1, 0, 0, 0, "cpl a"),
+    (0xf5, 0x00, 2, 5, 0, 0, "mov 0x%02x, a"),
+    (0xf6, 0x01, 1, 1, 0, 0, "mov @r%d, a"),
+    (0xf8, 0x07, 1, 2, 0, 0, "mov r%d, a"),
+];
+// ---- rsp (rsp_idec.c + plugin.c disassemble) ----
+// Operand-kind codes: 0=one, 1=d_rs_rt, 2=d_rt_rs, 3=d_rt_sa, 4=s, 5=s_offset, 6=s_rt_offset, 7=t_base_offset, 8=t_c0_reg, 9=t_c2_creg, 10=t_lui, 11=t_rs_simm, 12=t_rs_zimm, 13=t_vsb, 14=arget, 15=ds_vts, 16=d_vs_c2_accu, 17=d_vs_vte, 18=tb_base_offset1, 19=tb_base_offset16, 20=tb_base_offset2, 21=tb_base_offset4, 22=tb_base_offset8
+const RSP_OPS: &[(&str, u8)] = &[
+    ("sll", 3),
+    ("invalid", 0),
+    ("srl", 3),
+    ("sra", 3),
+    ("sllv", 2),
+    ("invalid", 0),
+    ("srlv", 2),
+    ("srav", 2),
+    ("jr", 4),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("break", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("add", 1),
+    ("addu", 1),
+    ("sub", 1),
+    ("subu", 1),
+    ("and", 1),
+    ("or", 1),
+    ("xor", 1),
+    ("nor", 1),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("slt", 1),
+    ("sltu", 1),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("bltz", 5),
+    ("bgez", 5),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("bltzal", 5),
+    ("bgezal", 5),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("mfc0", 8),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("mtc0", 8),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("mfc2", 13),
+    ("invalid", 0),
+    ("cfc2", 9),
+    ("invalid", 0),
+    ("mtc2", 13),
+    ("invalid", 0),
+    ("ctc2", 9),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vmulf", 17),
+    ("vmulu", 17),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vmudl", 17),
+    ("vmudm", 17),
+    ("vmudn", 17),
+    ("vmudh", 17),
+    ("vmacf", 17),
+    ("vmacu", 17),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vmadl", 17),
+    ("vmadm", 17),
+    ("vmadn", 17),
+    ("vmadh", 17),
+    ("vadd", 17),
+    ("vsub", 17),
+    ("invalid", 0),
+    ("vabs", 17),
+    ("vaddc", 17),
+    ("vsubc", 17),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vsar", 16),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vlt", 17),
+    ("veq", 17),
+    ("vne", 17),
+    ("vge", 17),
+    ("vcl", 17),
+    ("vch", 17),
+    ("vcr", 17),
+    ("vmrg", 17),
+    ("vand", 17),
+    ("vnand", 17),
+    ("vor", 17),
+    ("vnor", 17),
+    ("vxor", 17),
+    ("vnxor", 17),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("vrcp", 15),
+    ("vrcpl", 15),
+    ("vrcph", 15),
+    ("vmov", 15),
+    ("vrsq", 15),
+    ("vrsql", 15),
+    ("vrsqh", 15),
+    ("vnop", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("lbv", 18),
+    ("lsv", 20),
+    ("llv", 21),
+    ("ldv", 22),
+    ("lqv", 19),
+    ("lrv", 19),
+    ("lpv", 22),
+    ("luv", 22),
+    ("lhv", 19),
+    ("lfv", 19),
+    ("invalid", 0),
+    ("ltv", 19),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("sbv", 18),
+    ("ssv", 20),
+    ("slv", 21),
+    ("sdv", 22),
+    ("sqv", 19),
+    ("srv", 22),
+    ("spv", 22),
+    ("suv", 19),
+    ("shv", 19),
+    ("sfv", 19),
+    ("swv", 19),
+    ("stv", 19),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("j", 14),
+    ("jal", 14),
+    ("beq", 6),
+    ("bne", 6),
+    ("blez", 6),
+    ("bgtz", 6),
+    ("addi", 11),
+    ("addiu", 11),
+    ("slti", 11),
+    ("sltiu", 11),
+    ("andi", 12),
+    ("ori", 12),
+    ("xori", 12),
+    ("lui", 10),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("lb", 7),
+    ("lh", 7),
+    ("invalid", 0),
+    ("lw", 7),
+    ("lbu", 7),
+    ("lhu", 7),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("sb", 7),
+    ("sh", 7),
+    ("invalid", 0),
+    ("sw", 7),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("nop", 0),
+];
+
+fn printf_hex(fmt: &str, values: &[u64]) -> String {
+    let mut text = String::new();
+    let mut rest = fmt;
+    let mut vi = 0;
+    while let Some(pos) = rest.find('%') {
+        text.push_str(&rest[..pos]);
+        let spec = &rest[pos..];
+        let (width, consumed, dec) = if spec.starts_with("%02x") {
+            (2, 4, false)
+        } else if spec.starts_with("%04x") {
+            (4, 4, false)
+        } else if spec.starts_with("%d") {
+            (0, 2, true)
+        } else {
+            (0, 1, false)
+        };
+        let v = values.get(vi).copied().unwrap_or(0);
+        vi += 1;
+        if dec {
+            text.push_str(&format!("{v}"));
+        } else {
+            text.push_str(&format!("{v:0width$x}"));
+        }
+        rest = &spec[consumed..];
+    }
+    text.push_str(rest);
+    text
+}
+
+fn decode_8051(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let Some(&(_, mask, len, arg1, arg2, arg3, fmt)) = OPS8051
+        .iter()
+        .find(|&&(op, mask, ..)| op == bytes[0] & !mask)
+    else {
+        return Ok(invalid_insn(base, bytes, 1));
+    };
+    if bytes.len() < len {
+        // r_8051_disas returns "truncated" with olen -1, so the
+        // decode fails and rasm2 prints a one-byte invalid.
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let pc = base as u16;
+    let masked = (bytes[0] & mask) as u64;
+    let offset = |at: u16, b: u8| at.wrapping_add(b as i8 as u16) as u64;
+    let addr11 = ((pc.wrapping_add(2) & 0xf800)
+        | (((bytes[0] & 0xe0) as u16) << 3)
+        | bytes.get(1).copied().unwrap_or(0) as u16) as u64;
+    let bit = |b: u8| {
+        if b < 0x80 { (b >> 3) + 0x20 } else { b & 0xf8 }
+    };
+    let mut target = None;
+    let values: Vec<u64> = match len {
+        1 => {
+            if arg1 == 1 || arg1 == 2 {
+                vec![masked]
+            } else {
+                vec![]
+            }
+        }
+        2 => {
+            if arg1 == 9 {
+                target = Some(offset(pc.wrapping_add(2), bytes[1]));
+                vec![target.unwrap()]
+            } else if arg1 == 3 {
+                target = Some(addr11);
+                vec![addr11]
+            } else if arg1 == 1 || arg1 == 2 {
+                if arg2 == 9 {
+                    target = Some(offset(pc.wrapping_add(2), bytes[1]));
+                    vec![masked, target.unwrap()]
+                } else {
+                    vec![masked, bytes[1] as u64]
+                }
+            } else if arg2 == 1 || arg2 == 2 {
+                vec![bytes[1] as u64, masked]
+            } else if arg1 == 6 {
+                vec![bit(bytes[1]) as u64, (bytes[1] & 7) as u64]
+            } else {
+                vec![bytes[1] as u64]
+            }
+        }
+        _ => {
+            if arg1 == 4 || arg1 == 8 {
+                let v = ((bytes[1] as u64) << 8) | bytes[2] as u64;
+                if arg1 == 4 {
+                    target = Some(v);
+                }
+                vec![v]
+            } else if arg2 == 9 {
+                target = Some(offset(pc.wrapping_add(3), bytes[2]));
+                if arg1 == 6 {
+                    vec![bit(bytes[1]) as u64, (bytes[1] & 7) as u64, target.unwrap()]
+                } else {
+                    vec![bytes[1] as u64, target.unwrap()]
+                }
+            } else if arg3 == 9 {
+                target = Some(offset(pc.wrapping_add(3), bytes[2]));
+                vec![masked, bytes[1] as u64, target.unwrap()]
+            } else if arg1 == 5 && arg2 == 5 {
+                vec![bytes[2] as u64, bytes[1] as u64]
+            } else {
+                vec![bytes[1] as u64, bytes[2] as u64]
+            }
+        }
+    };
+    let mut insn = split_insn(base, bytes, len, printf_hex(fmt, &values));
+    insn.branch_target = target;
+    Ok(insn)
+}
+
+// ---- pic baseline (pic_baseline.c; default cpu) ----
+// The midrange analysis pass always reports size 2, even for a
+// baseline-invalid word; a lone byte fails as one-byte invalid.
+fn decode_pic(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let instr = u16::from_le_bytes([bytes[0], bytes[1]]);
+    // (mnemonic, arg kind): 0 none, 1 3f, 2 3k, 3 1d/5f, 4 5f,
+    // 5 3b/5f, 6 8k, 7 9k. The reference table lists "andwf" at
+    // the addwf slot too; that spelling is preserved.
+    let op: Option<(&str, u8)> = if instr & 0xf000 != 0 {
+        None
+    } else {
+        match (instr >> 6) & 0x3f {
+            0x07 => Some(("andwf", 3)),
+            0x05 => Some(("andwf", 3)),
+            0x01 => {
+                if instr & (1 << 5) != 0 {
+                    Some(("clrf", 4))
+                } else if instr & 0x1f == 0 {
+                    Some(("clrw", 0))
+                } else {
+                    None
+                }
+            }
+            0x09 => Some(("comf", 3)),
+            0x03 => Some(("decf", 3)),
+            0x0b => Some(("decfsz", 3)),
+            0x0a => Some(("incf", 3)),
+            0x0f => Some(("incfsz", 3)),
+            0x04 => Some(("iorwf", 3)),
+            0x08 => Some(("movf", 3)),
+            0x00 => {
+                if instr & (1 << 5) != 0 {
+                    Some(("movwf", 4))
+                } else {
+                    match instr & 0x1f {
+                        0x00 => Some(("nop", 0)),
+                        0x04 => Some(("clrwdt", 0)),
+                        0x02 => Some(("option", 0)),
+                        0x03 => Some(("sleep", 0)),
+                        0x01 | 0x05..=0x07 => Some(("tris", 1)),
+                        0x10..=0x17 => Some(("movlb", 2)),
+                        0x1e => Some(("return", 0)),
+                        0x1f => Some(("retfie", 0)),
+                        _ => None,
+                    }
+                }
+            }
+            0x0d => Some(("rlf", 3)),
+            0x0c => Some(("rrf", 3)),
+            0x02 => Some(("subwf", 3)),
+            0x0e => Some(("swapf", 3)),
+            0x06 => Some(("xorwf", 3)),
+            0x10..=0x13 => Some(("bcf", 5)),
+            0x14..=0x17 => Some(("bsf", 5)),
+            0x18..=0x1b => Some(("btfsc", 5)),
+            0x1c..=0x1f => Some(("btfss", 5)),
+            0x38..=0x3b => Some(("andlw", 6)),
+            0x24..=0x27 => Some(("call", 6)),
+            0x28..=0x2f => Some(("goto", 7)),
+            0x34..=0x37 => Some(("iorlw", 6)),
+            0x30..=0x33 => Some(("movlw", 6)),
+            0x20..=0x23 => Some(("retlw", 6)),
+            0x3c..=0x3f => Some(("xorlw", 6)),
+            _ => None,
+        }
+    };
+    let Some((name, kind)) = op else {
+        return Ok(invalid_insn(base, bytes, 2));
+    };
+    let text = match kind {
+        1 | 2 => format!("{name} 0x{:x}", instr & 7),
+        3 => format!(
+            "{name} 0x{:x}, {}",
+            instr & 0x1f,
+            if instr & (1 << 5) != 0 { 'f' } else { 'w' }
+        ),
+        4 => format!("{name} 0x{:x}", instr & 0x1f),
+        5 => format!("{name} 0x{:x}, 0x{:x}", instr & 0x1f, (instr >> 5) & 7),
+        6 => format!("{name} 0x{:x}", instr & 0xff),
+        7 => format!("{name} 0x{:x}", instr & 0x1ff),
+        _ => name.to_string(),
+    };
+    Ok(split_insn(base, bytes, 2, text))
+}
+
+const RSP_GP: [&str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8",
+    "ra",
+];
+const RSP_C0: [&str; 16] = [
+    "SP_MEM_ADDR",
+    "SP_DRAM_ADDR",
+    "SP_RD_LEN",
+    "SP_WR_LEN",
+    "SP_STATUS",
+    "SP_DMA_FULL",
+    "SP_DMA_BUSY",
+    "SP_SEMAPHORE",
+    "DPC_START",
+    "DPC_END",
+    "DPC_CURRENT",
+    "DPC_STATUS",
+    "DPC_CLOCK",
+    "DPC_BUF_BUSY",
+    "DPC_PIPE_BUSY",
+    "DPC_TMEM_BUSY",
+];
+
+fn decode_rsp(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 4 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let iw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let idx = if iw == 0 {
+        352
+    } else {
+        match iw >> 26 {
+            0 => (iw & 0x3f) as usize,
+            1 => 64 + ((iw >> 16) & 0x1f) as usize,
+            16 => 96 + ((iw >> 21) & 0x1f) as usize,
+            18 if iw & (1 << 25) == 0 => 128 + ((iw >> 21) & 0x1f) as usize,
+            18 => 160 + (iw & 0x3f) as usize,
+            50 => 224 + ((iw >> 11) & 0x1f) as usize,
+            58 => 256 + ((iw >> 11) & 0x1f) as usize,
+            op => 288 + op as usize,
+        }
+    };
+    let (name, kind) = RSP_OPS[idx];
+    let rs = RSP_GP[((iw >> 21) & 0x1f) as usize];
+    let rt = RSP_GP[((iw >> 16) & 0x1f) as usize];
+    let rd = RSP_GP[((iw >> 11) & 0x1f) as usize];
+    let imm = iw & 0xffff;
+    let simm = imm as u16 as i16 as i64;
+    let signed = |v: i64| {
+        if v < 0 {
+            format!("-0x{:04x}", -v)
+        } else {
+            format!("0x{:04x}", v)
+        }
+    };
+    let offset = (base.wrapping_add(4).wrapping_add((simm << 2) as u64) & 0xfff) | 0x1000;
+    let vreg = |n: u32| format!("$v{n}");
+    let vd = vreg((iw >> 6) & 0x1f);
+    let vs = vreg((iw >> 11) & 0x1f);
+    let vt = vreg((iw >> 16) & 0x1f);
+    let mut target = None;
+    let ops = match kind {
+        1 => format!("{rd}, {rs}, {rt}"),
+        2 => format!("{rd}, {rt}, {rs}"),
+        3 => format!("{rd}, {rt}, {}", (iw >> 6) & 0x1f),
+        4 => rs.to_string(),
+        5 => {
+            target = Some(offset);
+            format!("{rs}, 0x{offset:08x}")
+        }
+        6 => {
+            target = Some(offset);
+            format!("{rs}, {rt}, 0x{offset:08x}")
+        }
+        7 => format!("{rt}, {}({rs})", signed(simm)),
+        8 => format!("{rt}, {}", RSP_C0[((iw >> 11) & 0x0f) as usize]),
+        9 => format!(
+            "{rt}, {}",
+            ["$vco", "$vcc", "$vce", "???"][((iw >> 11) & 3) as usize]
+        ),
+        10 => format!("{rt}, 0x{imm:04x}"),
+        11 => format!("{rt}, {rs}, {}", signed(simm)),
+        12 => format!("{rt}, {rs}, 0x{imm:04x}"),
+        13 => format!("{rt}, {vs}[{}]", (iw >> 7) & 0xf),
+        14 => {
+            let t = (((iw & 0x3ff) << 2) & 0xfff) | 0x1000;
+            target = Some(t as u64);
+            format!("0x{t:08x}")
+        }
+        15 => format!("{vd}[{}], {vt}[{}]", (iw >> 11) & 7, (iw >> 21) & 7),
+        16 => format!(
+            "{vd}, {vs}, {}",
+            ["ACC_H", "ACC_M", "ACC_L", "???"][((iw >> 21) & 3) as usize]
+        ),
+        17 => format!(
+            "{vd}, {vs}, {vt}{}",
+            [
+                "", "[?]", "[0q]", "[1q]", "[0h]", "[1h]", "[2h]", "[3h]", "[0]", "[1]", "[2]",
+                "[3]", "[4]", "[5]", "[6]", "[7]"
+            ][((iw >> 21) & 0xf) as usize]
+        ),
+        18..=22 => {
+            let scale = [0, 4, 1, 2, 3][(kind - 18) as usize];
+            let off = (((iw & 0x7f) as i64 ^ 0x40) - 0x40) << scale;
+            format!("{vt}[{}], {}({rs})", (iw >> 7) & 0xf, signed(off))
+        }
+        _ => String::new(),
+    };
+    let text = if ops.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {ops}")
+    };
+    let mut insn = split_insn(base, bytes, 4, text);
+    insn.branch_target = target;
+    Ok(insn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13594,6 +14392,26 @@ mod tests {
             (Arch::S1c88, &[0x02, 0x34], "add a, 0x34", 2),
             (Arch::S1c88, &[0xce], "invalid", 1),
             (Arch::S1c88, &[0x02], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn i8051_pic_rsp_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::I8051, &[0x00], "nop", 1),
+            (Arch::I8051, &[0x02, 0x12, 0x34], "ljmp 0x1234", 3),
+            (Arch::I8051, &[0x02], "invalid", 1),
+            (Arch::I8051, &[0x85, 0x12, 0x34], "mov 0x34, 0x12", 3),
+            (Arch::Pic, &[0x00, 0x00], "nop", 2),
+            (Arch::Pic, &[0xff, 0xff], "invalid", 2),
+            (Arch::Pic, &[0x00], "invalid", 1),
+            (Arch::Rsp, &[0, 0, 0, 0], "nop", 4),
+            (Arch::Rsp, &[0xff, 0xff, 0xff, 0xff], "invalid", 4),
+            (Arch::Rsp, &[0x00], "invalid", 1),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

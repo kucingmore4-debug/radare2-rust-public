@@ -1254,3 +1254,16 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `truncated`/`invalid`; s1c88 printf-format names, banked
   relative targets, one-byte `invalid` for truncated/illegal)
   rather than "fixing" them.
+
+## Round 40 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 39, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- 8051/pic/rsp arch ports preserve reference behavior (8051
+  truncated forms fail decode as one-byte `invalid`; pic
+  default cpu falls through to baseline, its table prints
+  `andwf` at the addwf slot, and the midrange analysis pass
+  forces size 2 even for invalid words; rsp IMEM-masked
+  targets, one-byte `invalid` on truncated input) rather
+  than "fixing" them.

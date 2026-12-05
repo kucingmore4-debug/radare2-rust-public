@@ -290,6 +290,24 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "xp", "yp", "sc", "z", "c", "v", "n", "d", "u", "i0", "i1", "cc", "f0", "f1", "f2",
             "f3",
         ],
+        Arch::I8051 => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "a", "b", "dptr", "dpl", "dph", "psw",
+            "p", "ov", "ac", "c", "sp", "pc", "_code", "_idata", "_sfr", "_xdata", "_pdata",
+        ],
+        // Default (midrange) reg profile from pic/plugin.c.
+        Arch::Pic => &[
+            "indf0", "indf1", "pcl", "status", "c", "dc", "z", "pd", "to", "fsr0l", "fsr0h",
+            "fsr1l", "fsr1h", "bsr", "wreg", "pclath", "intcon", "pc", "stkptr", "_sram", "_stack",
+        ],
+        Arch::Rsp => &[
+            "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5",
+            "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1",
+            "gp", "sp", "s8", "ra", "pc", "$c0", "$c1", "$c2", "$c3", "$c4", "$c5", "$c6", "$c7",
+            "$c8", "$c9", "$c10", "$c11", "$c12", "$c13", "$c14", "$c15", "$v0", "$v1", "$v2",
+            "$v3", "$v4", "$v5", "$v6", "$v7", "$v8", "$v9", "$v10", "$v11", "$v12", "$v13",
+            "$v14", "$v15", "$v16", "$v17", "$v18", "$v19", "$v20", "$v21", "$v22", "$v23", "$v24",
+            "$v25", "$v26", "$v27", "$v28", "$v29", "$v30", "$v31", "$vco", "$vcc", "$vce",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -345,7 +363,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Cr16
         | Arch::Ptx
         | Arch::Lua
-        | Arch::S1c88 => "pc",
+        | Arch::S1c88
+        | Arch::I8051
+        | Arch::Pic
+        | Arch::Rsp => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
     }
@@ -397,7 +418,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Cr16
         | Arch::Lua
         | Arch::S1c88
+        | Arch::I8051
+        | Arch::Rsp
         | Arch::Lh5801 => "sp",
+        Arch::Pic => "stkptr",
         Arch::Amd29k => "gp1",
         Arch::Ptx => "r1",
         Arch::V810 => "r3",

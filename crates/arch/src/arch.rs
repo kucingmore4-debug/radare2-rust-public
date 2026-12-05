@@ -67,6 +67,9 @@ pub enum Arch {
     Ptx,
     Lua,
     S1c88,
+    I8051,
+    Pic,
+    Rsp,
 }
 
 impl Arch {
@@ -138,6 +141,9 @@ impl Arch {
             Arch::Ptx => "ptx",
             Arch::Lua => "lua",
             Arch::S1c88 => "s1c88",
+            Arch::I8051 => "8051",
+            Arch::Pic => "pic",
+            Arch::Rsp => "rsp",
         }
     }
 
@@ -214,6 +220,9 @@ impl Arch {
             "ptx" => Arch::Ptx,
             "lua" => Arch::Lua,
             "s1c88" => Arch::S1c88,
+            "8051" => Arch::I8051,
+            "pic" => Arch::Pic,
+            "rsp" => Arch::Rsp,
             _ => return None,
         })
     }
@@ -221,7 +230,13 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx | Arch::I4004 => 4,
-            Arch::Cosmac | Arch::Snes | Arch::Lh5801 | Arch::Pickle | Arch::S1c88 => 8,
+            Arch::Cosmac
+            | Arch::Snes
+            | Arch::Lh5801
+            | Arch::Pickle
+            | Arch::S1c88
+            | Arch::I8051
+            | Arch::Pic => 8,
             Arch::I8080
             | Arch::Gb
             | Arch::Z80
@@ -269,7 +284,8 @@ impl Arch {
             | Arch::Cil
             | Arch::Ebc
             | Arch::Amd29k
-            | Arch::Lua => 32,
+            | Arch::Lua
+            | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -359,6 +375,9 @@ impl Arch {
                 | Arch::Ptx
                 | Arch::Lua
                 | Arch::S1c88
+                | Arch::I8051
+                | Arch::Pic
+                | Arch::Rsp
         )
     }
 
@@ -408,6 +427,9 @@ impl Arch {
                 | Arch::Ptx
                 | Arch::Lua
                 | Arch::S1c88
+                | Arch::I8051
+                | Arch::Pic
+                | Arch::Rsp
         )
     }
 
@@ -475,6 +497,9 @@ impl Arch {
             Arch::Ptx,
             Arch::Lua,
             Arch::S1c88,
+            Arch::I8051,
+            Arch::Pic,
+            Arch::Rsp,
         ]
     }
 }

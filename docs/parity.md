@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-283 / 558 done.
+286 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 58 / 90 done
+- Architectures: 61 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -75,7 +75,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 ## Architectures (`libr/arch/p/`, 90)
 - [x] 6502
 - [x] 6502_cs
-- [ ] 8051
+- [x] 8051 (round 40; 8051_ops.h table decoder incl. addr11/bit/offset forms, truncated as one-byte invalid; diff_probe.py 98251/98251 with pic/rsp)
 - [ ] alpha
 - [x] amd29k (round 38; 207-entry table, default cpu 29000, gr/lr regs; diff_probe.py 154492/154492 with ebc/cr16)
 - [ ] any_as
@@ -125,7 +125,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] null (round 29; registers as arch "none", every byte decodes one-byte invalid, no regs; diff_probe.py 5/5)
 - [x] or1k
 - [x] pdp11
-- [ ] pic
+- [x] pic (round 40; default baseline cpu decoder incl. reference andwf-at-addwf spelling, invalid word size 2; diff_probe.py 98251/98251, every 16-bit word)
 - [x] pickle (round 37; counted/line strings, long ints, 64-byte window truncation and i32 size wrap; diff_probe.py 22983/22983 with dis/cil)
 - [x] ppc
 - [x] ppc_cs
@@ -135,7 +135,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] pyc
 - [x] riscv
 - [x] riscv_cs
-- [ ] rsp
+- [x] rsp (round 40; rsp_idec.c escape-table decoder incl. COP2 vector forms and IMEM target masking; diff_probe.py 98251/98251)
 - [x] s1c88 (round 39; three 256-entry tables incl. ce/cf prefixes, banked relative targets; diff_probe.py 26709/26709)
 - [x] s390
 - [ ] s390_gnu
