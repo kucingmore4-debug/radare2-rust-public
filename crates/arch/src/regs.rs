@@ -144,6 +144,17 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         ],
         // xap plugin has no regs callback.
         Arch::Xap => &[],
+        // pdp11 plugin regs: r0-r7 (r30 in the profile is a
+        // reference typo for the SP alias; not a real register).
+        Arch::Pdp11 => &["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"],
+        // lm32 plugin regs: r0-r29 plus pc/sp/fp aliases.
+        Arch::Lm32 => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "r26", "r27", "r28", "r29", "pc", "sp", "fp",
+        ],
+        // or1k plugin has no regs callback.
+        Arch::Or1k => &[],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -183,7 +194,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Mcs96
         | Arch::Mcore
         | Arch::E0c62
-        | Arch::Xap => "pc",
+        | Arch::Xap
+        | Arch::Pdp11
+        | Arch::Lm32
+        | Arch::Or1k => "pc",
         Arch::Cosmac => "r0",
     }
 }
@@ -222,7 +236,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Sm5xx
         | Arch::Fslsp
         | Arch::E0c62
-        | Arch::Xap => "sp",
+        | Arch::Xap
+        | Arch::Lm32
+        | Arch::Or1k => "sp",
+        Arch::Pdp11 => "r6",
         Arch::Cosmac => "r1",
         Arch::Mcs96 => "r3",
         Arch::Mcore => "r1",

@@ -49,6 +49,9 @@ pub enum Arch {
     E0c62,
     Cosmac,
     Xap,
+    Pdp11,
+    Lm32,
+    Or1k,
 }
 
 impl Arch {
@@ -102,6 +105,9 @@ impl Arch {
             Arch::E0c62 => "e0c62",
             Arch::Cosmac => "cosmac",
             Arch::Xap => "xap",
+            Arch::Pdp11 => "pdp11",
+            Arch::Lm32 => "lm32",
+            Arch::Or1k => "or1k",
         }
     }
 
@@ -160,6 +166,9 @@ impl Arch {
             "e0c62" => Arch::E0c62,
             "cosmac" => Arch::Cosmac,
             "xap" => Arch::Xap,
+            "pdp11" => Arch::Pdp11,
+            "lm32" => Arch::Lm32,
+            "or1k" => Arch::Or1k,
             _ => return None,
         })
     }
@@ -174,7 +183,8 @@ impl Arch {
             | Arch::Jdh8
             | Arch::Mcs96
             | Arch::E0c62
-            | Arch::Xap => 16,
+            | Arch::Xap
+            | Arch::Pdp11 => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -203,7 +213,9 @@ impl Arch {
             | Arch::Malbolge
             | Arch::Propeller
             | Arch::Fslsp
-            | Arch::Mcore => 32,
+            | Arch::Mcore
+            | Arch::Lm32
+            | Arch::Or1k => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -232,7 +244,8 @@ impl Arch {
             | Arch::M680x
             | Arch::Tms320
             | Arch::M68000
-            | Arch::Mcore => Endian::Big,
+            | Arch::Mcore
+            | Arch::Lm32 => Endian::Big,
             _ => Endian::Little,
         }
     }
@@ -271,6 +284,9 @@ impl Arch {
                 | Arch::E0c62
                 | Arch::Cosmac
                 | Arch::Xap
+                | Arch::Pdp11
+                | Arch::Lm32
+                | Arch::Or1k
         )
     }
 
@@ -302,6 +318,9 @@ impl Arch {
                 | Arch::E0c62
                 | Arch::Cosmac
                 | Arch::Xap
+                | Arch::Pdp11
+                | Arch::Lm32
+                | Arch::Or1k
         )
     }
 
@@ -351,6 +370,9 @@ impl Arch {
             Arch::E0c62,
             Arch::Cosmac,
             Arch::Xap,
+            Arch::Pdp11,
+            Arch::Lm32,
+            Arch::Or1k,
         ]
     }
 }

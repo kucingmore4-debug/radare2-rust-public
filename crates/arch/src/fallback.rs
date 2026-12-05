@@ -29,6 +29,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::E0c62 => decode_e0c62(bytes, base),
         Arch::Cosmac => decode_cosmac(bytes, base),
         Arch::Xap => decode_xap(bytes, base),
+        Arch::Pdp11 => decode_pdp11(bytes, base),
+        Arch::Lm32 => decode_lm32(bytes, base),
+        Arch::Or1k => decode_or1k(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -6574,6 +6577,1025 @@ const COSMAC_OP2: &[(&str, u8)] = &[
     ("dsmi", 1),
 ];
 
+// Round 34: pdp11/lm32/or1k arch decoders, ported from
+// libr/arch/p/{pdp11,lm32,or1k}. Pdp11: the plugin decodes from
+// a zero-padded 4-byte buffer, so an instruction needing a second
+// extension word fails and rasm2 shows a one-byte `invalid`;
+// addresses print as 0x%08x and immediates in octal. Lm32: the
+// word is big-endian; an invalid encoding leaves op->size at the
+// whole remaining buffer, so rasm2 stops there; raise never
+// decodes and sri (opcode 5) always comes out invalid:
+// is_pseudo_instr_raise compares the opcode against the
+// raise_instr type enum value 5. Or1k: the word
+// is little-endian (no endian in the plugin), invalid opcodes
+// are four-byte `invalid`, truncated input advances one byte.
+
+fn decode_pdp11(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0) as u16;
+    let opcode = b(0) | (b(1) << 8);
+    let src = (opcode >> 6) & 0x3f;
+    let dst = opcode & 0x3f;
+    let reg = |r: u16| match r & 7 {
+        6 => "sp".to_string(),
+        7 => "pc".to_string(),
+        r => format!("r{r}"),
+    };
+    let signed_octal = |n: i32| {
+        if n < 0 {
+            format!("-{:o}", -n)
+        } else {
+            format!("{n:o}")
+        }
+    };
+    // Extension word: only the first fits the plugin's 4-byte
+    // buffer; a second read fails the whole decode.
+    let mut ext_used = false;
+    let mut operand = |code: u16, jump: bool, float: bool| -> Option<String> {
+        let mode = (code >> 3) & 7;
+        let r = code & 7;
+        if float && mode == 0 {
+            return Some(format!("fr{r}"));
+        }
+        let mut ext = || -> Option<u16> {
+            if ext_used {
+                return None;
+            }
+            ext_used = true;
+            Some(b(2) | (b(3) << 8))
+        };
+        Some(match mode {
+            0 => reg(r),
+            1 => format!("({})", reg(r)),
+            2 if r == 7 => {
+                let data = ext()? as i16 as i32;
+                format!("${}", signed_octal(data))
+            }
+            2 => format!("({})+", reg(r)),
+            3 if r == 7 => format!("*${:o}", ext()?),
+            3 => format!("*({})+", reg(r)),
+            4 => format!("-({})", reg(r)),
+            5 => format!("*-({})", reg(r)),
+            _ => {
+                let disp = ext()? as i16 as i64;
+                if r == 7 {
+                    let addr = base.wrapping_add(4).wrapping_add(disp as u64);
+                    let star = if mode == 7 { "*" } else { "" };
+                    let dollar = if jump { "" } else { "$" };
+                    format!("{star}{dollar}0x{addr:08x}")
+                } else {
+                    let star = if mode == 7 { "*" } else { "" };
+                    format!("{star}{}({})", signed_octal(disp as i32), reg(r))
+                }
+            }
+        })
+    };
+    let (name, _, _, ty) = PDP11_OP
+        .iter()
+        .find(|op| opcode & op.2 == op.1)
+        .copied()
+        .unwrap_or(("", 0, 0, 12));
+    let ac = format!("fr{}", (opcode & 0xe0) >> 6);
+    let text: Option<String> = match ty {
+        0 => Some(name.to_string()),
+        1 => Some(format!("{name} {}", reg(dst))),
+        2 => operand(dst, name == "jmp", false).map(|o| format!("{name} {o}")),
+        14 => operand(dst, false, true).map(|o| format!("{name} {o}")),
+        3 => operand(dst, name == "jsr", false).map(|o| format!("{name} {}, {o}", reg(src))),
+        4 => operand(dst, false, false).map(|o| format!("{name} {o}, {}", reg(src))),
+        5 => operand(dst, false, true).map(|o| format!("{name} {ac}, {o}")),
+        13 => operand(dst, false, true).map(|o| format!("{name} {o}, {ac}")),
+        15 => operand(dst, false, false).map(|o| format!("{name} {ac}, {o}")),
+        16 => operand(dst, false, false).map(|o| format!("{name} {o}, {ac}")),
+        6 => match (operand(src, false, false), operand(dst, false, false)) {
+            (Some(s), Some(d)) => Some(format!("{name} {s}, {d}")),
+            _ => None,
+        },
+        7 => {
+            let displ = ((opcode & 0xff) as i8 as i64) * 2;
+            let addr = base.wrapping_add(2).wrapping_add(displ as u64);
+            Some(format!("{name} 0x{addr:08x}"))
+        }
+        8 => {
+            let addr = base
+                .wrapping_add(2)
+                .wrapping_sub(((opcode & 0x3f) * 2) as u64);
+            Some(format!("{name} {}, 0x{addr:08x}", reg(src)))
+        }
+        9 => Some(format!("{name} {:o}", opcode & 0xff)),
+        10 => Some(format!("{name} {:o}", opcode & 0x3f)),
+        11 => Some(format!("{name} {:o}", opcode & 7)),
+        _ => Some(format!(".word {opcode:o}")),
+    };
+    match text {
+        Some(text) => {
+            let size = if ext_used { 4 } else { 2 };
+            Ok(split_text(base, bytes, size, text))
+        }
+        None => Ok(split_text(base, bytes, 1, "invalid".to_string())),
+    }
+}
+
+fn decode_lm32(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let invalid = || split_text(base, bytes, bytes.len(), "invalid".to_string());
+    if bytes.len() < 4 {
+        return Ok(invalid());
+    }
+    let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let op = word >> 26;
+    let (name, ty) = LM32_OP[op as usize];
+    let (u, v, w) = ((word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31);
+    let reg = |r: u32| -> String {
+        match r {
+            26 => "gp".to_string(),
+            27 => "fp".to_string(),
+            28 => "sp".to_string(),
+            29 => "ra".to_string(),
+            30 => "ea".to_string(),
+            31 => "ba".to_string(),
+            r => format!("r{r}"),
+        }
+    };
+    let csr = |c: u32| -> Option<&'static str> {
+        Some(match c {
+            0 => "IE",
+            1 => "IM",
+            2 => "IP",
+            3 => "ICC",
+            4 => "DCC",
+            5 => "CC",
+            6 => "CFG",
+            7 => "EBA",
+            8 => "DC",
+            9 => "DEBA",
+            10 => "CFG2",
+            14 => "JTX",
+            15 => "JRX",
+            16 => "BP0",
+            17 => "BP1",
+            18 => "BP2",
+            19 => "BP3",
+            24 => "WP0",
+            25 => "WP1",
+            26 => "WP2",
+            27 => "WP3",
+            _ => return None,
+        })
+    };
+    let imm16 = word & 0xffff;
+    let sext16 = imm16 as u16 as i16 as i32 as u32;
+    // Pseudo-instructions, as print_pseudo_instruction.
+    let pseudo: Option<Option<String>> = match op {
+        0x05 => Some(None),
+        0x30 if u == 0x1d && word & 0x1f_ffff == 0 => Some(Some("ret".to_string())),
+        0x2e if u == 0 => Some(Some(format!("mv {}, {}", reg(w), reg(v)))),
+        0x1e if u == 0 => Some(Some(format!("mvhi {}, 0x{imm16:x}", reg(v)))),
+        0x29 if u == 0 => Some(Some(format!("not {}, {}", reg(w), reg(v)))),
+        0x0d if u == 0 => Some(Some(if v == 0 && imm16 == 0 {
+            "nop".to_string()
+        } else {
+            format!("mvi {}, 0x{sext16:x}", reg(v))
+        })),
+        _ => None,
+    };
+    if let Some(text) = pseudo {
+        return Ok(match text {
+            Some(text) => split_text(base, bytes, 4, text),
+            None => invalid(),
+        });
+    }
+    let text: Option<String> = match ty {
+        1 => Some(format!("{name} {}, {}, 0x{sext16:x}", reg(v), reg(u))),
+        2 => Some(format!(
+            "{name} {}, {}, 0x{:x}",
+            reg(v),
+            reg(u),
+            (base as u32).wrapping_add(sext16 << 2)
+        )),
+        3 => Some(format!("{name} {}, {}, 0x{imm16:x}", reg(v), reg(u))),
+        4 if word & 0xffe0 == 0 => {
+            Some(format!("{name} {}, {}, 0x{:x}", reg(v), reg(u), word & 31))
+        }
+        6 if word & 0x1f_ffff == 0 => Some(format!("{name} {}", reg(u))),
+        7 if word & 0x1f_07ff == 0 => Some(format!("{name} {}, {}", reg(w), reg(u))),
+        8 => Some(format!("{name} {}, {}, {}", reg(w), reg(v), reg(u))),
+        9 if word & 0xffff == 0 => csr(u).map(|c| format!("{name} {c}, {}", reg(v))),
+        10 if word & 0x1f_07ff == 0 => csr(u).map(|c| format!("{name} {}, {c}", reg(w))),
+        11 => {
+            let imm = ((word & 0x3ff_ffff) << 6) as i32 >> 4;
+            Some(format!(
+                "{name} 0x{:x}",
+                (base as u32).wrapping_add(imm as u32)
+            ))
+        }
+        _ => None,
+    };
+    Ok(match text {
+        Some(text) => split_text(base, bytes, 4, text),
+        None => invalid(),
+    })
+}
+
+fn decode_or1k(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 4 {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (name, ty, extra) = OR1K_OP[(word >> 26) as usize];
+    let (name, ty) = if extra >= 0 {
+        match OR1K_EXTRA[extra as usize]
+            .iter()
+            .find(|e| word & e.1 == e.0)
+        {
+            Some(e) => (e.2, e.3),
+            None => return Ok(split_text(base, bytes, 4, "invalid".to_string())),
+        }
+    } else if ty == 0 {
+        return Ok(split_text(base, bytes, 4, "invalid".to_string()));
+    } else {
+        (name, ty)
+    };
+    let (d, a, b) = ((word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31);
+    let n = word & 0x3ff_ffff;
+    let i = word & 0xffff;
+    let text = match ty {
+        1 => name.to_string(),
+        2 => {
+            let sext = if n & 0x200_0000 != 0 {
+                n | !0x3ff_ffff
+            } else {
+                n
+            };
+            format!("{name} 0x{:x}", (sext << 2).wrapping_add(base as u32))
+        }
+        3 => format!("{name} r{d}, 0x{:x}", n.wrapping_shl(13)),
+        4 => format!("{name} 0x{i:x}"),
+        5 => format!("{name} r{d}, 0x{i:x}"),
+        6 => format!("{name} r{d}"),
+        7 => format!("{name} r{b}"),
+        8 => format!("{name} r{a}, 0x{i:x}"),
+        9 | 10 => format!("{name} r{d}, r{a}, 0x{i:x}"),
+        11 => format!("{name} r{d}, r{a}, 0x{:x}", word & 63),
+        13 => format!("{name} r{a}, r{b}"),
+        14 => format!("{name} r{d}, r{a}"),
+        15 => format!("{name} r{d}, r{a}, r{b}"),
+        _ => format!("{name} r{a}, r{b}, 0x{:x}", (d << 11) | (word & 0x7ff)),
+    };
+    Ok(split_text(base, bytes, 4, text))
+}
+
+// (name, opcode, mask, type) from pdp11-opc.c; types: 0 no_ops,
+// 1 reg, 2 op, 3 reg_op, 4 reg_op_rev, 5 ac_fop, 6 op_op,
+// 7 displ, 8 reg_displ, 9 imm8, 10 imm6, 11 imm3, 12 illegal,
+// 13 fop_ac, 14 fop, 15 ac_op, 16 op_ac.
+const PDP11_OP: &[(&str, u16, u16, u8)] = &[
+    ("halt", 0x0000, 0xffff, 0),
+    ("wait", 0x0001, 0xffff, 0),
+    ("rti", 0x0002, 0xffff, 0),
+    ("bpt", 0x0003, 0xffff, 0),
+    ("iot", 0x0004, 0xffff, 0),
+    ("reset", 0x0005, 0xffff, 0),
+    ("rtt", 0x0006, 0xffff, 0),
+    ("mfpt", 0x0007, 0xffff, 0),
+    ("jmp", 0x0040, 0xffc0, 2),
+    ("rts", 0x0080, 0xfff8, 1),
+    ("", 0x0088, 0xfff8, 12),
+    ("", 0x0090, 0xfff8, 12),
+    ("spl", 0x0098, 0xfff8, 11),
+    ("nop", 0x00a0, 0xffff, 0),
+    ("clc", 0x00a1, 0xffff, 0),
+    ("clv", 0x00a2, 0xffff, 0),
+    ("cl_3", 0x00a3, 0xffff, 0),
+    ("clz", 0x00a4, 0xffff, 0),
+    ("cl_5", 0x00a5, 0xffff, 0),
+    ("cl_6", 0x00a6, 0xffff, 0),
+    ("cl_7", 0x00a7, 0xffff, 0),
+    ("cln", 0x00a8, 0xffff, 0),
+    ("cl_9", 0x00a9, 0xffff, 0),
+    ("cl_a", 0x00aa, 0xffff, 0),
+    ("cl_b", 0x00ab, 0xffff, 0),
+    ("cl_c", 0x00ac, 0xffff, 0),
+    ("cl_d", 0x00ad, 0xffff, 0),
+    ("cl_e", 0x00ae, 0xffff, 0),
+    ("ccc", 0x00af, 0xffff, 0),
+    ("se_0", 0x00b0, 0xffff, 0),
+    ("sec", 0x00b1, 0xffff, 0),
+    ("sev", 0x00b2, 0xffff, 0),
+    ("se_3", 0x00b3, 0xffff, 0),
+    ("sez", 0x00b4, 0xffff, 0),
+    ("se_5", 0x00b5, 0xffff, 0),
+    ("se_6", 0x00b6, 0xffff, 0),
+    ("se_7", 0x00b7, 0xffff, 0),
+    ("sen", 0x00b8, 0xffff, 0),
+    ("se_9", 0x00b9, 0xffff, 0),
+    ("se_a", 0x00ba, 0xffff, 0),
+    ("se_b", 0x00bb, 0xffff, 0),
+    ("se_c", 0x00bc, 0xffff, 0),
+    ("se_d", 0x00bd, 0xffff, 0),
+    ("se_e", 0x00be, 0xffff, 0),
+    ("scc", 0x00bf, 0xffff, 0),
+    ("swab", 0x00c0, 0xffc0, 2),
+    ("br", 0x0100, 0xff00, 7),
+    ("bne", 0x0200, 0xff00, 7),
+    ("beq", 0x0300, 0xff00, 7),
+    ("bge", 0x0400, 0xff00, 7),
+    ("blt", 0x0500, 0xff00, 7),
+    ("bgt", 0x0600, 0xff00, 7),
+    ("ble", 0x0700, 0xff00, 7),
+    ("jsr", 0x0800, 0xfe00, 3),
+    ("clr", 0x0a00, 0xffc0, 2),
+    ("com", 0x0a40, 0xffc0, 2),
+    ("inc", 0x0a80, 0xffc0, 2),
+    ("dec", 0x0ac0, 0xffc0, 2),
+    ("neg", 0x0b00, 0xffc0, 2),
+    ("adc", 0x0b40, 0xffc0, 2),
+    ("sbc", 0x0b80, 0xffc0, 2),
+    ("tst", 0x0bc0, 0xffc0, 2),
+    ("ror", 0x0c00, 0xffc0, 2),
+    ("rol", 0x0c40, 0xffc0, 2),
+    ("asr", 0x0c80, 0xffc0, 2),
+    ("asl", 0x0cc0, 0xffc0, 2),
+    ("mark", 0x0d00, 0xffc0, 10),
+    ("mfpi", 0x0d40, 0xffc0, 2),
+    ("mtpi", 0x0d80, 0xffc0, 2),
+    ("sxt", 0x0dc0, 0xffc0, 2),
+    ("csm", 0x0e00, 0xffc0, 2),
+    ("tstset", 0x0e40, 0xffc0, 2),
+    ("wrtlck", 0x0e80, 0xffc0, 2),
+    ("", 0x0ec0, 0xffe0, 12),
+    ("mov", 0x1000, 0xf000, 6),
+    ("cmp", 0x2000, 0xf000, 6),
+    ("bit", 0x3000, 0xf000, 6),
+    ("bic", 0x4000, 0xf000, 6),
+    ("bis", 0x5000, 0xf000, 6),
+    ("add", 0x6000, 0xf000, 6),
+    ("mul", 0x7000, 0xfe00, 4),
+    ("div", 0x7200, 0xfe00, 4),
+    ("ash", 0x7400, 0xfe00, 4),
+    ("ashc", 0x7600, 0xfe00, 4),
+    ("xor", 0x7800, 0xfe00, 3),
+    ("fadd", 0x7a00, 0xfff8, 1),
+    ("fsub", 0x7a08, 0xfff8, 1),
+    ("fmul", 0x7a10, 0xfff8, 1),
+    ("fdiv", 0x7a18, 0xfff8, 1),
+    ("", 0x7a20, 0xffe0, 12),
+    ("", 0x7a40, 0xffc0, 12),
+    ("", 0x7a80, 0xff80, 12),
+    ("", 0x7b00, 0xffe0, 12),
+    ("l2dr", 0x7c10, 0xfff8, 1),
+    ("movc", 0x7c18, 0xffff, 0),
+    ("movrc", 0x7c19, 0xffff, 0),
+    ("movtc", 0x7c1a, 0xffff, 0),
+    ("locc", 0x7c20, 0xffff, 0),
+    ("skpc", 0x7c21, 0xffff, 0),
+    ("scanc", 0x7c22, 0xffff, 0),
+    ("spanc", 0x7c23, 0xffff, 0),
+    ("cmpc", 0x7c24, 0xffff, 0),
+    ("matc", 0x7c25, 0xffff, 0),
+    ("addn", 0x7c28, 0xffff, 0),
+    ("subn", 0x7c29, 0xffff, 0),
+    ("cmpn", 0x7c2a, 0xffff, 0),
+    ("cvtnl", 0x7c2b, 0xffff, 0),
+    ("cvtpn", 0x7c2c, 0xffff, 0),
+    ("cvtnp", 0x7c2d, 0xffff, 0),
+    ("ashn", 0x7c2e, 0xffff, 0),
+    ("cvtln", 0x7c2f, 0xffff, 0),
+    ("l3dr", 0x7c30, 0xfff8, 1),
+    ("addp", 0x7c38, 0xffff, 0),
+    ("subp", 0x7c39, 0xffff, 0),
+    ("cmpp", 0x7c3a, 0xffff, 0),
+    ("cvtpl", 0x7c3b, 0xffff, 0),
+    ("mulp", 0x7c3c, 0xffff, 0),
+    ("divp", 0x7c3d, 0xffff, 0),
+    ("ashp", 0x7c3e, 0xffff, 0),
+    ("cvtlp", 0x7c3f, 0xffff, 0),
+    ("movci", 0x7c58, 0xffff, 0),
+    ("movrci", 0x7c59, 0xffff, 0),
+    ("movtci", 0x7c5a, 0xffff, 0),
+    ("locci", 0x7c60, 0xffff, 0),
+    ("skpci", 0x7c61, 0xffff, 0),
+    ("scanci", 0x7c62, 0xffff, 0),
+    ("spanci", 0x7c63, 0xffff, 0),
+    ("cmpci", 0x7c64, 0xffff, 0),
+    ("matci", 0x7c65, 0xffff, 0),
+    ("addni", 0x7c68, 0xffff, 0),
+    ("subni", 0x7c69, 0xffff, 0),
+    ("cmpni", 0x7c6a, 0xffff, 0),
+    ("cvtnli", 0x7c6b, 0xffff, 0),
+    ("cvtpni", 0x7c6c, 0xffff, 0),
+    ("cvtnpi", 0x7c6d, 0xffff, 0),
+    ("ashni", 0x7c6e, 0xffff, 0),
+    ("cvtlni", 0x7c6f, 0xffff, 0),
+    ("addpi", 0x7c78, 0xffff, 0),
+    ("subpi", 0x7c79, 0xffff, 0),
+    ("cmppi", 0x7c7a, 0xffff, 0),
+    ("cvtpli", 0x7c7b, 0xffff, 0),
+    ("mulpi", 0x7c7c, 0xffff, 0),
+    ("divpi", 0x7c7d, 0xffff, 0),
+    ("ashpi", 0x7c7e, 0xffff, 0),
+    ("cvtlpi", 0x7c7f, 0xffff, 0),
+    ("med", 0x7d80, 0xffff, 0),
+    ("xfc", 0x7dc0, 0xffc0, 10),
+    ("sob", 0x7e00, 0xfe00, 8),
+    ("bpl", 0x8000, 0xff00, 7),
+    ("bmi", 0x8100, 0xff00, 7),
+    ("bhi", 0x8200, 0xff00, 7),
+    ("blos", 0x8300, 0xff00, 7),
+    ("bvc", 0x8400, 0xff00, 7),
+    ("bvs", 0x8500, 0xff00, 7),
+    ("bcc", 0x8600, 0xff00, 7),
+    ("bcs", 0x8700, 0xff00, 7),
+    ("emt", 0x8800, 0xff00, 9),
+    ("sys", 0x8900, 0xff00, 9),
+    ("clrb", 0x8a00, 0xffc0, 2),
+    ("comb", 0x8a40, 0xffc0, 2),
+    ("incb", 0x8a80, 0xffc0, 2),
+    ("decb", 0x8ac0, 0xffc0, 2),
+    ("negb", 0x8b00, 0xffc0, 2),
+    ("adcb", 0x8b40, 0xffc0, 2),
+    ("sbcb", 0x8b80, 0xffc0, 2),
+    ("tstb", 0x8bc0, 0xffc0, 2),
+    ("rorb", 0x8c00, 0xffc0, 2),
+    ("rolb", 0x8c40, 0xffc0, 2),
+    ("asrb", 0x8c80, 0xffc0, 2),
+    ("aslb", 0x8cc0, 0xffc0, 2),
+    ("mtps", 0x8d00, 0xffc0, 2),
+    ("mfpd", 0x8d40, 0xffc0, 2),
+    ("mtpd", 0x8d80, 0xffc0, 2),
+    ("mfps", 0x8dc0, 0xffc0, 2),
+    ("movb", 0x9000, 0xf000, 6),
+    ("cmpb", 0xa000, 0xf000, 6),
+    ("bitb", 0xb000, 0xf000, 6),
+    ("bicb", 0xc000, 0xf000, 6),
+    ("bisb", 0xd000, 0xf000, 6),
+    ("sub", 0xe000, 0xf000, 6),
+    ("cfcc", 0xf000, 0xffff, 0),
+    ("setf", 0xf001, 0xffff, 0),
+    ("seti", 0xf002, 0xffff, 0),
+    ("ldub", 0xf003, 0xffff, 0),
+    ("setd", 0xf009, 0xffff, 0),
+    ("setl", 0xf00a, 0xffff, 0),
+    ("ldfps", 0xf040, 0xffc0, 2),
+    ("stfps", 0xf080, 0xffc0, 2),
+    ("stst", 0xf0c0, 0xffc0, 2),
+    ("clrf", 0xf100, 0xffc0, 14),
+    ("tstf", 0xf140, 0xffc0, 14),
+    ("absf", 0xf180, 0xffc0, 14),
+    ("negf", 0xf1c0, 0xffc0, 14),
+    ("mulf", 0xf200, 0xff00, 13),
+    ("modf", 0xf300, 0xff00, 13),
+    ("addf", 0xf400, 0xff00, 13),
+    ("ldf", 0xf500, 0xff00, 13),
+    ("subf", 0xf600, 0xff00, 13),
+    ("cmpf", 0xf700, 0xff00, 13),
+    ("stf", 0xf800, 0xff00, 5),
+    ("divf", 0xf900, 0xff00, 13),
+    ("stexp", 0xfa00, 0xff00, 15),
+    ("stcfi", 0xfb00, 0xff00, 15),
+    ("stcff", 0xfc00, 0xff00, 5),
+    ("ldexp", 0xfd00, 0xff00, 16),
+    ("ldcif", 0xfe00, 0xff00, 16),
+    ("ldcff", 0xff00, 0xff00, 13),
+    ("", 0x0000, 0x0000, 12),
+];
+// (type, name) by top-6 opcode from lm32_isa.h; types: 0 reserved,
+// 1 imm16s, 2 imm16s<<2, 3 imm16z, 4 imm5, 5 raise, 6 one_reg,
+// 7 two_regs, 8 three_regs, 9 reg_csr, 10 csr_reg, 11 imm26.
+const LM32_OP: &[(&str, u8)] = &[
+    ("srui", 4),
+    ("nori", 3),
+    ("muli", 1),
+    ("sh", 1),
+    ("lb", 1),
+    ("sri", 4),
+    ("xori", 3),
+    ("lh", 1),
+    ("andi", 3),
+    ("xnori", 3),
+    ("lw", 1),
+    ("lhu", 1),
+    ("sb", 1),
+    ("addi", 1),
+    ("ori", 3),
+    ("sli", 4),
+    ("lbu", 1),
+    ("be", 2),
+    ("bg", 2),
+    ("bge", 2),
+    ("bgeu", 2),
+    ("bgu", 2),
+    ("sw", 1),
+    ("bne", 2),
+    ("andhi", 3),
+    ("cmpei", 1),
+    ("cmpgi", 1),
+    ("cmpgei", 1),
+    ("cmpgeui", 3),
+    ("cmpgui", 3),
+    ("orhi", 3),
+    ("cmpnei", 1),
+    ("sru", 8),
+    ("nor", 8),
+    ("mul", 8),
+    ("divu", 8),
+    ("rcsr", 10),
+    ("sr", 8),
+    ("xor", 8),
+    ("div", 8),
+    ("and", 8),
+    ("xnor", 8),
+    ("reserved", 0),
+    ("raise", 5),
+    ("sextb", 7),
+    ("add", 8),
+    ("or", 8),
+    ("sl", 8),
+    ("b", 6),
+    ("modu", 8),
+    ("sub", 8),
+    ("reserved", 0),
+    ("wcsr", 9),
+    ("mod", 8),
+    ("call", 6),
+    ("sexth", 7),
+    ("bi", 11),
+    ("cmpe", 8),
+    ("cmpg", 8),
+    ("cmpge", 8),
+    ("cmpgeu", 8),
+    ("cmpgu", 8),
+    ("calli", 11),
+    ("cmpne", 8),
+];
+// or1k extra descriptors: (opcode, mask, name, type); types as
+// in or1k_disas.h INSN_* order (X=1 .. IABI=16).
+const OR1K_EXTRA_0X5: &[(u32, u32, &str, u8)] = &[(
+    (0x05 << 26) | (0x1 << 24),
+    0xfc000000 | (0x3 << 24),
+    "l.nop",
+    4,
+)];
+const OR1K_EXTRA_0X6: &[(u32, u32, &str, u8)] = &[
+    ((0x06 << 26), 0xfc000000 | (1 << 16), "l.movhi", 5),
+    (
+        (0x06 << 26) | (1 << 16),
+        0xfc000000 | (1 << 16),
+        "l.macrc",
+        6,
+    ),
+];
+const OR1K_EXTRA_0X8: &[(u32, u32, &str, u8)] = &[
+    ((0x08 << 26), 0xfc000000 | 0x3ff << 16, "l.sys", 4),
+    (
+        (0x08 << 26) | (0x100),
+        0xfc000000 | 0x3ff << 16,
+        "l.trap",
+        4,
+    ),
+    (
+        (0x08 << 26) | (0x2000000),
+        0xfc000000 | 0x3ffffff,
+        "l.msync",
+        1,
+    ),
+    (
+        (0x08 << 26) | (0x2800000),
+        0xfc000000 | 0x3ffffff,
+        "l.psync",
+        1,
+    ),
+    (
+        (0x08 << 26) | (0x3000000),
+        0xfc000000 | 0x3ffffff,
+        "l.csync",
+        1,
+    ),
+];
+const OR1K_EXTRA_0X2E: &[(u32, u32, &str, u8)] = &[
+    ((0x2e << 26), 0xfc000000 | (0x3 << 6), "l.slli", 11),
+    (
+        (0x2e << 26) | (0x1 << 6),
+        0xfc000000 | (0x3 << 6),
+        "l.srli",
+        11,
+    ),
+    (
+        (0x2e << 26) | (0x2 << 6),
+        0xfc000000 | (0x3 << 6),
+        "l.srai",
+        11,
+    ),
+    (
+        (0x2e << 26) | (0x3 << 6),
+        0xfc000000 | (0x3 << 6),
+        "l.rori",
+        11,
+    ),
+];
+const OR1K_EXTRA_0X2F: &[(u32, u32, &str, u8)] = &[
+    ((0x2f << 26), 0xfc000000 | (0x1f << 21), "l.sfeqi", 8),
+    (
+        (0x2f << 26) | (0x1 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfnei",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0x2 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgtui",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0x3 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgeui",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0x4 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfltui",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0x5 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfleui",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0xa << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgtsi",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0xb << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgesi",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0xc << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfltsi",
+        8,
+    ),
+    (
+        (0x2f << 26) | (0xd << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sflesi",
+        8,
+    ),
+];
+const OR1K_EXTRA_0X31: &[(u32, u32, &str, u8)] = &[
+    ((0x31 << 26) | (0x1), 0xfc000000 | (0xf), "l.mac", 13),
+    ((0x31 << 26) | (0x3), 0xfc000000 | (0xf), "l.macu", 13),
+    ((0x31 << 26) | (0x2), 0xfc000000 | (0xf), "l.msb", 13),
+    ((0x31 << 26) | (0x4), 0xfc000000 | (0xf), "l.msbu", 13),
+];
+const OR1K_EXTRA_0X32: &[(u32, u32, &str, u8)] = &[
+    ((0x32 << 26) | (0x8), 0xfc000000 | (0xff), "lf.sfeq.s", 13),
+    ((0x32 << 26) | (0x9), 0xfc000000 | (0xff), "lf.sfne.s", 13),
+    ((0x32 << 26) | (0xa), 0xfc000000 | (0xff), "lf.sfgt.s", 13),
+    ((0x32 << 26) | (0xb), 0xfc000000 | (0xff), "lf.sfge.s", 13),
+    ((0x32 << 26) | (0xc), 0xfc000000 | (0xff), "lf.sflt.s", 13),
+    ((0x32 << 26) | (0xd), 0xfc000000 | (0xff), "lf.sfle.s", 13),
+    ((0x32 << 26) | (0x18), 0xfc000000 | (0xff), "lf.sfeq.d", 13),
+    ((0x32 << 26) | (0x19), 0xfc000000 | (0xff), "lf.sfne.d", 13),
+    ((0x32 << 26) | (0x1a), 0xfc000000 | (0xff), "lf.sfgt.d", 13),
+    ((0x32 << 26) | (0x1b), 0xfc000000 | (0xff), "lf.sfge.d", 13),
+    ((0x32 << 26) | (0x1c), 0xfc000000 | (0xff), "lf.sflt.d", 13),
+    ((0x32 << 26) | (0x1d), 0xfc000000 | (0xff), "lf.sfle.d", 13),
+    ((0x32 << 26) | (0x28), 0xfc000000 | (0xff), "lf.sfueq.s", 13),
+    ((0x32 << 26) | (0x29), 0xfc000000 | (0xff), "lf.sfune.s", 13),
+    ((0x32 << 26) | (0x2a), 0xfc000000 | (0xff), "lf.sfugt.s", 13),
+    ((0x32 << 26) | (0x2b), 0xfc000000 | (0xff), "lf.sfuge.s", 13),
+    ((0x32 << 26) | (0x2c), 0xfc000000 | (0xff), "lf.sfult.s", 13),
+    ((0x32 << 26) | (0x2d), 0xfc000000 | (0xff), "lf.sfule.s", 13),
+    ((0x32 << 26) | (0x2e), 0xfc000000 | (0xff), "lf.sfun.s", 13),
+    ((0x32 << 26) | (0x34), 0xfc000000 | (0xff), "lf.stod.d", 13),
+    ((0x32 << 26) | (0x35), 0xfc000000 | (0xff), "lf.dtos.d", 13),
+    ((0x32 << 26) | (0x38), 0xfc000000 | (0xff), "lf.sfueq.d", 13),
+    ((0x32 << 26) | (0x39), 0xfc000000 | (0xff), "lf.sfune.d", 13),
+    ((0x32 << 26) | (0x3a), 0xfc000000 | (0xff), "lf.sfugt.d", 13),
+    ((0x32 << 26) | (0x3b), 0xfc000000 | (0xff), "lf.sfuge.d", 13),
+    ((0x32 << 26) | (0x3c), 0xfc000000 | (0xff), "lf.sfult.d", 13),
+    ((0x32 << 26) | (0x3d), 0xfc000000 | (0xff), "lf.sfule.d", 13),
+    ((0x32 << 26) | (0x3e), 0xfc000000 | (0xff), "lf.sfun.d", 13),
+    (
+        (0x32 << 26) | (0xd << 4),
+        0xfc000000 | (0xf << 4),
+        "lf.cust1.s",
+        13,
+    ),
+    (
+        (0x32 << 26) | (0xe << 4),
+        0xfc000000 | (0xf << 4),
+        "lf.cust1.d",
+        13,
+    ),
+    ((0x32 << 26) | (0x4), 0xfc000000 | (0xff), "lf.itof.s", 14),
+    ((0x32 << 26) | (0x5), 0xfc000000 | (0xff), "lf.ftoi.s", 14),
+    ((0x32 << 26) | (0x14), 0xfc000000 | (0xff), "lf.itof.d", 14),
+    ((0x32 << 26) | (0x15), 0xfc000000 | (0xff), "lf.ftoi.d", 14),
+    ((0x32 << 26), 0xfc000000 | (0xff), "lf.add.s", 15),
+    ((0x32 << 26) | (0x1), 0xfc000000 | (0xff), "lf.sub.s", 15),
+    ((0x32 << 26) | (0x2), 0xfc000000 | (0xff), "lf.mul.s", 15),
+    ((0x32 << 26) | (0x3), 0xfc000000 | (0xff), "lf.div.s", 15),
+    ((0x32 << 26) | (0x7), 0xfc000000 | (0xff), "lf.madd.s", 15),
+    ((0x32 << 26) | (0x10), 0xfc000000 | (0xff), "lf.add.d", 15),
+    ((0x32 << 26) | (0x11), 0xfc000000 | (0xff), "lf.sub.d", 15),
+    ((0x32 << 26) | (0x12), 0xfc000000 | (0xff), "lf.mul.d", 15),
+    ((0x32 << 26) | (0x13), 0xfc000000 | (0xff), "lf.div.d", 15),
+    ((0x32 << 26) | (0x17), 0xfc000000 | (0xff), "lf.madd.d", 15),
+];
+const OR1K_EXTRA_0X38: &[(u32, u32, &str, u8)] = &[
+    (
+        (0x38 << 26) | (0xc),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.exths",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0xd),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.extws",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x1 << 6) | (0xc),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.extbs",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x1 << 6) | (0xd),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.extwz",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x2 << 6) | (0xc),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.exthz",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 6) | (0xc),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.extbz",
+        14,
+    ),
+    ((0x38 << 26), 0xfc000000 | (0xc << 6) | 0xf, "l.add", 15),
+    (
+        (0x38 << 26) | (0x1),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.addc",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x2),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.sub",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.and",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x4),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.or",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x5),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.xor",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0xe),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.cmov",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0xf),
+        0xfc000000 | (0xc << 6) | 0xf,
+        "l.ff1",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x8),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.sll",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x1 << 6) | (0x8),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.srl",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x2 << 6) | (0x8),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.sra",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 6) | (0x8),
+        0xfc000000 | (0xf << 6) | 0xf,
+        "l.ror",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x1 << 8) | (0xf),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.fl1",
+        14,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0x6),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.mul",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0x7),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.muld",
+        13,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0x9),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.div",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0xa),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.divu",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0xb),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.mulu",
+        15,
+    ),
+    (
+        (0x38 << 26) | (0x3 << 8) | (0xc),
+        0xfc000000 | (0x3 << 8) | 0xf,
+        "l.muldu",
+        13,
+    ),
+];
+const OR1K_EXTRA_0X39: &[(u32, u32, &str, u8)] = &[
+    ((0x39 << 26), 0xfc000000 | (0x1f << 21), "l.sfeq", 13),
+    (
+        (0x39 << 26) | (0x1 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfne",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0x2 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgtu",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0x3 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgeu",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0x4 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfltu",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0x5 << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfleu",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0xa << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfgts",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0xb << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfges",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0xc << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sflts",
+        13,
+    ),
+    (
+        (0x39 << 26) | (0xd << 21),
+        0xfc000000 | (0x1f << 21),
+        "l.sfles",
+        13,
+    ),
+];
+// or1k main table by top-6 opcode: (name, type, extra index or -1).
+const OR1K_OP: &[(&str, u8, i8)] = &[
+    ("l.j", 2, -1),      // 0x00
+    ("l.jal", 2, -1),    // 0x01
+    ("l.adrp", 3, -1),   // 0x02
+    ("l.bnf", 2, -1),    // 0x03
+    ("l.bf", 2, -1),     // 0x04
+    ("", 1, 0),          // 0x05
+    ("", 1, 1),          // 0x06
+    ("", 0, -1),         // 0x07
+    ("", 1, 2),          // 0x08
+    ("l.rfe", 1, -1),    // 0x09
+    ("lv.ext0a", 1, -1), // 0x0a
+    ("", 0, -1),         // 0x0b
+    ("", 0, -1),         // 0x0c
+    ("", 0, -1),         // 0x0d
+    ("", 0, -1),         // 0x0e
+    ("", 0, -1),         // 0x0f
+    ("", 0, -1),         // 0x10
+    ("l.jr", 7, -1),     // 0x11
+    ("l.jalr", 7, -1),   // 0x12
+    ("l.maci", 8, -1),   // 0x13
+    ("", 0, -1),         // 0x14
+    ("", 0, -1),         // 0x15
+    ("", 0, -1),         // 0x16
+    ("", 0, -1),         // 0x17
+    ("", 0, -1),         // 0x18
+    ("", 0, -1),         // 0x19
+    ("l.lf", 9, -1),     // 0x1a
+    ("l.lwa", 9, -1),    // 0x1b
+    ("l.cust1", 1, -1),  // 0x1c
+    ("l.cust2", 1, -1),  // 0x1d
+    ("l.cust3", 1, -1),  // 0x1e
+    ("l.cust4", 1, -1),  // 0x1f
+    ("l.ld", 9, -1),     // 0x20
+    ("l.lwz", 9, -1),    // 0x21
+    ("l.lws", 9, -1),    // 0x22
+    ("l.lbz", 9, -1),    // 0x23
+    ("l.lbs", 9, -1),    // 0x24
+    ("l.lhz", 9, -1),    // 0x25
+    ("l.lhs", 9, -1),    // 0x26
+    ("l.addi", 9, -1),   // 0x27
+    ("l.addic", 9, -1),  // 0x28
+    ("l.andi", 10, -1),  // 0x29
+    ("l.ori", 10, -1),   // 0x2a
+    ("l.xori", 9, -1),   // 0x2b
+    ("l.muli", 9, -1),   // 0x2c
+    ("l.mfspr", 10, -1), // 0x2d
+    ("", 1, 3),          // 0x2e
+    ("", 1, 4),          // 0x2f
+    ("l.mtspr", 12, -1), // 0x30
+    ("", 1, 5),          // 0x31
+    ("", 1, 6),          // 0x32
+    ("l.swa", 16, -1),   // 0x33
+    ("", 0, -1),         // 0x34
+    ("l.sw", 16, -1),    // 0x35
+    ("l.sb", 16, -1),    // 0x36
+    ("l.sh", 16, -1),    // 0x37
+    ("", 1, 7),          // 0x38
+    ("", 1, 8),          // 0x39
+    ("", 0, -1),         // 0x3a
+    ("", 0, -1),         // 0x3b
+    ("l.cust5", 1, -1),  // 0x3c
+    ("l.cust6", 1, -1),  // 0x3d
+    ("l.cust7", 1, -1),  // 0x3e
+    ("l.cust8", 1, -1),  // 0x3f
+];
+const OR1K_EXTRA: &[&[(u32, u32, &str, u8)]] = &[
+    OR1K_EXTRA_0X5,
+    OR1K_EXTRA_0X6,
+    OR1K_EXTRA_0X8,
+    OR1K_EXTRA_0X2E,
+    OR1K_EXTRA_0X2F,
+    OR1K_EXTRA_0X31,
+    OR1K_EXTRA_0X32,
+    OR1K_EXTRA_0X38,
+    OR1K_EXTRA_0X39,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7427,6 +8449,44 @@ mod tests {
             (Arch::Xap, &[0x00, 0x09], "", 2),
             (Arch::Xap, &[0x09, 0x00], "DC 0x0009", 2),
             (Arch::Xap, &[0x01, 0x00], "st FLAGS,@(0x0000, Y)", 2),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn pdp11_lm32_or1k_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Pdp11, &[0x00, 0x00], "halt", 2),
+            (Arch::Pdp11, &[0x01], "wait", 1),
+            (Arch::Pdp11, &[0x15, 0x00], ".word 25", 2),
+            (Arch::Pdp11, &[0x00, 0x15], "mov (r4)+, r0", 2),
+            (Arch::Pdp11, &[0x01, 0x01], "br 0x00000004", 2),
+            (Arch::Pdp11, &[0xff, 0x7f], "sob pc, 0xffffffffffffff84", 2),
+            (
+                Arch::Pdp11,
+                &[0xff, 0xff, 0x34, 0x12],
+                "ldcff *$0x00001238, fr3",
+                4,
+            ),
+            (Arch::Pdp11, &[0x3f, 0x3f, 0x34, 0x12], "invalid", 1),
+            (Arch::Lm32, &[0, 0, 0, 0], "srui r0, r0, 0x0", 4),
+            (Arch::Lm32, &[0x34, 0, 0, 0], "nop", 4),
+            (Arch::Lm32, &[0xc3, 0xa0, 0, 0], "ret", 4),
+            (Arch::Lm32, &[0xb8, 0, 0, 0], "mv r0, r0", 4),
+            (Arch::Lm32, &[0xff, 0xff, 0xff, 0xff], "cmpne ba, ba, ba", 4),
+            (Arch::Lm32, &[0xac, 0, 0, 2], "invalid", 4),
+            (Arch::Lm32, &[0x14, 0, 0, 0], "invalid", 4),
+            (Arch::Lm32, &[0x00], "invalid", 1),
+            (Arch::Or1k, &[0, 0, 0, 0], "l.j 0x0", 4),
+            (Arch::Or1k, &[0x15, 0, 0, 0], "l.j 0x54", 4),
+            (Arch::Or1k, &[0, 0, 0, 0x15], "l.nop 0x0", 4),
+            (Arch::Or1k, &[0xff, 0xff, 0xff, 0xff], "l.cust8", 4),
+            (Arch::Or1k, &[0, 0, 0, 0x1c], "invalid", 4),
+            (Arch::Or1k, &[0, 0], "invalid", 1),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

@@ -1170,3 +1170,15 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   fixed at three bytes with zero-padded operands; xap fresh
   state per decode, empty prefix text, `DC` fallthrough for
   `INST_U`) rather than "fixing" them.
+
+## Round 34 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 33, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- pdp11/lm32/or1k arch ports preserve reference bugs
+  (pdp11 4-byte decode buffer with one-byte invalid advance;
+  lm32 `is_pseudo_instr_raise` opcode/type-enum confusion making
+  `sri` invalid and break/scall undecodable, invalid size =
+  whole remaining buffer; or1k little-endian word) rather than
+  "fixing" them.

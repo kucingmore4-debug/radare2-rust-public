@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-265 / 558 done.
+268 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 40 / 90 done
+- Architectures: 43 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -108,7 +108,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] kvx
 - [ ] lanai
 - [ ] lh5801
-- [ ] lm32
+- [x] lm32
 - [ ] loongarch
 - [ ] lua
 - [x] m680x_cs
@@ -123,8 +123,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] nds32
 - [ ] nios2
 - [x] null (round 29; registers as arch "none", every byte decodes one-byte invalid, no regs; diff_probe.py 5/5)
-- [ ] or1k
-- [ ] pdp11
+- [x] or1k
+- [x] pdp11
 - [ ] pic
 - [ ] pickle
 - [x] ppc
