@@ -776,7 +776,7 @@ impl Disassembler {
             // decode from that 64-byte window.
             let window = if matches!(
                 self.arch,
-                Arch::Wasm | Arch::Fslsp | Arch::Dis | Arch::Cil | Arch::Pickle
+                Arch::Wasm | Arch::Fslsp | Arch::Dis | Arch::Cil | Arch::Pickle | Arch::Ebc
             ) {
                 64
             } else {

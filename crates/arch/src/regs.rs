@@ -196,6 +196,36 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         ],
         // pickle plugin has no regs callback.
         Arch::Pickle => &[],
+        // amd29k plugin regs (regs.h): pc, gp0-gp127, lr1-lr128.
+        Arch::Amd29k => &[
+            "pc", "gp0", "gp1", "gp2", "gp3", "gp4", "gp5", "gp6", "gp7", "gp8", "gp9", "gp10",
+            "gp11", "gp12", "gp13", "gp14", "gp15", "gp16", "gp17", "gp18", "gp19", "gp20", "gp21",
+            "gp22", "gp23", "gp24", "gp25", "gp26", "gp27", "gp28", "gp29", "gp30", "gp31", "gp32",
+            "gp33", "gp34", "gp35", "gp36", "gp37", "gp38", "gp39", "gp40", "gp41", "gp42", "gp43",
+            "gp44", "gp45", "gp46", "gp47", "gp48", "gp49", "gp50", "gp51", "gp52", "gp53", "gp54",
+            "gp55", "gp56", "gp57", "gp58", "gp59", "gp60", "gp61", "gp62", "gp63", "gp64", "gp65",
+            "gp66", "gp67", "gp68", "gp69", "gp70", "gp71", "gp72", "gp73", "gp74", "gp75", "gp76",
+            "gp77", "gp78", "gp79", "gp80", "gp81", "gp82", "gp83", "gp84", "gp85", "gp86", "gp87",
+            "gp88", "gp89", "gp90", "gp91", "gp92", "gp93", "gp94", "gp95", "gp96", "gp97", "gp98",
+            "gp99", "gp100", "gp101", "gp102", "gp103", "gp104", "gp105", "gp106", "gp107",
+            "gp108", "gp109", "gp110", "gp111", "gp112", "gp113", "gp114", "gp115", "gp116",
+            "gp117", "gp118", "gp119", "gp120", "gp121", "gp122", "gp123", "gp124", "gp125",
+            "gp126", "gp127", "lr1", "lr2", "lr3", "lr4", "lr5", "lr6", "lr7", "lr8", "lr9",
+            "lr10", "lr11", "lr12", "lr13", "lr14", "lr15", "lr16", "lr17", "lr18", "lr19", "lr20",
+            "lr21", "lr22", "lr23", "lr24", "lr25", "lr26", "lr27", "lr28", "lr29", "lr30", "lr31",
+            "lr32", "lr33", "lr34", "lr35", "lr36", "lr37", "lr38", "lr39", "lr40", "lr41", "lr42",
+            "lr43", "lr44", "lr45", "lr46", "lr47", "lr48", "lr49", "lr50", "lr51", "lr52", "lr53",
+            "lr54", "lr55", "lr56", "lr57", "lr58", "lr59", "lr60", "lr61", "lr62", "lr63", "lr64",
+            "lr65", "lr66", "lr67", "lr68", "lr69", "lr70", "lr71", "lr72", "lr73", "lr74", "lr75",
+            "lr76", "lr77", "lr78", "lr79", "lr80", "lr81", "lr82", "lr83", "lr84", "lr85", "lr86",
+            "lr87", "lr88", "lr89", "lr90", "lr91", "lr92", "lr93", "lr94", "lr95", "lr96", "lr97",
+            "lr98", "lr99", "lr100", "lr101", "lr102", "lr103", "lr104", "lr105", "lr106", "lr107",
+            "lr108", "lr109", "lr110", "lr111", "lr112", "lr113", "lr114", "lr115", "lr116",
+            "lr117", "lr118", "lr119", "lr120", "lr121", "lr122", "lr123", "lr124", "lr125",
+            "lr126", "lr127", "lr128",
+        ],
+        // ebc/cr16 plugins have no regs callback.
+        Arch::Ebc | Arch::Cr16 => &[],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -245,7 +275,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Nios2
         | Arch::Dis
         | Arch::Cil
-        | Arch::Pickle => "pc",
+        | Arch::Pickle
+        | Arch::Ebc
+        | Arch::Amd29k
+        | Arch::Cr16 => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
     }
@@ -293,7 +326,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Dis
         | Arch::Cil
         | Arch::Pickle
+        | Arch::Ebc
+        | Arch::Cr16
         | Arch::Lh5801 => "sp",
+        Arch::Amd29k => "gp1",
         Arch::V810 => "r3",
         Arch::Nios2 => "r30",
         Arch::I4004 => "PC1",

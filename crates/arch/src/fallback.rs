@@ -41,6 +41,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Dis => decode_dis(bytes, base),
         Arch::Cil => decode_cil(bytes, base),
         Arch::Pickle => decode_pickle(bytes, base),
+        Arch::Ebc => decode_ebc(bytes, base),
+        Arch::Amd29k => decode_amd29k(bytes, base),
+        Arch::Cr16 => decode_cr16(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -9875,6 +9878,1340 @@ const CIL_FE_OPS: &[Option<(&str, u8, u8)>] = &[
     None,
 ];
 
+// ebc/amd29k/cr16: ports of libr/arch/p/{ebc,amd29k,cr16}.
+// EBC reads past a truncated tail from the reference's zero-padded
+// buffer, so missing bytes decode as zero and the reported size is
+// clamped to the bytes present; invalid opcodes are one byte.
+// amd29k unknown words are a 4-byte invalid (its decode sets size 4
+// before failing), shorter tails one byte. cr16 invalid is one byte.
+fn split_insn(base: u64, bytes: &[u8], size: usize, text: String) -> Instruction {
+    let size = size.min(bytes.len()).max(1);
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    Instruction::new(base, bytes[..size].to_vec(), mnemonic, operands)
+}
+
+fn invalid_insn(base: u64, bytes: &[u8], size: usize) -> Instruction {
+    split_insn(base, bytes, size, "invalid".to_string())
+}
+
+// ---- ebc (ebc_disas.c) ----
+const EBC_NAMES: [&str; 58] = [
+    "break", "jmp", "jmp8", "call", "ret", "cmp", "cmp", "cmp", "cmp", "cmp", "not", "neg", "add",
+    "sub", "mul", "mulu", "div", "divu", "mod", "modu", "and", "or", "xor", "shl", "shr", "ashr",
+    "extndb", "extndw", "extndd", "movbw", "movww", "movdw", "movqw", "movbd", "movwd", "movdd",
+    "movqd", "movsnw", "movsnd", "", "movqq", "loadsp", "storesp", "push", "pop", "cmpi", "cmpi",
+    "cmpi", "cmpi", "cmpi", "movnw", "movnd", "", "pushn", "popn", "movi", "movin", "movrel",
+];
+const EBC_DEDIC: [&str; 8] = [
+    "FLAGS",
+    "IP",
+    "DR_RESERVED1",
+    "DR_RESERVED2",
+    "DR_RESERVED3",
+    "DR_RESERVED4",
+    "DR_RESERVED5",
+    "DR_RESERVED6",
+];
+
+/// (sign char, n, c); the reference's sign enum (PLUS=0, MINUS=1)
+/// is printed inverted, so a set sign bit shows '-'.
+fn ebc_index(b: &[u8], off: usize, width: u32) -> (char, u32, u32) {
+    let mask = |n: u32| -> u64 {
+        if n == 0 {
+            0
+        } else if n >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << n) - 1
+        }
+    };
+    match width {
+        16 => {
+            let tmp = u16::from_le_bytes([b[off], b[off + 1]]) as u64;
+            let a = ((tmp >> 12) & 3) * 2;
+            (
+                if tmp & 0x8000 != 0 { '-' } else { '+' },
+                (tmp & mask(a as u32)) as u32,
+                ((tmp >> a) & mask(12 - a as u32)) as u32,
+            )
+        }
+        32 => {
+            let tmp = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as u64;
+            let a = ((tmp >> 28) & 3) * 4;
+            (
+                if tmp & 0x8000_0000 != 0 { '-' } else { '+' },
+                (tmp & mask(a as u32)) as u32,
+                ((tmp >> a) & mask(28 - a as u32)) as u32,
+            )
+        }
+        _ => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&b[off..off + 8]);
+            let tmp = u64::from_le_bytes(buf);
+            let a = ((tmp >> 60) & 3) * 8;
+            // EBC_N_BIT_MASK(60-a) shifts a 32-bit ~0U by >= 32;
+            // the compiled reference masks the shift count to 5 bits.
+            let cmask = !(!0u32 << ((60 - a as u32) & 31)) as u64;
+            (
+                if tmp >> 63 != 0 { '-' } else { '+' },
+                (tmp & mask(a as u32)) as u32,
+                ((tmp >> a) & cmask) as u32,
+            )
+        }
+    }
+}
+
+fn ebc_idx_str(b: &[u8], off: usize, width: u32) -> String {
+    let (sign, n, c) = ebc_index(b, off, width);
+    format!("({sign}{n}, {sign}{c})")
+}
+
+/// CHK_SNPRINTF into the 32-byte operands buffer.
+fn ebc_chk(operands: String) -> Option<String> {
+    if operands.len() >= 32 {
+        None
+    } else {
+        Some(operands)
+    }
+}
+
+fn decode_ebc(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let mut buf = [0u8; 18];
+    let n = bytes.len().min(18);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    let b = &buf[..];
+    let op = b[0] & 0x3f;
+    let bit = |byte: u8, i: u8| byte & (1 << i) != 0;
+    let bits = if bit(b[0], 6) { 64 } else { 32 };
+    let op1 = b[1] & 7;
+    let op2 = (b[1] >> 4) & 7;
+    let le16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let le32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let le64 = |o: usize| {
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&b[o..o + 8]);
+        u64::from_le_bytes(v)
+    };
+    let name = EBC_NAMES.get(op as usize).copied().unwrap_or("");
+    // Two-register arithmetic form (not/neg/add..extndd).
+    let arith = |instr: String| -> Option<(String, usize)> {
+        let (index, ret) = if bit(b[0], 7) {
+            if bit(b[1], 7) {
+                let (sign, nn, cc) = ebc_index(b, 2, 16);
+                (format!(" ({sign}{nn}, {sign}{cc})"), 4)
+            } else {
+                (format!("({})", le16(2)), 4)
+            }
+        } else {
+            (String::new(), 2)
+        };
+        let operands = format!(
+            "{}r{op1}, {}r{op2}{index}",
+            if bit(b[1], 3) { "@" } else { "" },
+            if bit(b[1], 7) { "@" } else { "" }
+        );
+        Some((format!("{instr} {}", ebc_chk(operands)?), ret))
+    };
+    let mov_args = |width: u32, movqq: bool| -> Option<(String, usize)> {
+        let step = (width / 8) as usize;
+        let mut ret = 2usize;
+        let (mut ind1, mut ind2) = (String::new(), String::new());
+        if bit(b[0], 7) {
+            ind1 = ebc_idx_str(b, ret, width);
+            ret += step;
+        }
+        if bit(b[0], 6) {
+            // movqq overwrites ind1 instead of filling ind2.
+            if movqq {
+                ind1 = ebc_idx_str(b, ret, width);
+            } else {
+                ind2 = ebc_idx_str(b, ret, width);
+            }
+            ret += step;
+        }
+        let operands = format!(
+            "{}r{op1}{ind1}, {}r{op2}{ind2}",
+            if bit(b[1], 3) { "@" } else { "" },
+            if bit(b[1], 7) { "@" } else { "" }
+        );
+        Some((format!("{name} {}", ebc_chk(operands)?), ret))
+    };
+    let result: Option<(String, usize)> = (|| match op {
+        0x00 => Some((format!("break {}", b[1]), 2)),
+        0x01 => {
+            let instr = format!(
+                "jmp32{}",
+                if bit(b[1], 7) {
+                    if bit(b[1], 6) { "cs" } else { "cc" }
+                } else {
+                    ""
+                }
+            );
+            if bit(b[0], 6) {
+                Some((format!("{instr} 0x{:x}", le64(2)), 10))
+            } else {
+                let op1s = if op1 != 0 {
+                    format!("{}r{op1} ", if bit(b[1], 3) { "@" } else { "" })
+                } else {
+                    String::new()
+                };
+                if bit(b[0], 7) {
+                    let operands = if bit(b[1], 3) {
+                        let (sign, nn, cc) = ebc_index(b, 2, 32);
+                        format!("{op1s}({sign}{nn}, {sign}{cc})")
+                    } else {
+                        format!("{op1s}0x{:x}", le32(2) as i32 as u32)
+                    };
+                    Some((format!("{instr} {}", ebc_chk(operands)?), 6))
+                } else if op1s.is_empty() {
+                    Some((instr, 2))
+                } else {
+                    Some((format!("{instr} {op1s}"), 2))
+                }
+            }
+        }
+        0x02 => {
+            let suff = if bit(b[0], 7) {
+                if bit(b[0], 6) { "cs" } else { "cc" }
+            } else {
+                ""
+            };
+            Some((format!("jmp8{suff} 0x{:x}", b[1]), 2))
+        }
+        0x03 => {
+            let (operands, ret, cb) = if !bit(b[0], 6) {
+                if bit(b[1], 3) {
+                    if bit(b[0], 7) {
+                        let (sign, nn, cc) = ebc_index(b, 2, 32);
+                        (format!("@r{op1}({sign}{nn}, {sign}{cc})"), 6, 32)
+                    } else {
+                        (format!("@r{op1}"), 2, 32)
+                    }
+                } else if bit(b[0], 7) {
+                    (format!("r{op1}(0x{:x})", le32(2)), 6, 32)
+                } else {
+                    (format!("r{op1}"), 2, 32)
+                }
+            } else {
+                (format!("0x{:x}", le64(2)), 10, 64)
+            };
+            let instr = format!(
+                "call{cb}{}{}",
+                if bit(b[1], 5) { "ex" } else { "" },
+                if bit(b[1], 4) { "" } else { "a" }
+            );
+            Some((format!("{instr} {}", ebc_chk(operands)?), ret))
+        }
+        0x04 => Some(("ret".to_string(), 2)),
+        0x05..=0x09 => {
+            let suff = ["eq", "lte", "gte", "ulte", "ugte"][(op - 5) as usize];
+            let (operands, ret) = if bit(b[0], 7) {
+                if bit(b[1], 7) {
+                    let (sign, nn, cc) = ebc_index(b, 2, 16);
+                    (format!("r{op1}, @r{op2} ({sign}{nn}, {sign}{cc})"), 4)
+                } else {
+                    (format!("r{op1}, r{op2} {}", le16(2)), 4)
+                }
+            } else {
+                (format!("r{op1}, r{op2}"), 2)
+            };
+            Some((format!("cmp{bits}{suff} {}", ebc_chk(operands)?), ret))
+        }
+        0x0a..=0x1c => arith(format!("{name}{bits}")),
+        0x1d..=0x20 => mov_args(16, false),
+        0x21..=0x24 => mov_args(32, false),
+        0x25 => {
+            // movsnw: index16 forms; movsnd has none.
+            let mut ret = 2usize;
+            let (mut ind1, mut ind2) = (String::new(), String::new());
+            if bit(b[0], 7) {
+                ret += 2;
+                ind1 = ebc_idx_str(b, 2, 16);
+            }
+            if bit(b[0], 6) {
+                ind2 = ebc_idx_str(b, ret, 16);
+                ret += 2;
+            }
+            let operands = format!(
+                "{}r{op1}{ind1}, {}r{op2}{ind2}",
+                if bit(b[1], 3) { "@" } else { "" },
+                if bit(b[1], 7) { "@" } else { "" }
+            );
+            Some((format!("{name} {}", ebc_chk(operands)?), ret))
+        }
+        0x26 => {
+            let operands = format!(
+                "{}r{op1}, {}r{op2}",
+                if bit(b[1], 3) { "@" } else { "" },
+                if bit(b[1], 7) { "@" } else { "" }
+            );
+            Some((format!("{name} {}", ebc_chk(operands)?), 2))
+        }
+        0x28 => mov_args(64, true),
+        0x29 => Some((format!("loadsp {}, r{op2}", EBC_DEDIC[op1 as usize]), 2)),
+        0x2a => {
+            let reg = if op2 < 2 {
+                EBC_DEDIC[op2 as usize]
+            } else {
+                "RESERVED_DEDICATED_REG"
+            };
+            let operands = format!("r{op1}, {reg}");
+            Some((format!("storesp {}", ebc_chk(operands)?), 2))
+        }
+        0x2b | 0x2c | 0x35 | 0x36 => {
+            let op1c = format!("{}r{op1}", if bit(b[1], 3) { "@" } else { "" });
+            let (operands, ret) = if bit(b[0], 7) {
+                if bit(b[1], 3) {
+                    let (sign, nn, cc) = ebc_index(b, 2, 16);
+                    (format!("{op1c} ({sign}{nn}, {sign}{cc})"), 4)
+                } else {
+                    (format!("{op1c} {}", le16(2)), 4)
+                }
+            } else {
+                (op1c, 2)
+            };
+            Some((format!("{name}{bits} {}", ebc_chk(operands)?), ret))
+        }
+        0x2d..=0x31 => {
+            let suff = ["eq", "lte", "gte", "ulte", "ugte"][(op - 0x2d) as usize];
+            let instr = format!("cmpi{bits}{}{suff}", if bit(b[0], 7) { 'd' } else { 'w' });
+            let mut ret = 2usize;
+            let mut indx = String::new();
+            if bit(b[1], 4) {
+                let (sign, nn, cc) = ebc_index(b, 2, 16);
+                indx = format!(" ({sign}{nn}, {sign}{cc})");
+                ret += 2;
+            }
+            let immed = if bit(b[0], 7) {
+                let v = le32(ret);
+                ret += 4;
+                v
+            } else {
+                let v = le16(ret) as u32;
+                ret += 2;
+                v
+            };
+            let operands = format!(
+                "{}r{op1}{indx}, {immed}",
+                if bit(b[1], 3) { "@" } else { "" }
+            );
+            Some((format!("{instr} {}", ebc_chk(operands)?), ret))
+        }
+        0x32 => mov_args(16, false),
+        0x33 => mov_args(32, false),
+        0x37..=0x39 => {
+            let (p2, step) = match b[0] >> 6 {
+                0 => return None,
+                1 => ('w', 2usize),
+                2 => ('d', 4usize),
+                _ => ('q', 8usize),
+            };
+            let mut ret = 2usize;
+            let mut indx = String::new();
+            if bit(b[1], 6) {
+                indx = ebc_idx_str(b, 2, 16);
+                ret += 2;
+            }
+            let op1s = format!("{}r{op1}", if bit(b[1], 3) { "@" } else { "" });
+            if op == 0x37 {
+                let p1 = ['b', 'w', 'd', 'q'][((b[1] >> 4) & 3) as usize];
+                let immed = match step {
+                    2 => le16(ret) as u64,
+                    4 => le32(ret) as u64,
+                    _ => le64(ret),
+                };
+                ret += step;
+                let operands = format!("{op1s}{indx}, {immed}");
+                Some((format!("movi{p1}{p2} {}", ebc_chk(operands)?), ret))
+            } else if op == 0x38 {
+                let width = (step * 8) as u32;
+                let indx2 = ebc_idx_str(b, ret, width);
+                ret += step;
+                let operands = format!("{op1s}{indx}, {indx2}");
+                Some((format!("movin{p2} {}", ebc_chk(operands)?), ret))
+            } else {
+                // movrel reads the immediate at bytes+2 even when an
+                // index16 precedes it.
+                let (immed, hexw) = match step {
+                    2 => (le16(2) as u64, 4),
+                    4 => (le32(2) as u64, 8),
+                    _ => (le64(2), 16),
+                };
+                ret += step;
+                let operands = format!("{op1s}{indx}, 0x{immed:0hexw$x}");
+                Some((format!("movrel{p2} {}", ebc_chk(operands)?), ret))
+            }
+        }
+        _ => None,
+    })();
+    Ok(match result {
+        Some((text, size)) => split_insn(base, bytes, size, text),
+        None => invalid_insn(base, bytes, 1),
+    })
+}
+
+// ---- amd29k (plugin.c, default cpu 29000) ----
+// (opcode, mnemonic, operand form, cpu: 0 any, 1 29000, 2 29050)
+const AMD29K_TABLE: &[(u8, &str, &str, u8)] = &[
+    (0x00, "illegal", "none", 0),
+    (0x14, "add", "ra_rb_rci", 0),
+    (0x15, "add", "ra_rb_rci", 0),
+    (0x1c, "addc", "ra_rb_rci", 0),
+    (0x1d, "addc", "ra_rb_rci", 0),
+    (0x18, "addcs", "ra_rb_rci", 0),
+    (0x19, "addcs", "ra_rb_rci", 0),
+    (0x1a, "addcu", "ra_rb_rci", 0),
+    (0x1b, "addcu", "ra_rb_rci", 0),
+    (0x10, "adds", "ra_rb_rci", 0),
+    (0x11, "adds", "ra_rb_rci", 0),
+    (0x12, "addu", "ra_rb_rci", 0),
+    (0x13, "addu", "ra_rb_rci", 0),
+    (0x90, "and", "ra_rb_rci", 0),
+    (0x91, "and", "ra_rb_rci", 0),
+    (0x9c, "andn", "ra_rb_rci", 0),
+    (0x9d, "andn", "ra_rb_rci", 0),
+    (0x70, "aseq", "ra_rb_rci", 0),
+    (0x5c, "asge", "ra_rb_rci", 0),
+    (0x5d, "asge", "ra_rb_rci", 0),
+    (0x5e, "asgeu", "ra_rb_rci", 0),
+    (0x5f, "asgeu", "ra_rb_rci", 0),
+    (0x58, "asgt", "ra_rb_rci", 0),
+    (0x59, "asgt", "ra_rb_rci", 0),
+    (0x5a, "asgtu", "ra_rb_rci", 0),
+    (0x5b, "asgtu", "ra_rb_rci", 0),
+    (0x54, "asle", "ra_rb_rci", 0),
+    (0x55, "asle", "ra_rb_rci", 0),
+    (0x56, "asleu", "ra_rb_rci", 0),
+    (0x57, "asleu", "ra_rb_rci", 0),
+    (0x50, "aslt", "ra_rb_rci", 0),
+    (0x51, "aslt", "ra_rb_rci", 0),
+    (0x52, "asltu", "ra_rb_rci", 0),
+    (0x53, "asltu", "ra_rb_rci", 0),
+    (0x72, "asneq", "ra_rb_rci", 0),
+    (0x73, "asneq", "ra_rb_rci", 0),
+    (0xa8, "call", "ra_i16_sh2", 0),
+    (0xa9, "call", "ra_i16_sh2", 0),
+    (0xc8, "calli", "calli", 0),
+    (0xe6, "class", "rc_ra_imm", 2),
+    (0x08, "clz", "clz", 0),
+    (0x09, "clz", "clz", 0),
+    (0x03, "const", "ra_imm16", 0),
+    (0x02, "consth", "ra_imm16", 0),
+    (0x05, "consthz", "ra_imm16", 0),
+    (0x01, "constn", "ra_imm16", 0),
+    (0xe4, "convert", "convert", 2),
+    (0x2e, "cpbyte", "ra_rb_rci", 0),
+    (0x2f, "cpbyte", "ra_rb_rci", 0),
+    (0x60, "cpeq", "ra_rb_rci", 0),
+    (0x61, "cpeq", "ra_rb_rci", 0),
+    (0x4c, "cpge", "ra_rb_rci", 0),
+    (0x4d, "cpge", "ra_rb_rci", 0),
+    (0x4e, "cpgeu", "ra_rb_rci", 0),
+    (0x4f, "cpgeu", "ra_rb_rci", 0),
+    (0x48, "cpgt", "ra_rb_rci", 0),
+    (0x49, "cpgt", "ra_rb_rci", 0),
+    (0x4a, "cpgtu", "ra_rb_rci", 0),
+    (0x4b, "cpgtu", "ra_rb_rci", 0),
+    (0x44, "cple", "ra_rb_rci", 0),
+    (0x45, "cple", "ra_rb_rci", 0),
+    (0x46, "cpleu", "ra_rb_rci", 0),
+    (0x47, "cpleu", "ra_rb_rci", 0),
+    (0x40, "cplt", "ra_rb_rci", 0),
+    (0x41, "cplt", "ra_rb_rci", 0),
+    (0x42, "cpltu", "ra_rb_rci", 0),
+    (0x43, "cpltu", "ra_rb_rci", 0),
+    (0x62, "cpneq", "ra_rb_rci", 0),
+    (0x63, "cpneq", "ra_rb_rci", 0),
+    (0xe9, "cvdf", "rc_ra", 1),
+    (0xe7, "cvdint", "rc_ra", 1),
+    (0xe8, "cvfd", "rc_ra", 1),
+    (0xe6, "cvfint", "rc_ra", 1),
+    (0xe5, "cvintd", "rc_ra", 1),
+    (0xe4, "cvintf", "rc_ra", 1),
+    (0xf1, "dadd", "ra_rb_rc", 0),
+    (0xf7, "ddiv", "ra_rb_rc", 0),
+    (0xeb, "deq", "ra_rb_rc", 0),
+    (0xef, "dge", "ra_rb_rc", 2),
+    (0xed, "dgt", "ra_rb_rc", 0),
+    (0x6a, "div", "ra_rb_rci", 0),
+    (0x6b, "div", "ra_rb_rci", 0),
+    (0x68, "div0", "ra_rb_rci", 0),
+    (0x69, "div0", "ra_rb_rci", 0),
+    (0xe1, "divide", "ra_rb_rc", 0),
+    (0xe3, "dividu", "ra_rb_rc", 2),
+    (0x6c, "divl", "ra_rb_rci", 0),
+    (0x6d, "divl", "ra_rb_rci", 0),
+    (0x6e, "divrem", "ra_rb_rci", 0),
+    (0x6f, "divrem", "ra_rb_rci", 0),
+    (0xef, "dlt", "ra_rb_rc", 1),
+    (0xd9, "dmac", "dmac_fmac", 2),
+    (0xdb, "dmsm", "ra_rb_rc", 2),
+    (0xf5, "dmul", "ra_rb_rc", 0),
+    (0xf3, "dsub", "ra_rb_rc", 0),
+    (0xf8, "emulate", "ra_rb_rci", 0),
+    (0x0a, "exbyte", "ra_rb_rci", 0),
+    (0x0b, "exbyte", "ra_rb_rci", 0),
+    (0x7c, "exhw", "ra_rb_rci", 0),
+    (0x7d, "exhw", "ra_rb_rci", 0),
+    (0x7e, "exhws", "rc_ra", 0),
+    (0x7a, "extract", "ra_rb_rci", 0),
+    (0x7b, "extract", "ra_rb_rci", 0),
+    (0xf0, "fadd", "ra_rb_rc", 0),
+    (0xf6, "fdiv", "ra_rb_rc", 0),
+    (0xf9, "fdmul", "ra_rb_rc", 2),
+    (0xea, "feq", "ra_rb_rc", 0),
+    (0xee, "fge", "ra_rb_rc", 2),
+    (0xec, "fgt", "ra_rb_rc", 0),
+    (0xee, "flt", "ra_rb_rc", 1),
+    (0xd8, "fmac", "dmac_fmac", 2),
+    (0xda, "fmsm", "ra_rb_rc", 2),
+    (0xf4, "fmul", "ra_rb_rc", 0),
+    (0xf2, "fsub", "ra_rb_rc", 0),
+    (0x89, "halt", "none", 0),
+    (0x0c, "inbyte", "ra_rb_rci", 0),
+    (0x0d, "inbyte", "ra_rb_rci", 0),
+    (0x78, "inhw", "ra_rb_rci", 0),
+    (0x79, "inhw", "ra_rb_rci", 0),
+    (0x9f, "inv", "none", 0),
+    (0x88, "iret", "none", 0),
+    (0x8c, "iretinv", "none", 0),
+    (0xa0, "jmp", "imm16_sh2", 0),
+    (0xa1, "jmp", "imm16_sh2", 0),
+    (0xa4, "jmpf", "ra_i16_sh2", 0),
+    (0xa5, "jmpf", "ra_i16_sh2", 0),
+    (0xb4, "jmpfdec", "ra_i16_sh2", 0),
+    (0xb5, "jmpfdec", "ra_i16_sh2", 0),
+    (0xc4, "jmpfi", "ra_rb", 0),
+    (0xc0, "jmpi", "rb", 0),
+    (0xac, "jmpt", "ra_i16_sh2", 0),
+    (0xcc, "jmpti", "ra_rb", 0),
+    (0xe9, "mfacc", "rc_imm", 2),
+    (0xe8, "mtacc", "ra_imm", 2),
+    (0xc6, "mfsr", "mfsr", 0),
+    (0xb6, "mftlb", "rc_ra", 0),
+    (0xce, "mtsr", "mtsr", 0),
+    (0x04, "mtsrim", "ra_imm16", 0),
+    (0xbe, "mttlb", "ra_rb", 0),
+    (0x64, "mul", "ra_rb_rci", 0),
+    (0x65, "mul", "ra_rb_rci", 0),
+    (0x66, "mull", "ra_rb_rci", 0),
+    (0x67, "mull", "ra_rb_rci", 0),
+    (0xe2, "multiplu", "ra_rb_rc", 2),
+    (0xe0, "multiply", "ra_rb_rc", 0),
+    (0xde, "multm", "ra_rb_rc", 2),
+    (0xdf, "multmu", "ra_rb_rc", 2),
+    (0x74, "mulu", "ra_rb_rci", 0),
+    (0x75, "mulu", "ra_rb_rci", 0),
+    (0x9a, "nand", "ra_rb_rci", 0),
+    (0x9b, "nand", "ra_rb_rci", 0),
+    (0x98, "nor", "ra_rb_rci", 0),
+    (0x99, "nor", "ra_rb_rci", 0),
+    (0x92, "or", "ra_rb_rci", 0),
+    (0x93, "or", "ra_rb_rci", 0),
+    (0xaa, "orn", "ra_rb_rci", 2),
+    (0xab, "orn", "ra_rb_rci", 2),
+    (0x9e, "setip", "ra_rb_rc", 0),
+    (0x80, "sll", "ra_rb_rci", 0),
+    (0x81, "sll", "ra_rb_rci", 0),
+    (0xe5, "sqrt", "rc_ra_imm", 2),
+    (0x86, "sra", "ra_rb_rci", 0),
+    (0x87, "sra", "ra_rb_rci", 0),
+    (0x82, "srl", "ra_rb_rci", 0),
+    (0x83, "srl", "ra_rb_rci", 0),
+    (0x16, "load", "load_store", 0),
+    (0x17, "load", "load_store", 0),
+    (0x06, "loadl", "load_store", 0),
+    (0x07, "loadl", "load_store", 0),
+    (0x36, "loadm", "load_store", 0),
+    (0x37, "loadm", "load_store", 0),
+    (0x26, "loadset", "load_store", 0),
+    (0x27, "loadset", "load_store", 0),
+    (0x1e, "store", "load_store", 0),
+    (0x1f, "store", "load_store", 0),
+    (0x0e, "storel", "load_store", 0),
+    (0x0f, "storel", "load_store", 0),
+    (0x3e, "storem", "load_store", 0),
+    (0x3f, "storem", "load_store", 0),
+    (0x24, "sub", "ra_rb_rci", 0),
+    (0x25, "sub", "ra_rb_rci", 0),
+    (0x2c, "subc", "ra_rb_rci", 0),
+    (0x2d, "subc", "ra_rb_rci", 0),
+    (0x28, "subcs", "ra_rb_rci", 0),
+    (0x29, "subcs", "ra_rb_rci", 0),
+    (0x2a, "subcu", "ra_rb_rci", 0),
+    (0x2b, "subcu", "ra_rb_rci", 0),
+    (0x34, "subr", "ra_rb_rci", 0),
+    (0x35, "subr", "ra_rb_rci", 0),
+    (0x3c, "subrc", "ra_rb_rci", 0),
+    (0x3d, "subrc", "ra_rb_rci", 0),
+    (0x38, "subrcs", "ra_rb_rci", 0),
+    (0x39, "subrcs", "ra_rb_rci", 0),
+    (0x3a, "subrcu", "ra_rb_rci", 0),
+    (0x3b, "subrcu", "ra_rb_rci", 0),
+    (0x30, "subrs", "ra_rb_rci", 0),
+    (0x31, "subrs", "ra_rb_rci", 0),
+    (0x32, "subru", "ra_rb_rci", 0),
+    (0x33, "subru", "ra_rb_rci", 0),
+    (0x20, "subs", "ra_rb_rci", 0),
+    (0x21, "subs", "ra_rb_rci", 0),
+    (0x22, "subu", "ra_rb_rci", 0),
+    (0x23, "subu", "ra_rb_rci", 0),
+    (0x96, "xnor", "ra_rb_rci", 0),
+    (0x97, "xnor", "ra_rb_rci", 0),
+    (0x94, "xor", "ra_rb_rci", 0),
+    (0x95, "xor", "ra_rb_rci", 0),
+];
+
+fn decode_amd29k(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 4 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let b = &bytes[..4];
+    if b == [0x70, 0x40, 0x01, 0x01] {
+        return Ok(split_insn(base, bytes, 4, "nop".to_string()));
+    }
+    let Some(&(_, mnemonic, form, _)) = AMD29K_TABLE
+        .iter()
+        .find(|&&(mask, _, _, cpu)| mask == b[0] && cpu != 2)
+    else {
+        return Ok(invalid_insn(base, bytes, 4));
+    };
+    // Operand kinds: R register, I immediate, J jump target.
+    let (r, i, j) = ('R', 'I', 'J');
+    let has = b[0] & 1 != 0;
+    let i16sh2 = {
+        let mut w = ((b[1] as i32) << 10) + ((b[3] as i32) << 2);
+        if w & 0x20000 != 0 {
+            w |= 0xfffc_0000u32 as i32;
+        }
+        w
+    };
+    let ops: Vec<(char, i32)> = match form {
+        "ra_rb_rci" => vec![
+            (r, b[1] as i32),
+            (r, b[2] as i32),
+            (if has { i } else { r }, b[3] as i32),
+        ],
+        "ra_rb_rc" => vec![(r, b[1] as i32), (r, b[2] as i32), (r, b[3] as i32)],
+        "ra_imm16" => vec![(r, b[2] as i32), (i, ((b[1] as i32) << 8) + b[3] as i32)],
+        "ra_i16_sh2" => vec![(r, b[2] as i32), (if has { i } else { j }, i16sh2)],
+        "imm16_sh2" => vec![(if has { j } else { i }, i16sh2)],
+        "load_store" => vec![
+            (i, (b[1] >> 7) as i32),
+            (i, (b[1] & 0x7f) as i32),
+            (r, b[2] as i32),
+            (if has { i } else { r }, b[3] as i32),
+        ],
+        "calli" | "mtsr" => vec![(r, b[2] as i32), (r, b[3] as i32)],
+        "rc_ra_imm" => vec![(r, b[1] as i32), (r, b[2] as i32), (i, (b[3] & 3) as i32)],
+        "clz" => vec![(r, b[1] as i32), (if has { i } else { r }, b[3] as i32)],
+        "convert" => vec![
+            (r, b[1] as i32),
+            (r, b[2] as i32),
+            (i, (b[3] >> 7) as i32),
+            (i, ((b[3] & 0x70) >> 4) as i32),
+            (i, ((b[3] & 0x0c) >> 2) as i32),
+            (i, (b[3] & 3) as i32),
+        ],
+        "rc_ra" | "mfsr" => vec![(r, b[1] as i32), (r, b[2] as i32)],
+        "dmac_fmac" => vec![
+            (i, ((b[1] & 0x3c) >> 2) as i32),
+            (i, (b[1] & 3) as i32),
+            (r, b[1] as i32),
+            (r, b[2] as i32),
+        ],
+        "ra_rb" => vec![(r, b[1] as i32), (r, b[3] as i32)],
+        "rb" => vec![(r, b[3] as i32)],
+        "rc_imm" => vec![
+            (r, b[1] as i32),
+            (i, ((b[3] & 0x0c) >> 2) as i32),
+            (i, (b[3] & 3) as i32),
+        ],
+        "ra_imm" => vec![
+            (r, b[2] as i32),
+            (i, ((b[3] & 0x0c) >> 2) as i32),
+            (i, (b[3] & 3) as i32),
+        ],
+        _ => vec![],
+    };
+    let kinds: Vec<char> = ops.iter().map(|o| o.0).collect();
+    let reg = |v: i32| {
+        if v < 128 {
+            format!("gr{v}")
+        } else {
+            format!("lr{}", v - 127)
+        }
+    };
+    let imm = |v: i32| {
+        if v >= 0 {
+            format!("0x{v:x}")
+        } else {
+            format!("-0x{:x}", -v)
+        }
+    };
+    let jmp = |v: i32| format!("0x{:x}", base.wrapping_add(v as i64 as u64));
+    let v: Vec<i32> = ops.iter().map(|o| o.1).collect();
+    let operands = match kinds.as_slice() {
+        ['R'] => reg(v[0]),
+        ['I'] => imm(v[0]),
+        ['J'] => jmp(v[0]),
+        ['R', 'R'] => format!("{} {}", reg(v[0]), reg(v[1])),
+        ['R', 'I'] => format!("{} {}", reg(v[0]), imm(v[1])),
+        ['R', 'J'] => format!("{} {}", reg(v[0]), jmp(v[1])),
+        ['R', 'R', 'R'] => format!("{} {} {}", reg(v[0]), reg(v[1]), reg(v[2])),
+        ['R', 'R', 'I'] => format!("{} {} {}", reg(v[0]), reg(v[1]), imm(v[2])),
+        ['I', 'I', 'R', 'R'] => format!("{} {} {} {}", v[0], v[1], reg(v[2]), reg(v[3])),
+        ['R', 'R', 'I', 'I', 'I', 'I'] => format!(
+            "{} {} {} {} {} {}",
+            reg(v[0]),
+            reg(v[1]),
+            v[2],
+            v[3],
+            v[4],
+            v[5]
+        ),
+        _ => String::new(),
+    };
+    let text = if operands.is_empty() {
+        mnemonic.to_string()
+    } else {
+        format!("{mnemonic} {operands}")
+    };
+    Ok(split_insn(base, bytes, 4, text))
+}
+
+// ---- cr16 (cr16_disas.c) ----
+const CR16_REGS: [&str; 17] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "ra",
+    "sp", "XX",
+];
+const CR16_CONDS: [&str; 15] = [
+    "eq", "ne", "ge", "cs", "cc", "ls", "hi", "gt", "le", "fs", "lo", "fc", "hs", "lt", "uc",
+];
+
+fn cr16_instr4(op: u16) -> Option<&'static str> {
+    Some(match op {
+        0 => "add",
+        1 => "addu",
+        3 => "mul",
+        4 => "ashu",
+        5 => "lsh",
+        6 => "xor",
+        7 => "cmp",
+        8 => "and",
+        9 => "addc",
+        11 | 27 | 59 => "tbit",
+        12 => "mov",
+        13 => "subc",
+        14 => "or",
+        15 => "sub",
+        56 => "lpr",
+        57 => "spr",
+        252 => "loadm",
+        253 => "storm",
+        _ => return None,
+    })
+}
+
+type Cr16 = Option<(String, String, usize)>;
+
+fn cr16_fields(c: u16) -> (u16, u16, u16, u16) {
+    // (opcode_low, dstreg, srcreg, short_imm)
+    ((c >> 9) & 0xf, (c >> 5) & 0xf, (c >> 1) & 0xf, c & 0x1f)
+}
+
+fn cr16_i_r(bytes: &[u8], c: u16) -> Cr16 {
+    if c == 0x0200 {
+        return None;
+    }
+    let (low, dst, _, short) = cr16_fields(c);
+    let tbit = matches!(c >> 9, 27 | 59);
+    let instr = if tbit {
+        cr16_instr4(c >> 9)?.to_string()
+    } else {
+        format!(
+            "{}{}",
+            cr16_instr4(low)?,
+            if (c >> 13) & 1 != 0 { 'w' } else { 'b' }
+        )
+    };
+    let reg = CR16_REGS[dst as usize];
+    if (c & 0x1f) ^ 0x11 == 0 {
+        let (immed, ret) = if c & 1 != 0 {
+            if bytes.len() < 4 {
+                return None;
+            }
+            (u16::from_le_bytes([bytes[2], bytes[3]]), 4)
+        } else {
+            (short, 2)
+        };
+        let operands = if tbit {
+            format!("{reg},$0x{immed:04x}")
+        } else {
+            format!("$0x{immed:04x}, {reg}")
+        };
+        Some((instr, operands, ret))
+    } else {
+        let operands = if tbit {
+            format!("{reg},$0x{short:02x}")
+        } else {
+            format!("$0x{short:02x}, {reg}")
+        };
+        Some((instr, operands, 2))
+    }
+}
+
+fn cr16_r_r(c: u16) -> Cr16 {
+    if c & 1 == 0 {
+        return None;
+    }
+    let (low, dst, src, _) = cr16_fields(c);
+    let instr = if matches!(c >> 9, 27 | 59) {
+        cr16_instr4(c >> 9)?.to_string()
+    } else {
+        format!(
+            "{}{}",
+            cr16_instr4(low)?,
+            if (c >> 13) & 1 != 0 { 'w' } else { 'b' }
+        )
+    };
+    Some((
+        instr,
+        format!("{}, {}", CR16_REGS[src as usize], CR16_REGS[dst as usize]),
+        2,
+    ))
+}
+
+fn cr16_ld_st(bytes: &[u8], c: u16) -> Cr16 {
+    let (_, dst, src, _) = cr16_fields(c);
+    let instr = format!(
+        "{}{}",
+        ["stor", "stor", "load", "stor"][(c >> 14) as usize],
+        if (c >> 13) & 1 != 0 { 'w' } else { 'b' }
+    );
+    let disp16 = |bytes: &[u8]| -> Option<u16> {
+        if bytes.len() < 4 {
+            None
+        } else {
+            Some(u16::from_le_bytes([bytes[2], bytes[3]]))
+        }
+    };
+    let opcode159 = (c & 1) | ((c >> 8) & 0xfe);
+    match opcode159 & !0x20 {
+        0x04 => {
+            if c & 0xc0 != 0xc0 {
+                // fall through to the next form
+            } else {
+                let d = disp16(bytes)? as u32;
+                let disp32 = d | (((c & 0x0100) as u32) << 9) | (((c & 0x0020) as u32) << 11);
+                return Some((instr, format!("$0x{src:02x}, 0x{disp32:08x}"), 4));
+            }
+        }
+        0x05 => {
+            let d = disp16(bytes)?;
+            let reg = CR16_REGS[(dst & 0x9) as usize];
+            let operands = if d != 0 {
+                format!("$0x{src:02x}, 0x{d:04x}({reg})")
+            } else {
+                format!("$0x{src:02x}, 0({reg})")
+            };
+            return Some((instr, operands, 4));
+        }
+        0x45 if c & 1 != 0 && (c >> 6) & 3 == 3 => {
+            let reg = CR16_REGS[(dst & 0x9) as usize];
+            return Some((instr, format!("$0x{src:02x}, 0({reg})"), 2));
+        }
+        _ => {}
+    }
+    match (c >> 11) & !0x4 {
+        0x12 => {
+            if c & 1 != 0 {
+                let disp32 = disp16(bytes)? as u32 | (((c >> 9) & 3) as u32) << 16;
+                return Some((
+                    instr,
+                    format!(
+                        "0x{disp32:08x}({}), {}",
+                        CR16_REGS[src as usize], CR16_REGS[dst as usize]
+                    ),
+                    4,
+                ));
+            }
+        }
+        0x13 => {
+            let disp32 = disp16(bytes)? as u32 | (((c >> 9) & 3) as u32) << 16;
+            let operands = if src == 0xf {
+                format!("0x{disp32:08x}, {}", CR16_REGS[dst as usize])
+            } else {
+                format!(
+                    "0x{disp32:08x}({}, {}), {}",
+                    CR16_REGS[src as usize + 1],
+                    CR16_REGS[src as usize],
+                    CR16_REGS[dst as usize]
+                )
+            };
+            return Some((instr, operands, 4));
+        }
+        0x1b => {
+            let disp32 = disp16(bytes)? as u32 | (((c >> 9) & 3) as u32) << 16;
+            let operands = if src == 0xf {
+                format!("{}, 0x{disp32:08x}", CR16_REGS[dst as usize])
+            } else {
+                // print_longregreg_reg(swap=1) with src/dst exchanged
+                format!(
+                    "{}, 0x{disp32:08x}({}, {})",
+                    CR16_REGS[dst as usize],
+                    CR16_REGS[src as usize + 1],
+                    CR16_REGS[src as usize]
+                )
+            };
+            return Some((instr, operands, 4));
+        }
+        0x1a => {
+            let disp32 = disp16(bytes)? as u32 | (((c >> 9) & 3) as u32) << 16;
+            return Some((
+                instr,
+                format!(
+                    "{}, 0x{disp32:08x}({})",
+                    CR16_REGS[dst as usize], CR16_REGS[src as usize]
+                ),
+                4,
+            ));
+        }
+        _ => {}
+    }
+    let disp = (c & 1) | ((c >> 8) & 0x1e);
+    let operands = match c >> 14 {
+        3 => format!(
+            "{}, 0x{disp:04x}({})",
+            CR16_REGS[dst as usize], CR16_REGS[src as usize]
+        ),
+        2 => format!(
+            "0x{disp:04x}({}), {}",
+            CR16_REGS[src as usize], CR16_REGS[dst as usize]
+        ),
+        _ => return None,
+    };
+    Some((instr, operands, 2))
+}
+
+fn cr16_slpr(c: u16) -> Cr16 {
+    let (_, dst, src, _) = cr16_fields(c);
+    let preg = match dst {
+        1 => "psr",
+        3 => "intbaseh",
+        4 => "intbasel",
+        5 => "cfg",
+        7 => "dsr",
+        9 => "dcr",
+        11 => "isp",
+        13 => "carl",
+        14 => "carh",
+        _ => return None,
+    };
+    let instr = cr16_instr4(c >> 9).unwrap_or("").to_string();
+    let operands = match c >> 9 {
+        56 => format!("{}, {preg}", CR16_REGS[src as usize]),
+        57 => format!("{preg}, {}", CR16_REGS[src as usize]),
+        _ => String::new(),
+    };
+    Some((instr, operands, 2))
+}
+
+fn cr16_push_pop(c: u16) -> Cr16 {
+    if c & 1 != 0 {
+        return None;
+    }
+    let instr = match c >> 7 {
+        0xd8 => "push",
+        0xd9 => "pop",
+        0xda | 0xdb => "popret",
+        _ => "",
+    };
+    Some((
+        instr.to_string(),
+        format!(
+            "$0x{:x}, {}",
+            ((c >> 5) & 3) + 1,
+            CR16_REGS[((c >> 1) & 0xf) as usize]
+        ),
+        2,
+    ))
+}
+
+fn cr16_jmp(c: u16) -> Cr16 {
+    let (_, dst, src, _) = cr16_fields(c);
+    match c >> 9 {
+        0x2a => {
+            let instr = if dst == 0xe {
+                "jump".to_string()
+            } else {
+                format!("j{}", CR16_CONDS.get(dst as usize)?)
+            };
+            Some((instr, CR16_REGS[src as usize].to_string(), 2))
+        }
+        0x3a => {
+            if c & 1 == 0 {
+                return None;
+            }
+            Some((
+                "jal".to_string(),
+                format!("{}, {}", CR16_REGS[dst as usize], CR16_REGS[src as usize]),
+                2,
+            ))
+        }
+        0x0b => {
+            if c & 1 == 0 {
+                Some((
+                    "jal".to_string(),
+                    format!(
+                        "({}, {}), ({}, {})",
+                        CR16_REGS[dst as usize + 1],
+                        CR16_REGS[dst as usize],
+                        CR16_REGS[src as usize + 1],
+                        CR16_REGS[src as usize]
+                    ),
+                    2,
+                ))
+            } else if dst != 0xe {
+                Some((
+                    format!("j{}", CR16_CONDS.get(dst as usize)?),
+                    format!(
+                        "({}, {})",
+                        CR16_REGS[src as usize + 1],
+                        CR16_REGS[src as usize]
+                    ),
+                    2,
+                ))
+            } else {
+                Some((
+                    "jump".to_string(),
+                    format!(
+                        "({}, {})",
+                        CR16_REGS[src as usize + 1],
+                        CR16_REGS[src as usize]
+                    ),
+                    2,
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cr16_bcond_br(bytes: &[u8], c: u16) -> Cr16 {
+    if c & 1 != 0 {
+        return None;
+    }
+    let (low, dst, _, _) = cr16_fields(c);
+    if c >> 14 == 0 && low != 0xa {
+        return None;
+    }
+    if dst == 0xe {
+        if (c >> 1) & 7 == 7 {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let disp = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+            let disp32 = disp | (((c >> 4) & 1) as u32) << 16;
+            Some(("br".to_string(), format!("0x{disp32:08x}"), 4))
+        } else if (c >> 13) & 1 != 0 {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let disp = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+            let mut disp32 = disp | (((c >> 1) & 7) as u32) << 17 | (((c >> 4) & 1) as u32) << 16;
+            if disp32 & 0x80000 != 0 {
+                disp32 |= 0xfff0_0000;
+            }
+            Some(("br".to_string(), format!("0x{disp32:08x}"), 4))
+        } else {
+            let mut disp = (c & 0x1f) | ((c >> 4) & 0x1e0);
+            if disp & 0x0100 != 0 {
+                disp |= 0xfe00;
+            }
+            Some(("br".to_string(), format!("0x{disp:04x}"), 2))
+        }
+    } else {
+        let cond = CR16_CONDS.get(dst as usize)?;
+        let (disp32, ret) = if c >> 8 == 0x0a {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let disp = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+            let mut d = disp | (((c >> 4) & 1) as u32) << 16;
+            if d & 0x80000 != 0 {
+                d |= 0xfff0_0000;
+            }
+            (d, 4)
+        } else {
+            let mut disp = (c & 0x1f) | ((c >> 4) & 0x1e0);
+            if disp & 0x0100 != 0 {
+                disp |= 0xfe00;
+            }
+            (disp as u32, 2)
+        };
+        Some((format!("b{cond}"), format!("0x{disp32:04x}"), ret))
+    }
+}
+
+fn cr16_bcond01i(c: u16) -> Cr16 {
+    if c & 1 == 0 || c >> 14 != 0 {
+        return None;
+    }
+    let name = ["beq0", "beq1", "bne0", "bne1"][((c >> 6) & 3) as usize];
+    let (_, dst, _, _) = cr16_fields(c);
+    Some((
+        format!("{name}{}", if (c >> 13) & 1 != 0 { 'w' } else { 'b' }),
+        format!("{}, 0x{:x}", CR16_REGS[dst as usize], (c >> 1) & 0xf),
+        2,
+    ))
+}
+
+fn cr16_misc(c: u16) -> Cr16 {
+    let (instr, operands) = match c {
+        0x79fe => ("retx", String::new()),
+        0x7dde => ("di", String::new()),
+        0x7dfe => ("ei", String::new()),
+        0x0200 => ("nop", String::new()),
+        0x7ffe => ("wait", String::new()),
+        0x7fd6 => ("eiwait", String::new()),
+        _ if c >> 5 == 0x3df => ("excp", format!("0x{:x}", (c >> 1) & 0xf)),
+        _ => return None,
+    };
+    Some((instr.to_string(), operands, 2))
+}
+
+fn cr16_bal(bytes: &[u8], c: u16) -> Cr16 {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let disp16 = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let (_, dst, _, _) = cr16_fields(c);
+    match c >> 9 {
+        0x1a => Some((
+            "bal".to_string(),
+            format!("{}, 0x{disp16:x}", CR16_REGS[dst as usize]),
+            4,
+        )),
+        0x3b => {
+            let disp32 = disp16 as u32 | (((c >> 1) & 0xf) as u32) << 16;
+            Some((
+                "bal".to_string(),
+                format!(
+                    "({}, {}), 0x{disp32:08x}",
+                    CR16_REGS[dst as usize + 1],
+                    CR16_REGS[dst as usize]
+                ),
+                4,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn cr16_loadm_storm(c: u16) -> Cr16 {
+    if c & 0x1f != 4 {
+        return None;
+    }
+    Some((
+        cr16_instr4(c >> 7)?.to_string(),
+        format!("$0x{:x}", ((c >> 5) & 3) + 1),
+        2,
+    ))
+}
+
+fn cr16_movz(c: u16) -> Cr16 {
+    if c & 1 != 0 {
+        return None;
+    }
+    let instr = match c >> 9 {
+        0x34 => "movxb",
+        0x35 => "movzb",
+        _ => return None,
+    };
+    let (_, dst, src, _) = cr16_fields(c);
+    Some((
+        instr.to_string(),
+        format!("{}, {}", CR16_REGS[src as usize], CR16_REGS[dst as usize]),
+        2,
+    ))
+}
+
+fn cr16_movd(bytes: &[u8], c: u16) -> Cr16 {
+    if bytes.len() < 4 || c & 1 != 0 {
+        return None;
+    }
+    let imm = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+    let imm32 = imm
+        | (((c >> 4) & 1) as u32) << 16
+        | (((c >> 9) & 1) as u32) << 20
+        | (((c >> 1) & 7) as u32) << 17;
+    let dst = ((c >> 5) & 0xf) as usize;
+    Some((
+        "movd".to_string(),
+        format!(
+            "$0x{imm32:08x}, ({}, {})",
+            CR16_REGS[dst + 1],
+            CR16_REGS[dst]
+        ),
+        4,
+    ))
+}
+
+fn cr16_muls(c: u16) -> Cr16 {
+    let (_, dst, src, _) = cr16_fields(c);
+    let pair = format!(
+        "{}, ({}, {})",
+        CR16_REGS[src as usize],
+        CR16_REGS[dst as usize + 1],
+        CR16_REGS[dst as usize]
+    );
+    match c >> 9 {
+        0x30 => Some((
+            "mulsb".to_string(),
+            format!("{}, {}", CR16_REGS[src as usize], CR16_REGS[dst as usize]),
+            2,
+        )),
+        0x31 => Some(("mulsw".to_string(), pair, 2)),
+        0x3f => {
+            if c & 0x000c != 0 {
+                return None;
+            }
+            Some(("muluw".to_string(), pair, 2))
+        }
+        _ => Some((String::new(), String::new(), 2)),
+    }
+}
+
+fn cr16_scond(c: u16) -> Cr16 {
+    if c & 1 != 0 {
+        return None;
+    }
+    let (_, dst, src, _) = cr16_fields(c);
+    Some((
+        format!("s{}", CR16_CONDS.get(dst as usize)?),
+        CR16_REGS[src as usize].to_string(),
+        2,
+    ))
+}
+
+fn cr16_biti(bytes: &[u8], c: u16) -> Cr16 {
+    if ((c >> 6) & 3) == 3 {
+        return None;
+    }
+    let (_, reg, position, _) = cr16_fields(c);
+    if reg & 6 == 0 {
+        return None;
+    }
+    let instr = format!(
+        "{}{}",
+        ["cbit", "sbit", "tbit"][((c >> 6) & 3) as usize],
+        if (c >> 13) & 1 != 0 { 'w' } else { 'b' }
+    );
+    match ((c >> 13) & 2) | (c & 1) {
+        0 => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let disp16 = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+            let abs18 = disp16 | (((reg & 1) as u32) << 16) | (((reg >> 3) as u32) << 17);
+            Some((instr, format!("$0x{position:02x}, 0x{abs18:08x}"), 4))
+        }
+        1 => {
+            if bytes.len() < 4 {
+                return None;
+            }
+            let disp16 = u16::from_le_bytes([bytes[2], bytes[3]]);
+            Some((
+                instr,
+                format!(
+                    "$0x{position:02x}, 0x{disp16:04x}({})",
+                    CR16_REGS[(reg & 0x9) as usize]
+                ),
+                4,
+            ))
+        }
+        3 => Some((
+            instr,
+            format!("$0x{position:02x}, 0({})", CR16_REGS[(reg & 0x9) as usize]),
+            2,
+        )),
+        _ => None,
+    }
+}
+
+fn decode_cr16(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let c = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let (low, _, _, _) = cr16_fields(c);
+    let mut ret: Cr16 = None;
+    match low {
+        12 | 0 | 1 | 9 | 3 | 15 | 13 | 7 | 8 | 14 | 6 | 4 | 5 => {
+            ret = match c >> 14 {
+                0 => cr16_i_r(bytes, c),
+                1 => cr16_r_r(c),
+                _ => None,
+            };
+            if ret.is_none() && low == 7 {
+                ret = cr16_scond(c);
+            }
+        }
+        10 => ret = cr16_bcond01i(c),
+        2 => ret = cr16_biti(bytes, c),
+        _ => {}
+    }
+    if ret.is_none() && matches!(c >> 13, 0 | 2) {
+        ret = cr16_bcond_br(bytes, c);
+    }
+    if ret.is_none() {
+        ret = match c >> 9 {
+            56 | 57 => cr16_slpr(c),
+            59 => cr16_r_r(c).or_else(|| cr16_bal(bytes, c)),
+            27 => cr16_i_r(bytes, c),
+            26 => cr16_bal(bytes, c),
+            42 | 58 | 11 => cr16_jmp(c).or_else(|| cr16_bcond_br(bytes, c)),
+            52 | 53 => cr16_movz(c),
+            48 | 49 | 63 => cr16_muls(c),
+            _ => None,
+        };
+    }
+    if ret.is_none() {
+        ret = match c >> 7 {
+            0xd8..=0xdb => cr16_push_pop(c),
+            0xfc | 0xfd => cr16_loadm_storm(c),
+            _ => None,
+        };
+    }
+    if ret.is_none() && c >> 10 == 0x19 {
+        ret = cr16_movd(bytes, c);
+    }
+    if ret.is_none() {
+        ret = cr16_misc(c);
+    }
+    if ret.is_none() {
+        ret = cr16_ld_st(bytes, c);
+    }
+    Ok(match ret {
+        Some((instr, operands, size)) => {
+            let text = if operands.is_empty() {
+                instr
+            } else {
+                format!("{instr} {operands}")
+            };
+            split_insn(base, bytes, size, text)
+        }
+        None => invalid_insn(base, bytes, 1),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10865,6 +12202,45 @@ mod tests {
                 5,
             ),
             (Arch::Pickle, b"Sx.", "invalid", 3),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn ebc_amd29k_cr16_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Ebc, &[0x00, 0x00], "break 0", 2),
+            (Arch::Ebc, &[0x00], "break 0", 1),
+            (Arch::Ebc, &[0xff, 0x00], "invalid", 1),
+            (Arch::Ebc, &[0xf7, 0x00], "movibq r0, 0", 2),
+            (
+                Arch::Ebc,
+                &[0x68, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                "movqq r0(-16777215, -15), r0",
+                10,
+            ),
+            (Arch::Amd29k, &[0x70, 0x40, 0x01, 0x01], "nop", 4),
+            (
+                Arch::Amd29k,
+                &[0x14, 0x01, 0x02, 0x03],
+                "add gr1 gr2 gr3",
+                4,
+            ),
+            (Arch::Amd29k, &[0xff, 0xff, 0xff, 0xff], "invalid", 4),
+            (Arch::Amd29k, &[0x00, 0x00], "invalid", 1),
+            (Arch::Cr16, &[0x00, 0x00], "addb $0x00, r0", 2),
+            (Arch::Cr16, &[0x00, 0x02], "nop", 2),
+            (
+                Arch::Cr16,
+                &[0xff, 0xff, 0xff, 0xff],
+                "storw sp, 0x0003ffff",
+                4,
+            ),
+            (Arch::Cr16, &[0xff], "invalid", 1),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

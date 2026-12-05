@@ -77,7 +77,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] 6502_cs
 - [ ] 8051
 - [ ] alpha
-- [ ] amd29k
+- [x] amd29k (round 38; 207-entry table, default cpu 29000, gr/lr regs; diff_probe.py 154492/154492 with ebc/cr16)
 - [ ] any_as
 - [ ] any_vasm
 - [ ] arc
@@ -89,13 +89,13 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] chip8
 - [x] cil (round 37; table decoder incl. 0xfe extended ops, switch, ill/truncated forms; diff_probe.py 22983/22983 with dis/pickle)
 - [x] cosmac
-- [ ] cr16
+- [x] cr16 (round 38; full cr16_disas.c port incl. ld/st, biti, bcond/br forms; diff_probe.py 154492/154492, every 16-bit word)
 - [ ] cris
 - [ ] dalvik
 - [ ] dalvik_ns
 - [x] dis (round 37; Inferno Dis VM operand encoding incl. ut8 truncation quirks; diff_probe.py 22983/22983 with cil/pickle)
 - [x] e0c62
-- [ ] ebc
+- [x] ebc (round 38; ebc_disas.c port incl. inverted index sign, movqq/movrel quirks, zero-padded truncated tails; diff_probe.py 154492/154492)
 - [x] evm
 - [x] fslsp
 - [x] gb

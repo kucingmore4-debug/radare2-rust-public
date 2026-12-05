@@ -61,6 +61,9 @@ pub enum Arch {
     Dis,
     Cil,
     Pickle,
+    Ebc,
+    Amd29k,
+    Cr16,
 }
 
 impl Arch {
@@ -126,6 +129,9 @@ impl Arch {
             Arch::Dis => "dis",
             Arch::Cil => "cil",
             Arch::Pickle => "pickle",
+            Arch::Ebc => "ebc",
+            Arch::Amd29k => "amd29k",
+            Arch::Cr16 => "cr16",
         }
     }
 
@@ -196,6 +202,9 @@ impl Arch {
             "dis" => Arch::Dis,
             "cil" => Arch::Cil,
             "pickle" => Arch::Pickle,
+            "ebc" => Arch::Ebc,
+            "amd29k" => Arch::Amd29k,
+            "cr16" => Arch::Cr16,
             _ => return None,
         })
     }
@@ -212,7 +221,8 @@ impl Arch {
             | Arch::E0c62
             | Arch::Xap
             | Arch::Pdp11
-            | Arch::Msp430 => 16,
+            | Arch::Msp430
+            | Arch::Cr16 => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -247,7 +257,9 @@ impl Arch {
             | Arch::V810
             | Arch::Nios2
             | Arch::Dis
-            | Arch::Cil => 32,
+            | Arch::Cil
+            | Arch::Ebc
+            | Arch::Amd29k => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -330,6 +342,9 @@ impl Arch {
                 | Arch::Dis
                 | Arch::Cil
                 | Arch::Pickle
+                | Arch::Ebc
+                | Arch::Amd29k
+                | Arch::Cr16
         )
     }
 
@@ -373,6 +388,9 @@ impl Arch {
                 | Arch::Dis
                 | Arch::Cil
                 | Arch::Pickle
+                | Arch::Ebc
+                | Arch::Amd29k
+                | Arch::Cr16
         )
     }
 
@@ -434,6 +452,9 @@ impl Arch {
             Arch::Dis,
             Arch::Cil,
             Arch::Pickle,
+            Arch::Ebc,
+            Arch::Amd29k,
+            Arch::Cr16,
         ]
     }
 }

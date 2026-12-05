@@ -1225,3 +1225,16 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `truncated` suffix, i32 size wrap for huge counts, and
   window-wide `invalid` from the -1-returning string/long/
   float handlers) rather than "fixing" them.
+
+## Round 38 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 37, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- ebc/amd29k/cr16 arch ports preserve reference behavior (ebc
+  inverted index sign print, movqq index overwrite, movrel
+  immediate at bytes+2, zero-padded truncated tails; amd29k
+  default cpu 29000 table order, mnemonic-only operand
+  patterns, 4-byte unknown-word `invalid`; cr16 fallthrough
+  decode order, `XX` pair-overflow register, one-byte
+  `invalid`) rather than "fixing" them.
