@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-277 / 558 done.
+283 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 52 / 90 done
+- Architectures: 58 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -110,7 +110,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] lh5801
 - [x] lm32
 - [ ] loongarch
-- [ ] lua
+- [x] lua (round 39; default cpu 5.3 table decoder incl. extraarg pairs, truncated/invalid sizes; diff_probe.py 26709/26709 with ptx/s1c88)
 - [x] m680x_cs
 - [x] m68k_cs
 - [ ] m68k_gnu
@@ -131,12 +131,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] ppc_cs
 - [ ] ppc_nz
 - [x] propeller (round 31; propeller_disas.c port incl. clkset/(null)/subx bugs and con-0 nop; diff_probe.py 64/64)
-- [ ] ptx
+- [x] ptx (round 39; sass table, default cpu sm_86 so sm_90/sm_110 forms invalid, 16-byte size; diff_probe.py 26709/26709)
 - [ ] pyc
 - [x] riscv
 - [x] riscv_cs
 - [ ] rsp
-- [ ] s1c88
+- [x] s1c88 (round 39; three 256-entry tables incl. ce/cf prefixes, banked relative targets; diff_probe.py 26709/26709)
 - [x] s390
 - [ ] s390_gnu
 - [ ] sbpf_cs

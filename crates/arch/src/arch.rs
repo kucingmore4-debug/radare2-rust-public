@@ -64,6 +64,9 @@ pub enum Arch {
     Ebc,
     Amd29k,
     Cr16,
+    Ptx,
+    Lua,
+    S1c88,
 }
 
 impl Arch {
@@ -132,6 +135,9 @@ impl Arch {
             Arch::Ebc => "ebc",
             Arch::Amd29k => "amd29k",
             Arch::Cr16 => "cr16",
+            Arch::Ptx => "ptx",
+            Arch::Lua => "lua",
+            Arch::S1c88 => "s1c88",
         }
     }
 
@@ -205,6 +211,9 @@ impl Arch {
             "ebc" => Arch::Ebc,
             "amd29k" => Arch::Amd29k,
             "cr16" => Arch::Cr16,
+            "ptx" => Arch::Ptx,
+            "lua" => Arch::Lua,
+            "s1c88" => Arch::S1c88,
             _ => return None,
         })
     }
@@ -212,7 +221,7 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx | Arch::I4004 => 4,
-            Arch::Cosmac | Arch::Snes | Arch::Lh5801 | Arch::Pickle => 8,
+            Arch::Cosmac | Arch::Snes | Arch::Lh5801 | Arch::Pickle | Arch::S1c88 => 8,
             Arch::I8080
             | Arch::Gb
             | Arch::Z80
@@ -259,7 +268,8 @@ impl Arch {
             | Arch::Dis
             | Arch::Cil
             | Arch::Ebc
-            | Arch::Amd29k => 32,
+            | Arch::Amd29k
+            | Arch::Lua => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -267,7 +277,8 @@ impl Arch {
             | Arch::Mips64
             | Arch::Sparc64
             | Arch::S390
-            | Arch::PowerPc64 => 64,
+            | Arch::PowerPc64
+            | Arch::Ptx => 64,
         }
     }
 
@@ -345,6 +356,9 @@ impl Arch {
                 | Arch::Ebc
                 | Arch::Amd29k
                 | Arch::Cr16
+                | Arch::Ptx
+                | Arch::Lua
+                | Arch::S1c88
         )
     }
 
@@ -391,6 +405,9 @@ impl Arch {
                 | Arch::Ebc
                 | Arch::Amd29k
                 | Arch::Cr16
+                | Arch::Ptx
+                | Arch::Lua
+                | Arch::S1c88
         )
     }
 
@@ -455,6 +472,9 @@ impl Arch {
             Arch::Ebc,
             Arch::Amd29k,
             Arch::Cr16,
+            Arch::Ptx,
+            Arch::Lua,
+            Arch::S1c88,
         ]
     }
 }

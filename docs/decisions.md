@@ -1238,3 +1238,19 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   patterns, 4-byte unknown-word `invalid`; cr16 fallthrough
   decode order, `XX` pair-overflow register, one-byte
   `invalid`) rather than "fixing" them.
+
+## Round 39 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 38, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- The stale round-38 parity summary header (277/558, arch
+  52/90) was corrected; true counts are now 283/558, arch
+  58/90 (raw checked 284 incl. the r2ghidra trap line).
+- ptx/lua/s1c88 arch ports preserve reference behavior (ptx
+  default cpu sm_86 so sm_90/sm_110 forms are size-16
+  `invalid`, one-byte `invalid` below 16 bytes; lua default
+  cpu 5.3, extraarg pairs at size 8, one-byte
+  `truncated`/`invalid`; s1c88 printf-format names, banked
+  relative targets, one-byte `invalid` for truncated/illegal)
+  rather than "fixing" them.

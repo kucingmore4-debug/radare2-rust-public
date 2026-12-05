@@ -83,6 +83,9 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("ebc", _) => Arch::Ebc,
         ("amd29k", _) => Arch::Amd29k,
         ("cr16", _) => Arch::Cr16,
+        ("ptx", _) => Arch::Ptx,
+        ("lua", _) => Arch::Lua,
+        ("s1c88", _) => Arch::S1c88,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,
