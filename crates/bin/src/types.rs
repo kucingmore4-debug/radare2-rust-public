@@ -77,6 +77,9 @@ pub enum BinFormat {
     Null,
     Mdmp,
     Xtac,
+    Mdt,
+    Pdb,
+    Symbols,
 }
 
 impl BinFormat {
@@ -155,6 +158,9 @@ impl BinFormat {
             BinFormat::Null => "null",
             BinFormat::Mdmp => "mdmp",
             BinFormat::Xtac => "xtac",
+            BinFormat::Mdt => "mdt",
+            BinFormat::Pdb => "pdb",
+            BinFormat::Symbols => "symbols",
         }
     }
 

@@ -2536,6 +2536,53 @@ fn v2p(sections: &[Section], vaddr: u64) -> Option<u64> {
 /// get no entry at all: UF2, SFC, SMS, DMP64, ZIMG and WAD.
 /// Parsers that know more (ELF, NE, FIRM, NDS, DOL, ...) fill
 /// `entries` themselves and are left alone.
+/// Rename duplicate section names in place, mirroring the
+/// reference's `r_bin_filter_sections_vec` (`libr/bin/bfilter.c`)
+/// over the plugin's combined sections vector (segments first,
+/// then sections): the first occurrence of a name keeps it; a
+/// later occurrence at a different vaddr is renamed
+/// `name_{count-1}` (2nd -> `_1`); a later occurrence at an
+/// already-seen vaddr keeps the name. A name with a non-printable
+/// byte becomes `_<vaddr>` (plus the same suffix on repeats); the
+/// reference's hash fallback for vaddr 0 / `UT64_MAX` is not
+/// reproduced — such a name is kept as-is.
+pub(crate) fn dedupe_section_names(sections: &mut [Section]) {
+    use std::collections::{HashMap, HashSet};
+    struct State {
+        count: u64,
+        vaddrs: HashSet<u64>,
+    }
+    let mut db: HashMap<String, State> = HashMap::new();
+    for sec in sections.iter_mut() {
+        let printable = sec.name.bytes().all(|b| (0x20..0x7f).contains(&b));
+        match db.get_mut(&sec.name) {
+            None => {
+                let mut vaddrs = HashSet::new();
+                vaddrs.insert(sec.vaddr);
+                db.insert(sec.name.clone(), State { count: 1, vaddrs });
+                if !printable && sec.vaddr != 0 && sec.vaddr != u64::MAX {
+                    sec.name = format!("_{}", sec.vaddr);
+                }
+            }
+            Some(state) => {
+                state.count += 1;
+                if state.vaddrs.contains(&sec.vaddr) {
+                    continue;
+                }
+                state.vaddrs.insert(sec.vaddr);
+                let suffix = state.count - 1;
+                sec.name = if printable {
+                    format!("{}_{}", sec.name, suffix)
+                } else if sec.vaddr != 0 && sec.vaddr != u64::MAX {
+                    format!("_{}_{}", sec.vaddr, suffix)
+                } else {
+                    sec.name.clone()
+                };
+            }
+        }
+    }
+}
+
 fn fill_entries(bin: &mut BinFile) {
     if !bin.entries.is_empty() {
         return;
@@ -2614,6 +2661,12 @@ fn fill_entries(bin: &mut BinFile) {
             // XTAC has no entries callback in the reference.
             | BinFormat::Mdmp
             | BinFormat::Xtac
+            // MDT entries are explicit (the one init entry from the
+            // header e_entry); PDB and symbols have no entries
+            // callback in the reference at all.
+            | BinFormat::Mdt
+            | BinFormat::Pdb
+            | BinFormat::Symbols
     ) {
         return;
     }
@@ -2734,6 +2787,23 @@ fn parse_all_depth(
     if data.len() > 56
         && data.starts_with(b"XTAC")
         && let Some(f) = crate::xtac::parse_xtac(data, extract)
+    {
+        return Ok(vec![f]);
+    }
+    // Microsoft Program Database: MSF 7.00 signature; a magic
+    // match that fails to load falls through, as in the reference
+    // plugin check/load split.
+    if data.len() >= 32
+        && data.starts_with(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0")
+        && let Some(f) = crate::pdb::parse_pdb(data)
+    {
+        return Ok(vec![f]);
+    }
+    // Apple dyld symbols file: magic 02 ff 01 ff; a magic match
+    // that fails to load falls through.
+    if data.len() >= 4
+        && data.starts_with(b"\x02\xff\x01\xff")
+        && let Some(f) = crate::symbols::parse_symbols(data)
     {
         return Ok(vec![f]);
     }
@@ -3013,6 +3083,14 @@ fn parse_all_depth(
         return Ok(vec![f]);
     }
     if let Some(f) = from_fs(data) {
+        return Ok(vec![f]);
+    }
+    // Qualcomm MDT firmware: the header is a valid ELF, so this
+    // must be checked before goblin parses it as plain ELF. The
+    // filename (when known) names the `<base>.bNN` parts.
+    if crate::mdt::mdt_check(data)
+        && let Some(f) = crate::mdt::parse_mdt(data, filename)
+    {
         return Ok(vec![f]);
     }
     // goblin can panic on hostile input; turn that into an error.
@@ -21173,5 +21251,129 @@ mod tests {
             let _ = parse(&prelink[..cut]);
         }
         assert!(parse(b"hello world, not a binary").is_err());
+    }
+
+    #[test]
+    fn round60_mdt_pdb_symbols() {
+        let base =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/parity60");
+        let load = |rel: &str| parse(&std::fs::read(base.join(rel)).unwrap()).unwrap();
+        let load_named =
+            |rel: &str| parse_light_named(&std::fs::read(base.join(rel)).unwrap(), rel).unwrap();
+
+        // MDT: ELF32/ARM header, two PT_LOAD parts with p_filesz 0.
+        // The format is source-verified (the installed reference
+        // does not register the mdt plugin); part names come from
+        // the filename, so parse with the name.
+        let f = load_named("game.mdt");
+        let info = f.info.as_ref().unwrap();
+        assert_eq!(info.format, BinFormat::Mdt);
+        assert_eq!((info.arch, info.bits), (Arch::Arm, 32));
+        assert_eq!(info.entry, 0x1100);
+        let secs: Vec<_> = f
+            .sections
+            .iter()
+            .map(|s| (s.name.as_str(), s.paddr, s.size, s.vaddr, s.vsize))
+            .collect();
+        assert_eq!(
+            secs,
+            [
+                ("game.b00", 0x1000, 0, 0x1000, 0x1000),
+                ("game.b01", 0x2000, 0, 0x2000, 0x2000),
+            ]
+        );
+        assert!(f.sections.iter().all(|s| s.is_segment));
+        // The single entry is init, e_entry mapped through the
+        // containing PT_LOAD; no program entry is synthesized.
+        assert_eq!(f.entries.len(), 1);
+        assert_eq!(f.entries[0].kind, EntryKind::Init);
+        assert_eq!((f.entries[0].paddr, f.entries[0].vaddr), (0x100, 0x1100));
+        assert!(f.symbols.is_empty());
+        // Without a filename the parts are named firmware.bNN.
+        let raw = std::fs::read(base.join("game.mdt")).unwrap();
+        let f = parse(&raw).unwrap();
+        assert_eq!(f.sections[0].name, "firmware.b00");
+        // No layout flag: not an MDT (falls through to plain ELF).
+        let mut bad = raw.clone();
+        bad[52 + 24..52 + 28].copy_from_slice(&5u32.to_le_bytes());
+        assert_ne!(
+            parse(&bad).ok().and_then(|b| b.format()),
+            Some(BinFormat::Mdt)
+        );
+
+        // PDB: MSF7 with GSYM globals; the reference's own parser
+        // output (print_gvars) is the expected symbol list — live
+        // `rabin2 -s` shows none due to the upstream
+        // SStreamParseFunc layout bug in bin_pdb.c.
+        let f = load("game.pdb");
+        let info = f.info.as_ref().unwrap();
+        assert_eq!(info.format, BinFormat::Pdb);
+        assert_eq!((info.arch, info.bits), (Arch::X86, 64));
+        assert!(f.sections.is_empty() && f.entries.is_empty());
+        let syms: Vec<_> = f
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.addr, s.kind, s.bind))
+            .collect();
+        assert_eq!(
+            syms,
+            [
+                ("TestFunc", 0x1100, SymbolKind::Func, SymbolBind::Global),
+                ("gVar", 0x1200, SymbolKind::Object, SymbolBind::Global),
+            ]
+        );
+        // OMAP fixture: addresses remapped, mangled name demangled.
+        let f = load("game_omap.pdb");
+        let syms: Vec<_> = f
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.addr, s.kind))
+            .collect();
+        assert_eq!(
+            syms,
+            [
+                ("TestFunc", 0x2100, SymbolKind::Func),
+                ("gVar", 0x2200, SymbolKind::Object),
+                ("void __cdecl TestFunc(void)", 0x2400, SymbolKind::Func),
+            ]
+        );
+        // A bare signature is not a PDB.
+        assert_ne!(
+            parse(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0")
+                .ok()
+                .and_then(|b| b.format()),
+            Some(BinFormat::Pdb)
+        );
+
+        // Symbols file: arm64 cputype, one __TEXT segment/section
+        // (the section is renamed __TEXT_1 by the duplicate-name
+        // filter, like the reference), two symbols.
+        let f = load("game.symbols");
+        let info = f.info.as_ref().unwrap();
+        assert_eq!(info.format, BinFormat::Symbols);
+        assert_eq!((info.arch, info.bits), (Arch::Arm, 64));
+        assert_eq!(f.segments.len(), 1);
+        assert_eq!(f.segments[0].name, "__TEXT");
+        assert_eq!(f.sections.len(), 1);
+        assert_eq!(f.sections[0].name, "__TEXT_1");
+        assert_eq!((f.sections[0].paddr, f.sections[0].vaddr), (0x2000, 0x2000));
+        assert!(f.entries.is_empty());
+        let syms: Vec<_> = f
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.addr, s.size, s.kind, s.bind))
+            .collect();
+        assert_eq!(
+            syms,
+            [
+                ("_myFunc", 0x1100, 64, SymbolKind::Func, SymbolBind::Unknown),
+                ("helper", 0x1200, 32, SymbolKind::Func, SymbolBind::Unknown),
+            ]
+        );
+        // Magic alone is not a symbols file.
+        assert_ne!(
+            parse(b"\x02\xff\x01\xff").ok().and_then(|b| b.format()),
+            Some(BinFormat::Symbols)
+        );
     }
 }

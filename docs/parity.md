@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-338 / 558 done.
+341 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 92 / 95 done (includes 9 demanglers and 11 writers/extractors)
+- Binary formats: 95 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 14 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -203,7 +203,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] mbn
 - [x] mclf (round 19; LE + BE fixtures; diff vs reference rabin2 -I/-S/-s/-i/-e/-z: sections, 4/3 symbols, 100 imports, Thumb-cleared entry)
 - [x] mdmp (round 59; header/stream parsing with the reference load-failure quirks, Memory64-only get_paddr, embedded PE images with PointerToRawData patched to VirtualAddress, sections from memory/module/PE ranges, export+import symbols, one program entry per PE bin with hpaddr = pe_paddr + haddr and baddr unset; TLS callbacks, OS string and mdmp.* sdb keys not carried; diff_probe.py 53/53 with demangle_swift/xtac)
-- [ ] mdt
+- [x] mdt (round 60; ELF header with layout flag in first phdr p_flags, one section per phdr part <base>.bNN, single init entry from e_entry mapped through the containing PT_LOAD; source-verified — installed reference does not register the mdt plugin; sidecar symbols/relocs/header text not carried, no filesystem reads in crates/bin; diff_probe.py 42/42 with pdb/symbols)
 - [x] menuet (round 15)
 - [x] msx
 - [x] mz
@@ -220,7 +220,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] omf (round 20; THEADR/LHEADR + LNAMES/SEGDEF/PUBDEF/LEDATA, 16/32-bit, _start entry; diff_probe.py 20/20 across game.omf/game2.omf)
 - [x] p9
 - [x] pcap (round 51; LE/BE usec/nsec magics, frame/ethernet/IPv4/IPv6/TCP/UDP symbols, truncated record fails load, `i:s/i:sp/i:sa/i:sb/i:n/i:p` stream commands; diff_probe.py 48/48; reference bintype is "v2.4" (rclass), ours "pcap")
-- [ ] pdb
+- [x] pdb (round 60; MSF7 superblock/root directory/stream materialization, info/TPI/DBI streams, GSYM globals, PE section headers, OMAP remap; symbols per symbols_vec with MSVC demangle; live rabin2 -s shows no PDB symbols due to the upstream SStreamParseFunc layout bug in bin_pdb.c — port follows the intended layout and print_gvars; TPI type-record contents not ported, no CLI surface; diff_probe.py 42/42 with mdt/symbols)
 - [x] pdp11 (round 18; a.out 0407, two text sections, entry 0x10; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] pe
 - [x] pe64
@@ -237,7 +237,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] smd
 - [x] sms
 - [x] som
-- [ ] symbols
+- [x] symbols (round 60; Apple dyld symbols file: header/metadata/dragons magic/CoreSymbolication element, segments then sections with duplicate-name filter (__TEXT -> __TEXT_1), lined-then-plain symbols with pa2va; header JSON and line info not carried, size callback UT64_MAX not carried; diff_probe.py 42/42 with mdt/pdb)
 - [x] te
 - [x] tic
 - [x] uf2

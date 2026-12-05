@@ -72,6 +72,9 @@ pub enum FileFormat {
     Null,
     Mdmp,
     Xtac,
+    Mdt,
+    Pdb,
+    Symbols,
     #[default]
     Unknown,
 }
@@ -147,6 +150,9 @@ impl std::fmt::Display for FileFormat {
             FileFormat::Null => "null",
             FileFormat::Mdmp => "mdmp",
             FileFormat::Xtac => "xtac",
+            FileFormat::Mdt => "mdt",
+            FileFormat::Pdb => "pdb",
+            FileFormat::Symbols => "symbols",
             FileFormat::Unknown => "unknown",
         };
         f.write_str(s)
@@ -375,6 +381,9 @@ impl BinInfo {
                 r2bin::BinFormat::Null => FileFormat::Null,
                 r2bin::BinFormat::Mdmp => FileFormat::Mdmp,
                 r2bin::BinFormat::Xtac => FileFormat::Xtac,
+                r2bin::BinFormat::Mdt => FileFormat::Mdt,
+                r2bin::BinFormat::Pdb => FileFormat::Pdb,
+                r2bin::BinFormat::Symbols => FileFormat::Symbols,
             },
             arch: match info.arch {
                 r2bin::Arch::X86 | r2bin::Arch::X86_64 => "x86".into(),
@@ -494,6 +503,11 @@ impl BinInfo {
                 r2bin::BinFormat::Qnx => "any".into(),
                 r2bin::BinFormat::Fs => "any".into(),
                 r2bin::BinFormat::Io => "io".into(),
+                // MDT is Qualcomm firmware (os "qcom"), PDB is
+                // Windows, the symbols file reports "unknown".
+                r2bin::BinFormat::Mdt => "qcom".into(),
+                r2bin::BinFormat::Pdb => "Windows".into(),
+                r2bin::BinFormat::Symbols => "unknown".into(),
                 _ => "darwin".into(),
             },
             entry: info.entry,

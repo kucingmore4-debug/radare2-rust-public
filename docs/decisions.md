@@ -1547,3 +1547,35 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `BinInfo::parse_named`, used by `Core::reload_bin`).
   xtac symbol names wrap to `x86_rva - 1` because the
   reference's unset `baddr` is `UT64_MAX`.
+
+## Round 60 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 56, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Round 60 lands mdt + pdb + symbols (338 -> 341/558),
+  completing all 95 binary formats. Remaining arch
+  (arc/mips_gnu/x86_nz/xtensa) are each large GNU/handmade
+  ports and are the next work. MDT is source-verified: the
+  installed reference build does not register the mdt plugin
+  (`rabin2 -L` lists no `mdt`). MDT sidecar symbols/relocs are
+  not carried (no filesystem reads in `crates/bin`).
+- PDB symbols follow the source intent (`symbols_vec` with the
+  correct struct layout), NOT live reference `rabin2 -s`,
+  which shows no PDB symbols for any file: `bin_pdb.c`
+  defines its own `SStreamParseFunc` without the leading
+  `RBinPdb *pdb` field, so `symbols_vec` reads `type` at
+  offset 24 (the real `stream` pointer) and never matches
+  GSYM. Proven with a C harness against the installed
+  `libr_bin.so` (parser + `print_gvars` finds the globals;
+  `rabin2 -s` finds none). The probe compares PDB symbols
+  against the harness output. A second upstream quirk:
+  `r_list_get_nth` stops at the first NULL-data node, so
+  `types()` returns NULL whenever stream 0 is empty/absent.
+  TPI type-record contents are not ported (no CLI surface).
+- The symbols file port adds the shared
+  `dedupe_section_names` helper in `crates/bin/src/parse.rs`,
+  mirroring `r_bin_filter_sections_vec` over the combined
+  segments-then-sections vector (`__TEXT` -> `__TEXT_1`).
