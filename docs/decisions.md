@@ -1159,3 +1159,14 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   3B_OR_4B length keyed on buf[1]; mcore little-endian word
   despite big-endian plugin, first-mask-wins table, lrw/jsri
   and LOAD/STORE arg printing) rather than "fixing" them.
+
+## Round 33 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 32, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- e0c62/cosmac/xap arch ports preserve reference bugs
+  (e0c62 one-byte invalid advance; cosmac 0x68 escape size
+  fixed at three bytes with zero-padded operands; xap fresh
+  state per decode, empty prefix text, `DC` fallthrough for
+  `INST_U`) rather than "fixing" them.

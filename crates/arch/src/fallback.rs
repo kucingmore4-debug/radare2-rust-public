@@ -26,6 +26,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Fslsp => decode_fslsp(bytes, base),
         Arch::Mcs96 => decode_mcs96(bytes, base),
         Arch::Mcore => decode_mcore(bytes, base),
+        Arch::E0c62 => decode_e0c62(bytes, base),
+        Arch::Cosmac => decode_cosmac(bytes, base),
+        Arch::Xap => decode_xap(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -5676,6 +5679,901 @@ fn decode_mcore(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(split_text(base, bytes, 2, text))
 }
 
+// Round 33: e0c62/cosmac/xap arch decoders, ported from
+// libr/arch/p/{e0c62,cosmac,xap}. E0c62: first table entry whose
+// mask matches the little-endian word wins; words above 0xfff and
+// unmatched words are invalid (one byte, as rasm2 advances).
+// Cosmac: 0x68 escapes to the second table but the size stays
+// three bytes whatever the second opcode's argc, and operand
+// bytes past the buffer read as zero. Xap: state is fresh on
+// every decode in the reference plugin, so prefix/U state never
+// carries over; the prefix form decodes to empty text.
+
+fn decode_e0c62(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let word = (bytes[0] as u16) | ((bytes[1] as u16) << 8);
+    let entry = if word > 0xfff {
+        None
+    } else {
+        E0C62_OP.iter().find(|op| word & op.1 == op.0)
+    };
+    let Some((_, _, name, dst, src)) = entry else {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    };
+    let operand = |spec: Option<&str>| -> String {
+        const RQ: [&str; 4] = ["a", "b", "mx", "my"];
+        let text = spec.unwrap_or("");
+        if text.starts_with('[') {
+            return format!("[0x{:x}]", word & 15);
+        }
+        if text.len() == 1 {
+            match text {
+                "R" => return RQ[((word >> 4) & 3) as usize].to_string(),
+                "r" => return RQ[((word >> 2) & 3) as usize].to_string(),
+                "q" => return RQ[(word & 3) as usize].to_string(),
+                "i" => return format!("0x{:x}", word & 15),
+                "p" => return format!("0x{:x}", word & 31),
+                "s" => return format!("0x{:x}", word & 255),
+                _ => {}
+            }
+        }
+        text.to_string()
+    };
+    let (dst, src) = (operand(*dst), operand(*src));
+    let mut text = name.to_string();
+    if !dst.is_empty() {
+        text.push(' ');
+        text.push_str(&dst);
+    }
+    if !src.is_empty() {
+        text.push_str(", ");
+        text.push_str(&src);
+    }
+    Ok(split_text(base, bytes, 2, text))
+}
+
+fn decode_cosmac(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    get(bytes, 0)?;
+    let (name, argc, size, at) = if bytes[0] == 0x68 {
+        let (name, argc) = COSMAC_OP2[b(1) as usize];
+        (name, argc, 3usize, 1usize)
+    } else {
+        let (name, argc) = COSMAC_OP[bytes[0] as usize];
+        (name, argc, argc as usize + 1, 0usize)
+    };
+    let text = match argc {
+        1 => format!("{name} 0x{:02x}", b(at + 1)),
+        2 => format!("{name} 0x{:02x}{:02x}", b(at + 1), b(at + 2)),
+        _ => name.to_string(),
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+fn decode_xap(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let word = (bytes[0] as u16) | ((bytes.get(1).copied().unwrap_or(0) as u16) << 8);
+    let fixed = match word {
+        0x0000 => Some("nop"),
+        0x0004 => Some("brk"),
+        0x0008 => Some("sleep"),
+        0x000c => Some("sif"),
+        0xff09 => Some("bc"),
+        0xfe09 => Some("brxl"),
+        0x00e2 => Some("rts"),
+        _ => None,
+    };
+    if let Some(name) = fixed {
+        return Ok(split_text(base, bytes, 2, name.to_string()));
+    }
+    let mode = word & 3;
+    let reg_field = (word >> 2) & 3;
+    let opcode = (word >> 4) & 0xf;
+    let operand = (word >> 8) as i32;
+    let (mut ptr, mut idx) = (true, true);
+    let (mut reg, mut imm, mut branch, mut rti) = (false, false, false, false);
+    let mut regn: Option<&str> = None;
+    let op: Option<&str> = match opcode {
+        0 => {
+            if reg_field == 0 && mode == 0 {
+                // Prefix form: empty mnemonic in the reference.
+                return Ok(split_text(base, bytes, 2, String::new()));
+            }
+            let found = match word & 0xf {
+                1 => Some(("st", "FLAGS")),
+                2 => Some(("st", "UX")),
+                3 => Some(("st", "UY")),
+                5 => Some(("ld", "FLAGS")),
+                6 => Some(("ld", "UX")),
+                7 => Some(("ld", "UY")),
+                0xa => Some(("st", "XH")),
+                0xd => Some(("rti", "")),
+                0xe => Some(("ld", "XH")),
+                _ => None,
+            };
+            match found {
+                Some((name, r)) => {
+                    regn = Some(r);
+                    rti = name == "rti";
+                    Some(name)
+                }
+                None => None,
+            }
+        }
+        1 => {
+            reg = true;
+            imm = true;
+            Some("ld")
+        }
+        2 => {
+            reg = true;
+            if mode == 0 {
+                imm = true;
+                Some("print")
+            } else {
+                Some("st")
+            }
+        }
+        3..=8 | 0xb..=0xd => {
+            reg = true;
+            imm = true;
+            Some(match opcode {
+                3 => "add",
+                4 => "addc",
+                5 => "sub",
+                6 => "subc",
+                7 => "nadd",
+                8 => "cmp",
+                0xb => "or",
+                0xc => "and",
+                _ => "xor",
+            })
+        }
+        9 => match reg_field {
+            0 => {
+                imm = true;
+                Some("smult")
+            }
+            1 => {
+                imm = true;
+                Some("sdiv")
+            }
+            2 => {
+                imm = true;
+                Some("tst")
+            }
+            _ => {
+                branch = true;
+                Some("bsr")
+            }
+        },
+        0xa => {
+            imm = true;
+            Some(match reg_field {
+                0 => "asl",
+                1 => "asr",
+                2 => "rol",
+                _ => "ror",
+            })
+        }
+        0xe => {
+            branch = true;
+            Some(match reg_field {
+                0 => "bra",
+                1 => "blt",
+                2 => "bpl",
+                _ => "bmi",
+            })
+        }
+        _ => {
+            branch = true;
+            Some(match reg_field {
+                0 => "bne",
+                1 => "beq",
+                2 => "bcc",
+                _ => "bcs",
+            })
+        }
+    };
+    let Some(op) = op else {
+        return Ok(split_text(base, bytes, 2, format!("DC 0x{word:04x}")));
+    };
+    // ptr/idx start set in the reference even where a case only
+    // sets imm; the adjustments below apply on top.
+    if ptr && mode == 0 {
+        ptr = false;
+    }
+    if branch && mode == 2 {
+        ptr = false;
+    }
+    if idx && mode & 2 == 0 {
+        idx = false;
+    }
+    if regn.is_some() {
+        ptr = true;
+        idx = true;
+        reg = true;
+    }
+    let mut text = op.to_string();
+    if reg && !rti {
+        const REGNAMES: [&str; 4] = ["AH", "AL", "X", "Y"];
+        let r = regn.unwrap_or(REGNAMES[reg_field as usize]);
+        if !r.is_empty() {
+            text.push_str(&format!(" {r},"));
+        }
+    }
+    if ptr {
+        text.push('@');
+    } else if imm {
+        text.push('#');
+    }
+    if idx && ptr {
+        text.push('(');
+    }
+    let (sign, value) = if (branch && idx) || rti {
+        let v = operand as i8 as i32;
+        if v < 0 { ("-", -v) } else { ("", v) }
+    } else if operand & 0x80 != 0 {
+        ("", operand | 0xff00)
+    } else {
+        ("", operand)
+    };
+    text.push_str(&format!("{sign}0x{value:04X}"));
+    if idx {
+        let r = if regn.is_some() || mode != 2 {
+            "Y"
+        } else {
+            "X"
+        };
+        text.push_str(&format!(", {r}"));
+        if ptr {
+            text.push(')');
+        }
+    }
+    Ok(split_text(base, bytes, 2, text))
+}
+
+type E0cOp = (
+    u16,
+    u16,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+const E0C62_OP: &[E0cOp] = &[
+    (0xe40, 0xfe0, "pset", Some("p"), None),
+    (0x000, 0xf00, "jp", Some("s"), None),
+    (0x200, 0xf00, "jp", Some("c"), Some("s")),
+    (0x300, 0xf00, "jp", Some("nc"), Some("s")),
+    (0x600, 0xf00, "jp", Some("z"), Some("s")),
+    (0x700, 0xf00, "jp", Some("nz"), Some("s")),
+    (0x400, 0xf00, "call", Some("s"), None),
+    (0x500, 0xf00, "calz", Some("s"), None),
+    (0x100, 0xf00, "retd", Some("s"), None),
+    (0xfe8, 0xfff, "jpba", None, None),
+    (0xfdf, 0xfff, "ret", None, None),
+    (0xfde, 0xfff, "rets", None, None),
+    (0xffb, 0xfff, "nop5", None, None),
+    (0xfff, 0xfff, "nop7", None, None),
+    (0xff8, 0xfff, "halt", None, None),
+    (0xff9, 0xfff, "slp", None, None),
+    (0xee0, 0xfff, "inc", Some("x"), None),
+    (0xef0, 0xfff, "inc", Some("y"), None),
+    (0xfdb, 0xfff, "inc", Some("sp"), None),
+    (0xfcb, 0xfff, "dec", Some("sp"), None),
+    (0xb00, 0xf00, "ld", Some("x"), Some("s")),
+    (0x800, 0xf00, "ld", Some("y"), Some("s")),
+    (0xe80, 0xffc, "ld", Some("xp"), Some("q")),
+    (0xea0, 0xffc, "ld", Some("q"), Some("xp")),
+    (0xe84, 0xffc, "ld", Some("xh"), Some("q")),
+    (0xea4, 0xffc, "ld", Some("q"), Some("xh")),
+    (0xe88, 0xffc, "ld", Some("xl"), Some("q")),
+    (0xea8, 0xffc, "ld", Some("q"), Some("xl")),
+    (0xe90, 0xffc, "ld", Some("yp"), Some("q")),
+    (0xeb0, 0xffc, "ld", Some("q"), Some("yp")),
+    (0xe94, 0xffc, "ld", Some("yh"), Some("q")),
+    (0xeb4, 0xffc, "ld", Some("q"), Some("yh")),
+    (0xe98, 0xffc, "ld", Some("yl"), Some("q")),
+    (0xeb8, 0xffc, "ld", Some("q"), Some("yl")),
+    (0xa00, 0xff0, "adc", Some("xh"), Some("i")),
+    (0xa40, 0xff0, "cp", Some("xh"), Some("i")),
+    (0xa10, 0xff0, "adc", Some("xl"), Some("i")),
+    (0xa50, 0xff0, "cp", Some("xl"), Some("i")),
+    (0xa20, 0xff0, "adc", Some("yh"), Some("i")),
+    (0xa60, 0xff0, "cp", Some("yh"), Some("i")),
+    (0xa30, 0xff0, "adc", Some("yl"), Some("i")),
+    (0xa70, 0xff0, "cp", Some("yl"), Some("i")),
+    (0xe00, 0xfc0, "ld", Some("R"), Some("i")),
+    (0xec0, 0xff0, "ld", Some("r"), Some("q")),
+    (0xfa0, 0xff0, "ld", Some("a"), Some("[i]")),
+    (0xfb0, 0xff0, "ld", Some("b"), Some("[i]")),
+    (0xf80, 0xff0, "ld", Some("[i]"), Some("a")),
+    (0xf90, 0xff0, "ld", Some("[i]"), Some("b")),
+    (0xe60, 0xff0, "ldpx", Some("mx"), Some("i")),
+    (0xe70, 0xff0, "ldpy", Some("my"), Some("i")),
+    (0xee0, 0xff0, "ldpx", Some("r"), Some("q")),
+    (0xef0, 0xff0, "ldpy", Some("r"), Some("q")),
+    (0x900, 0xf00, "lbpx", Some("mx"), Some("s")),
+    (0xf41, 0xfff, "scf", None, None),
+    (0xf5e, 0xfff, "rcf", None, None),
+    (0xf42, 0xfff, "szf", None, None),
+    (0xf5d, 0xfff, "rzf", None, None),
+    (0xf44, 0xfff, "sdf", None, None),
+    (0xf5b, 0xfff, "rdf", None, None),
+    (0xf48, 0xfff, "ei", None, None),
+    (0xf57, 0xfff, "di", None, None),
+    (0xf40, 0xff0, "set", Some("f"), Some("i")),
+    (0xf50, 0xff0, "rst", Some("f"), Some("i")),
+    (0xfc0, 0xffc, "push", Some("q"), None),
+    (0xfc4, 0xfff, "push", Some("xp"), None),
+    (0xfc5, 0xfff, "push", Some("xh"), None),
+    (0xfc6, 0xfff, "push", Some("xl"), None),
+    (0xfc7, 0xfff, "push", Some("yp"), None),
+    (0xfc8, 0xfff, "push", Some("yh"), None),
+    (0xfc9, 0xfff, "push", Some("yl"), None),
+    (0xfca, 0xfff, "push", Some("f"), None),
+    (0xfd0, 0xffc, "pop", Some("q"), None),
+    (0xfd4, 0xfff, "pop", Some("xp"), None),
+    (0xfd5, 0xfff, "pop", Some("xh"), None),
+    (0xfd6, 0xfff, "pop", Some("xl"), None),
+    (0xfd7, 0xfff, "pop", Some("yp"), None),
+    (0xfd8, 0xfff, "pop", Some("yh"), None),
+    (0xfd9, 0xfff, "pop", Some("yl"), None),
+    (0xfda, 0xfff, "pop", Some("f"), None),
+    (0xfe0, 0xffc, "ld", Some("sph"), Some("q")),
+    (0xff0, 0xffc, "ld", Some("spl"), Some("q")),
+    (0xfe4, 0xffc, "ld", Some("q"), Some("sph")),
+    (0xff4, 0xffc, "ld", Some("q"), Some("spl")),
+    (0xc00, 0xfc0, "add", Some("R"), Some("i")),
+    (0xc40, 0xfc0, "adc", Some("R"), Some("i")),
+    (0xd40, 0xfc0, "sbc", Some("R"), Some("i")),
+    (0xc80, 0xfc0, "and", Some("R"), Some("i")),
+    (0xcc0, 0xfc0, "or", Some("R"), Some("i")),
+    (0xd0f, 0xfcf, "not", Some("R"), None),
+    (0xd00, 0xfc0, "xor", Some("R"), Some("i")),
+    (0xdc0, 0xfc0, "cp", Some("R"), Some("i")),
+    (0xd80, 0xfc0, "fan", Some("R"), Some("i")),
+    (0xa80, 0xff0, "add", Some("r"), Some("q")),
+    (0xa90, 0xff0, "adc", Some("r"), Some("q")),
+    (0xaa0, 0xff0, "sub", Some("r"), Some("q")),
+    (0xab0, 0xff0, "sbc", Some("r"), Some("q")),
+    (0xac0, 0xff0, "and", Some("r"), Some("q")),
+    (0xad0, 0xff0, "or", Some("r"), Some("q")),
+    (0xae0, 0xff0, "xor", Some("r"), Some("q")),
+    (0xf00, 0xff0, "cp", Some("r"), Some("q")),
+    (0xf10, 0xff0, "fan", Some("r"), Some("q")),
+    (0xaf0, 0xfff, "rlc", Some("q"), None),
+    (0xaf5, 0xfff, "rlc", Some("q"), None),
+    (0xafa, 0xfff, "rlc", Some("q"), None),
+    (0xaff, 0xfff, "rlc", Some("q"), None),
+    (0xe8c, 0xffc, "rrc", Some("q"), None),
+    (0xf60, 0xff0, "inc", Some("[i]"), None),
+    (0xf70, 0xff0, "dec", Some("[i]"), None),
+    (0xf28, 0xffc, "acpx", Some("mx"), Some("q")),
+    (0xf2c, 0xffc, "acpy", Some("my"), Some("q")),
+    (0xf38, 0xffc, "scpx", Some("mx"), Some("q")),
+    (0xf3c, 0xffc, "scpy", Some("my"), Some("q")),
+];
+const COSMAC_OP: &[(&str, u8)] = &[
+    ("idl", 0),
+    ("ldn r1", 0),
+    ("ldn r2", 0),
+    ("ldn r3", 0),
+    ("ldn r4", 0),
+    ("ldn r5", 0),
+    ("ldn r6", 0),
+    ("ldn r7", 0),
+    ("ldn r8", 0),
+    ("ldn r9", 0),
+    ("ldn ra", 0),
+    ("ldn rb", 0),
+    ("ldn rc", 0),
+    ("ldn rd", 0),
+    ("ldn re", 0),
+    ("ldn rf", 0),
+    ("inc r0", 0),
+    ("inc r1", 0),
+    ("inc r2", 0),
+    ("inc r3", 0),
+    ("inc r4", 0),
+    ("inc r5", 0),
+    ("inc r6", 0),
+    ("inc r7", 0),
+    ("inc r8", 0),
+    ("inc r9", 0),
+    ("inc ra", 0),
+    ("inc rb", 0),
+    ("inc rc", 0),
+    ("inc rd", 0),
+    ("inc re", 0),
+    ("inc rf", 0),
+    ("dec r0", 0),
+    ("dec r1", 0),
+    ("dec r2", 0),
+    ("dec r3", 0),
+    ("dec r4", 0),
+    ("dec r5", 0),
+    ("dec r6", 0),
+    ("dec r7", 0),
+    ("dec r8", 0),
+    ("dec r9", 0),
+    ("dec ra", 0),
+    ("dec rb", 0),
+    ("dec rc", 0),
+    ("dec rd", 0),
+    ("dec re", 0),
+    ("dec rf", 0),
+    ("br", 1),
+    ("bq", 1),
+    ("bz", 1),
+    ("bdf", 1),
+    ("b1", 1),
+    ("b2", 1),
+    ("b3", 1),
+    ("b4", 1),
+    ("skp", 1),
+    ("bnq", 1),
+    ("bnz", 1),
+    ("bnf", 1),
+    ("bn1", 1),
+    ("bn2", 1),
+    ("bn3", 1),
+    ("bn4", 1),
+    ("lda r0", 0),
+    ("lda r1", 0),
+    ("lda r2", 0),
+    ("lda r3", 0),
+    ("lda r4", 0),
+    ("lda r5", 0),
+    ("lda r6", 0),
+    ("lda r7", 0),
+    ("lda r8", 0),
+    ("lda r9", 0),
+    ("lda ra", 0),
+    ("lda rb", 0),
+    ("lda rc", 0),
+    ("lda rd", 0),
+    ("lda re", 0),
+    ("lda rf", 0),
+    ("str r0", 0),
+    ("str r1", 0),
+    ("str r2", 0),
+    ("str r3", 0),
+    ("str r4", 0),
+    ("str r5", 0),
+    ("str r6", 0),
+    ("str r7", 0),
+    ("str r8", 0),
+    ("str r9", 0),
+    ("str ra", 0),
+    ("str rb", 0),
+    ("str rc", 0),
+    ("str rd", 0),
+    ("str re", 0),
+    ("str rf", 0),
+    ("irx", 0),
+    ("out 1", 0),
+    ("out 2", 0),
+    ("out 3", 0),
+    ("out 4", 0),
+    ("out 5", 0),
+    ("out 6", 0),
+    ("out 7", 0),
+    ("doublefetch", 1),
+    ("inp 1", 0),
+    ("inp 2", 0),
+    ("inp 3", 0),
+    ("inp 4", 0),
+    ("inp 5", 0),
+    ("inp 6", 0),
+    ("inp 7", 0),
+    ("ret", 0),
+    ("dis", 0),
+    ("ldxa", 0),
+    ("stxd", 0),
+    ("adc", 0),
+    ("sdb", 0),
+    ("shrc", 0),
+    ("smb", 0),
+    ("sav", 0),
+    ("mark", 0),
+    ("req", 0),
+    ("seq", 0),
+    ("adci", 1),
+    ("sdbi", 1),
+    ("shlc", 0),
+    ("smbi", 0),
+    ("glo r0", 0),
+    ("glo r1", 0),
+    ("glo r2", 0),
+    ("glo r3", 0),
+    ("glo r4", 0),
+    ("glo r5", 0),
+    ("glo r6", 0),
+    ("glo r7", 0),
+    ("glo r8", 0),
+    ("glo r9", 0),
+    ("glo ra", 0),
+    ("glo rb", 0),
+    ("glo rc", 0),
+    ("glo rd", 0),
+    ("glo re", 0),
+    ("glo rf", 0),
+    ("ghi r0", 0),
+    ("ghi r1", 0),
+    ("ghi r2", 0),
+    ("ghi r3", 0),
+    ("ghi r4", 0),
+    ("ghi r5", 0),
+    ("ghi r6", 0),
+    ("ghi r7", 0),
+    ("ghi r8", 0),
+    ("ghi r9", 0),
+    ("ghi ra", 0),
+    ("ghi rb", 0),
+    ("ghi rc", 0),
+    ("ghi rd", 0),
+    ("ghi re", 0),
+    ("ghi rf", 0),
+    ("plo r0", 0),
+    ("plo r1", 0),
+    ("plo r2", 0),
+    ("plo r3", 0),
+    ("plo r4", 0),
+    ("plo r5", 0),
+    ("plo r6", 0),
+    ("plo r7", 0),
+    ("plo r8", 0),
+    ("plo r9", 0),
+    ("plo ra", 0),
+    ("plo rb", 0),
+    ("plo rc", 0),
+    ("plo rd", 0),
+    ("plo re", 0),
+    ("plo rf", 0),
+    ("phi r0", 0),
+    ("phi r1", 0),
+    ("phi r2", 0),
+    ("phi r3", 0),
+    ("phi r4", 0),
+    ("phi r5", 0),
+    ("phi r6", 0),
+    ("phi r7", 0),
+    ("phi r8", 0),
+    ("phi r9", 0),
+    ("phi ra", 0),
+    ("phi rb", 0),
+    ("phi rc", 0),
+    ("phi rd", 0),
+    ("phi re", 0),
+    ("phi rf", 0),
+    ("lbr", 2),
+    ("lbq", 2),
+    ("lbz", 2),
+    ("lbdf", 2),
+    ("nop", 0),
+    ("lsnq", 0),
+    ("lsnz", 0),
+    ("lsnf", 0),
+    ("lskp", 2),
+    ("lbnq", 2),
+    ("lbnz", 2),
+    ("lbnf", 2),
+    ("lsie", 0),
+    ("lsq", 0),
+    ("lsz", 0),
+    ("lsdf", 0),
+    ("sep r0", 0),
+    ("sep r1", 0),
+    ("sep r2", 0),
+    ("sep r3", 0),
+    ("sep r4", 0),
+    ("sep r5", 0),
+    ("sep r6", 0),
+    ("sep r7", 0),
+    ("sep r8", 0),
+    ("sep r9", 0),
+    ("sep ra", 0),
+    ("sep rb", 0),
+    ("sep rc", 0),
+    ("sep rd", 0),
+    ("sep re", 0),
+    ("sep rf", 0),
+    ("sex r0", 0),
+    ("sex r1", 0),
+    ("sex r2", 0),
+    ("sex r3", 0),
+    ("sex r4", 0),
+    ("sex r5", 0),
+    ("sex r6", 0),
+    ("sex r7", 0),
+    ("sex r8", 0),
+    ("sex r9", 0),
+    ("sex ra", 0),
+    ("sex rb", 0),
+    ("sex rc", 0),
+    ("sex rd", 0),
+    ("sex re", 0),
+    ("sex rf", 0),
+    ("ldx", 0),
+    ("or", 0),
+    ("and", 0),
+    ("xor", 0),
+    ("add", 0),
+    ("sd", 0),
+    ("shr", 0),
+    ("sm", 0),
+    ("ldi", 1),
+    ("ori", 1),
+    ("ani", 1),
+    ("xri", 1),
+    ("adi", 1),
+    ("sdi", 1),
+    ("shl", 0),
+    ("smi", 1),
+];
+const COSMAC_OP2: &[(&str, u8)] = &[
+    ("stpc", 0),
+    ("dtc", 0),
+    ("spm2", 0),
+    ("scm2", 0),
+    ("spm1", 0),
+    ("scm1", 0),
+    ("ldc", 0),
+    ("stm", 0),
+    ("gec", 0),
+    ("etq", 0),
+    ("xie", 0),
+    ("xid", 0),
+    ("cie", 0),
+    ("cid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dbnz r0,", 2),
+    ("dbnz r1,", 2),
+    ("dbnz r2,", 2),
+    ("dbnz r3,", 2),
+    ("dbnz r4,", 2),
+    ("dbnz r5,", 2),
+    ("dbnz r6,", 2),
+    ("dbnz r7,", 2),
+    ("dbnz r8,", 2),
+    ("dbnz r9,", 2),
+    ("dbnz ra,", 2),
+    ("dbnz rb,", 2),
+    ("dbnz rc,", 2),
+    ("dbnz rd,", 2),
+    ("dbnz re,", 2),
+    ("dbnz rf,", 2),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("bci", 0),
+    ("bxi", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("rlxa r0,", 2),
+    ("rlxa r1,", 2),
+    ("rlxa r2,", 2),
+    ("rlxa r3,", 2),
+    ("rlxa r4,", 2),
+    ("rlxa r5,", 2),
+    ("rlxa r6,", 2),
+    ("rlxa r7,", 2),
+    ("rlxa r8,", 2),
+    ("rlxa r9,", 2),
+    ("rlxa ra,", 2),
+    ("rlxa rb,", 2),
+    ("rlxa rc,", 2),
+    ("rlxa rd,", 2),
+    ("rlxa re,", 2),
+    ("rlxa rf,", 2),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dadc", 0),
+    ("invalid", 0),
+    ("dsav", 0),
+    ("dsmb", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("daci", 1),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dsbi", 1),
+    ("scal r0", 0),
+    ("scal r1", 0),
+    ("scal r2", 0),
+    ("scal r3", 0),
+    ("scal r4", 0),
+    ("scal r5", 0),
+    ("scal r6", 0),
+    ("scal r7", 0),
+    ("scal r8", 0),
+    ("scal r9", 0),
+    ("scal ra", 0),
+    ("scal rb", 0),
+    ("scal rc", 0),
+    ("scal rd", 0),
+    ("scal re", 0),
+    ("scal rf", 0),
+    ("sret r0", 0),
+    ("sret r1", 0),
+    ("sret r2", 0),
+    ("sret r3", 0),
+    ("sret r4", 0),
+    ("sret r5", 0),
+    ("sret r6", 0),
+    ("sret r7", 0),
+    ("sret r8", 0),
+    ("sret r9", 0),
+    ("sret ra", 0),
+    ("sret rb", 0),
+    ("sret rc", 0),
+    ("sret rd", 0),
+    ("sret re", 0),
+    ("sret rf", 0),
+    ("rsxd r0", 0),
+    ("rsxd r1", 0),
+    ("rsxd r2", 0),
+    ("rsxd r3", 0),
+    ("rsxd r4", 0),
+    ("rsxd r5", 0),
+    ("rsxd r6", 0),
+    ("rsxd r7", 0),
+    ("rsxd r8", 0),
+    ("rsxd r9", 0),
+    ("rsxd ra", 0),
+    ("rsxd rb", 0),
+    ("rsxd rc", 0),
+    ("rsxd rd", 0),
+    ("rsxd re", 0),
+    ("rsxd rf", 0),
+    ("rnx r0", 0),
+    ("rnx r1", 0),
+    ("rnx r2", 0),
+    ("rnx r3", 0),
+    ("rnx r4", 0),
+    ("rnx r5", 0),
+    ("rnx r6", 0),
+    ("rnx r7", 0),
+    ("rnx r8", 0),
+    ("rnx r9", 0),
+    ("rnx ra", 0),
+    ("rnx rb", 0),
+    ("rnx rc", 0),
+    ("rnx rd", 0),
+    ("rnx re", 0),
+    ("rnx rf", 0),
+    ("rldi r0,", 2),
+    ("rldi r1,", 2),
+    ("rldi r2,", 2),
+    ("rldi r3,", 2),
+    ("rldi r4,", 2),
+    ("rldi r5,", 2),
+    ("rldi r6,", 2),
+    ("rldi r7,", 2),
+    ("rldi r8,", 2),
+    ("rldi r9,", 2),
+    ("rldi ra,", 2),
+    ("rldi rb,", 2),
+    ("rldi rc,", 2),
+    ("rldi rd,", 2),
+    ("rldi re,", 2),
+    ("rldi rf,", 2),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dadd", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dsm", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dadi", 1),
+    ("invalid", 0),
+    ("invalid", 0),
+    ("dsmi", 1),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6497,6 +7395,38 @@ mod tests {
             (Arch::Mcore, &[0x00, 0x7f], "jsri [0x0]", 2),
             (Arch::Mcore, &[0x00, 0x3e], "lrw r0, (r0, 0x38)", 2),
             (Arch::Mcore, &[0x01], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn e0c62_cosmac_xap_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::E0c62, &[0x00, 0x00], "jp 0x0", 2),
+            (Arch::E0c62, &[0x68, 0x00], "jp 0x68", 2),
+            (Arch::E0c62, &[0xff, 0x09], "lbpx mx, 0xff", 2),
+            (Arch::E0c62, &[0xff, 0xff], "invalid", 1),
+            (Arch::E0c62, &[0x00], "invalid", 1),
+            (Arch::Cosmac, &[0x00], "idl", 1),
+            (Arch::Cosmac, &[0x30, 0xff], "br 0xff", 2),
+            (
+                Arch::Cosmac,
+                &[0x68, 0x20, 0x12, 0x34],
+                "dbnz r0, 0x1234",
+                3,
+            ),
+            (Arch::Cosmac, &[0x68, 0xfc, 0x12], "dadi 0x12", 3),
+            (Arch::Cosmac, &[0xf8, 0xab], "ldi 0xab", 2),
+            (Arch::Xap, &[0x00, 0x00], "nop", 2),
+            (Arch::Xap, &[0x12, 0x34], "ld AH,@(0x0034, X)", 2),
+            (Arch::Xap, &[0xff, 0xff], "bcs@(-0x0001, Y)", 2),
+            (Arch::Xap, &[0x68, 0x00], "subc X,#0x0000", 2),
+            (Arch::Xap, &[0x00, 0x09], "", 2),
+            (Arch::Xap, &[0x09, 0x00], "DC 0x0009", 2),
+            (Arch::Xap, &[0x01, 0x00], "st FLAGS,@(0x0000, Y)", 2),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

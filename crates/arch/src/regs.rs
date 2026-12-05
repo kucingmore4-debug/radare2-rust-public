@@ -134,6 +134,16 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "prsr", "cr22", "cr23", "cr24", "cr25", "cr26", "cr27", "cr28", "cr29", "cr30", "cr31",
             "pc",
         ],
+        Arch::E0c62 => &[
+            "pc", "x", "xl", "xh", "xp", "y", "yl", "yh", "yp", "a", "b", "f", "C", "Z", "D", "I",
+            "sp", "spl", "sph", "np", "halted", "sleeping", "pn", "t",
+        ],
+        Arch::Cosmac => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "ra", "rb", "rc", "rd",
+            "re", "rf",
+        ],
+        // xap plugin has no regs callback.
+        Arch::Xap => &[],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -171,7 +181,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Sm5xx
         | Arch::Fslsp
         | Arch::Mcs96
-        | Arch::Mcore => "pc",
+        | Arch::Mcore
+        | Arch::E0c62
+        | Arch::Xap => "pc",
+        Arch::Cosmac => "r0",
     }
 }
 
@@ -207,7 +220,10 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Jdh8
         | Arch::Propeller
         | Arch::Sm5xx
-        | Arch::Fslsp => "sp",
+        | Arch::Fslsp
+        | Arch::E0c62
+        | Arch::Xap => "sp",
+        Arch::Cosmac => "r1",
         Arch::Mcs96 => "r3",
         Arch::Mcore => "r1",
     }

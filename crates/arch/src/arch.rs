@@ -46,6 +46,9 @@ pub enum Arch {
     Fslsp,
     Mcs96,
     Mcore,
+    E0c62,
+    Cosmac,
+    Xap,
 }
 
 impl Arch {
@@ -96,6 +99,9 @@ impl Arch {
             Arch::Fslsp => "fslsp",
             Arch::Mcs96 => "mcs96",
             Arch::Mcore => "mcore",
+            Arch::E0c62 => "e0c62",
+            Arch::Cosmac => "cosmac",
+            Arch::Xap => "xap",
         }
     }
 
@@ -151,6 +157,9 @@ impl Arch {
             "fslsp" => Arch::Fslsp,
             "mcs96" => Arch::Mcs96,
             "mcore" => Arch::Mcore,
+            "e0c62" => Arch::E0c62,
+            "cosmac" => Arch::Cosmac,
+            "xap" => Arch::Xap,
             _ => return None,
         })
     }
@@ -158,7 +167,14 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx => 4,
-            Arch::I8080 | Arch::Gb | Arch::Z80 | Arch::Jdh8 | Arch::Mcs96 => 16,
+            Arch::Cosmac => 8,
+            Arch::I8080
+            | Arch::Gb
+            | Arch::Z80
+            | Arch::Jdh8
+            | Arch::Mcs96
+            | Arch::E0c62
+            | Arch::Xap => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -252,6 +268,9 @@ impl Arch {
                 | Arch::Fslsp
                 | Arch::Mcs96
                 | Arch::Mcore
+                | Arch::E0c62
+                | Arch::Cosmac
+                | Arch::Xap
         )
     }
 
@@ -280,6 +299,9 @@ impl Arch {
                 | Arch::Fslsp
                 | Arch::Mcs96
                 | Arch::Mcore
+                | Arch::E0c62
+                | Arch::Cosmac
+                | Arch::Xap
         )
     }
 
@@ -326,6 +348,9 @@ impl Arch {
             Arch::Fslsp,
             Arch::Mcs96,
             Arch::Mcore,
+            Arch::E0c62,
+            Arch::Cosmac,
+            Arch::Xap,
         ]
     }
 }

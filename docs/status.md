@@ -2,6 +2,29 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 33 — coordinator (2026-12-05)
+
+- Local HEAD `cad6768` (code), parity **265/558** (e0c62/
+  cosmac/xap arch landed; probe 1709/1709 vs reference, see
+  `docs/round33/parity.md`). Lib tests **469 pass** (490
+  workspace), fmt clean, clippy 0 warnings.
+- Differential: local partial only; symdiff unchanged **3,397**
+  (224 / 435 / 1,299 / 1,439), verified by byte-identical
+  `aaa; afl` output vs round 32 on all four fixtures. No `aaa`
+  code landed. Last verified full headline remains **114/120**
+  (round 26); reference `aaa` on libUE4 not run locally (known
+  timeout). See `docs/round33/analysis.md`.
+- Benchmarks: ours re-measured in pinned worktree
+  `target/bench33`; ratios vs round-28 reference legs **65.6x /
+  66.3x / 50.3x / 22.3x** (libUE4 ref not run, times out),
+  within noise, RSS flat. See `docs/round33/benchmarks.md`.
+- Private repo remains unpushed; differential local only; public
+  code-only mirror synced after the round (free CI monitored).
+- Next (round 34): block-splitting claiming + AArch64 ICOD
+  follow, `aaef`, vtable `std::__func` offset, CP-resolved
+  `pd`, next parity items. Local differential only; sync public
+  mirror after.
+
 ## Round 32 — coordinator (2026-12-05)
 
 - Local HEAD `19c6029` (code), parity **262/558** (fslsp/

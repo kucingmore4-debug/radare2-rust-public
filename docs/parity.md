@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-262 / 558 done.
+265 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 37 / 90 done
+- Architectures: 40 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -88,13 +88,13 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] bpf_cs
 - [x] chip8
 - [ ] cil
-- [ ] cosmac
+- [x] cosmac
 - [ ] cr16
 - [ ] cris
 - [ ] dalvik
 - [ ] dalvik_ns
 - [ ] dis
-- [ ] e0c62
+- [x] e0c62
 - [ ] ebc
 - [x] evm
 - [x] fslsp
@@ -159,7 +159,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] x86
 - [ ] x86_nasm
 - [ ] x86_nz
-- [ ] xap
+- [x] xap
 - [x] xcore_cs
 - [ ] xtensa
 - [x] z80
