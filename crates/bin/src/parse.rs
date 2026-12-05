@@ -2623,6 +2623,36 @@ fn fill_entries(bin: &mut BinFile) {
 /// until the stack overflows, so deeper nesting is rejected.
 const MAX_FAT_DEPTH: u32 = 4;
 
+/// A copy of a PE with its CLR data directory zeroed, or None when
+/// `data` is not a PE with a CLR directory.
+fn pe_without_clr(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 0x40 || !data.starts_with(b"MZ") {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(data[0x3c..0x40].try_into().ok()?) as usize;
+    let opt = e_lfanew.checked_add(24)?;
+    if data.get(e_lfanew..e_lfanew + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let magic = u16::from_le_bytes([*data.get(opt)?, *data.get(opt + 1)?]);
+    let (n_dirs_at, dirs_at) = match magic {
+        0x10b => (opt + 92, opt + 96),
+        0x20b => (opt + 108, opt + 112),
+        _ => return None,
+    };
+    let n_dirs = u32::from_le_bytes(data.get(n_dirs_at..n_dirs_at + 4)?.try_into().ok()?);
+    if n_dirs <= 14 {
+        return None;
+    }
+    let clr_at = dirs_at + 14 * 8;
+    if data.get(clr_at..clr_at + 8)?.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut patched = data.to_vec();
+    patched[clr_at..clr_at + 8].fill(0);
+    Some(patched)
+}
+
 fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile>> {
     if depth > MAX_FAT_DEPTH {
         return Err(Error::Unsupported("fat binary nested too deep".into()));
@@ -2641,6 +2671,14 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // the 8-byte header the reference check reads (bin_prj.c).
     if data.len() >= 8 && data.starts_with(b"RPRJ") {
         return Ok(vec![from_prj()]);
+    }
+    // Xamarin LZ4 assembly container (xtr.xalz): the extracted
+    // payload is the sub-binary that gets parsed.
+    if crate::xtr::xtr_xalz_check(data)
+        && let Some(mut all) = crate::xtr::xtr_xalz_extractall(data)
+        && let Some(first) = all.drain(..).next()
+    {
+        return parse_all_depth(&first.data, depth + 1, extract);
     }
     // Inferno Dis bytecode: OP-encoded XMAGIC/SMAGIC, size > 12.
     // A magic match that fails to load falls through, as in the
@@ -2935,8 +2973,22 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
         return Ok(vec![f]);
     }
     // goblin can panic on hostile input; turn that into an error.
-    let object = std::panic::catch_unwind(|| Object::parse(data))
-        .map_err(|_| Error::Parse("parser panicked on malformed input".into()))??;
+    let object = match std::panic::catch_unwind(|| Object::parse(data)) {
+        Ok(Ok(object)) => object,
+        Ok(Err(e)) => {
+            // goblin rejects PE files whose CLR directory it cannot
+            // parse; retry with that directory zeroed (the native
+            // view of xtr.pemixed), like the reference PE plugin,
+            // which tolerates a malformed CLR header.
+            if let Some(patched) = pe_without_clr(data)
+                && let Ok(Ok(Object::PE(pe))) = std::panic::catch_unwind(|| Object::parse(&patched))
+            {
+                return Ok(vec![from_pe(&pe, data, extract)]);
+            }
+            return Err(e.into());
+        }
+        Err(_) => return Err(Error::Parse("parser panicked on malformed input".into())),
+    };
     match object {
         Object::Elf(elf) => Ok(vec![from_elf(&elf, data, extract)]),
         Object::PE(pe) => Ok(vec![from_pe(&pe, data, extract)]),

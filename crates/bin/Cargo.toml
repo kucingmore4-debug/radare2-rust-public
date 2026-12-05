@@ -14,13 +14,13 @@ cpp_demangle.workspace = true
 rustc-demangle.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+lz4_flex.workspace = true
 
 [dev-dependencies]
 r2hash.workspace = true
 r2core.workspace = true
 r2anal.workspace = true
 criterion.workspace = true
-lz4_flex.workspace = true
 
 [[bin]]
 name = "r2bininfo"

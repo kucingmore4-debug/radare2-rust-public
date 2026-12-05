@@ -1463,3 +1463,20 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   tar/cpio/zip rows absent from the reference build. QNX
   resources/header/signature and the fs/io class strings have
   no dedicated BinFile field (class kept in BinInfo.name).
+
+## Round 55 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 54, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 55 instead lands the three remaining
+  small bin extractors xtr_ftab + xtr_xalz + xtr_pemixed
+  (323 -> 326/558) as a new `crates/bin/src/xtr.rs` API
+  (XtrData/XtrMetadata mirroring RBinXtrData/RBinXtrMetadata).
+  ftab/pemixed checks always fail in the reference, so extraction
+  is API-only there; xalz extraction is wired into parse_all.
+  goblin's CLR-directory rejection is worked around by retrying
+  PE parse with the CLR directory zeroed (pemixed native view).

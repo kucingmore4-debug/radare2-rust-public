@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-323 / 558 done.
+326 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 78 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 81 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -255,9 +255,9 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] xnu_kernelcache (round 23; arm64 Mach-O detection MH_FILESET / MH_PIE+prelink, kernel address undecoration, numbered sections, pa2va-gated entry; diff_probe_kc.py 22/22 vs reference rabin2; kexts not ported)
 - [ ] xtac
 - [ ] xtr_dyldcache
-- [ ] xtr_ftab
-- [ ] xtr_pemixed
-- [ ] xtr_xalz
+- [x] xtr_ftab (round 55; check always fails, GNS1-first extract/extractall with arch/bits metadata in crates/bin/src/xtr.rs; diff_probe.py 17/17 with xtr_xalz/xtr_pemixed)
+- [x] xtr_pemixed (round 55; check always fails, DOS/native-CLR-zeroed/.NET split, IL-only rejected; goblin CLR retry in parse; diff_probe.py 17/17)
+- [x] xtr_xalz (round 55; XALZ check, LZ4 payload extraction wired into parse_all, mono/assembly metadata; diff_probe.py 17/17)
 - [x] z64
 - [x] zimg
 
