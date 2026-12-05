@@ -87,6 +87,9 @@ pub enum Arch {
     ShCs,
     LoongArch,
     Sbpf,
+    Cris,
+    V850,
+    Nds32,
 }
 
 impl Arch {
@@ -178,6 +181,9 @@ impl Arch {
             Arch::ShCs => "sh.cs",
             Arch::LoongArch => "loongarch",
             Arch::Sbpf => "sbpf",
+            Arch::Cris => "cris",
+            Arch::V850 => "v850",
+            Arch::Nds32 => "nds32",
         }
     }
 
@@ -224,6 +230,9 @@ impl Arch {
             "sh.cs" | "sh_cs" => Arch::ShCs,
             "loongarch" => Arch::LoongArch,
             "sbpf" | "sbpf_cs" | "sbpf.cs" => Arch::Sbpf,
+            "cris" => Arch::Cris,
+            "v850" => Arch::V850,
+            "nds32" => Arch::Nds32,
             "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
             "none" => Arch::Null,
@@ -345,6 +354,9 @@ impl Arch {
             | Arch::DalvikNs
             | Arch::Lanai
             | Arch::Vax
+            | Arch::Cris
+            | Arch::V850
+            | Arch::Nds32
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -465,6 +477,9 @@ impl Arch {
                 | Arch::Sh
                 | Arch::LoongArch
                 | Arch::Sbpf
+                | Arch::Cris
+                | Arch::V850
+                | Arch::Nds32
         )
     }
 
@@ -534,6 +549,9 @@ impl Arch {
                 | Arch::Sh
                 | Arch::LoongArch
                 | Arch::Sbpf
+                | Arch::Cris
+                | Arch::V850
+                | Arch::Nds32
         )
     }
 
@@ -622,6 +640,9 @@ impl Arch {
             Arch::ShCs,
             Arch::LoongArch,
             Arch::Sbpf,
+            Arch::Cris,
+            Arch::V850,
+            Arch::Nds32,
         ]
     }
 }

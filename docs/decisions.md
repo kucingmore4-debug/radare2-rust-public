@@ -1353,3 +1353,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   dropped at 32-byte printed text; sbpf default cpu sbpfv0 only,
   plugin LE imm for call/mod64/syscall overrides, v0/v1 custom
   switch past r10, truncated tail a single invalid).
+
+## Round 47 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 46, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- cris/v850/nds32 arch ports preserve reference behavior
+  (cris v32 default, GNU advance with first-byte size override,
+  signed-int immediate sign-extension, case-trace state
+  thread-local instead of process-global; v850 default cpu E2,
+  reglist failure rejects the match, invalid/truncated advance
+  one byte; nds32 words always big-endian, FPU switch
+  fallthrough to fls/fss, plugin invalid/unknown
+  post-processing, 32-bit unsigned branch targets).

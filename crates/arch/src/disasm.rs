@@ -899,7 +899,7 @@ impl Disassembler {
             Arch::M68000 | Arch::XCore => 2,
             Arch::Tms320 => 2,
             Arch::Bpf => 8,
-            Arch::Sh | Arch::ShCs | Arch::TriCore => 2,
+            Arch::Sh | Arch::ShCs | Arch::TriCore | Arch::Cris | Arch::V850 | Arch::Nds32 => 2,
             Arch::Sbpf => 8,
             Arch::LoongArch => 4,
             Arch::Sparc | Arch::Sparc64 | Arch::PowerPc | Arch::PowerPc64 | Arch::PpcNz => 4,

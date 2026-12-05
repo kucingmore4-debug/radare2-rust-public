@@ -72,6 +72,9 @@ pub fn decode_one_endian(
         Arch::Sh => decode_sh(bytes, base, endian),
         Arch::LoongArch => decode_loongarch(bytes, base),
         Arch::Sbpf => decode_sbpf(bytes, base, endian),
+        Arch::Cris => decode_cris(bytes, base),
+        Arch::V850 => decode_v850(bytes, base),
+        Arch::Nds32 => decode_nds32(bytes, base),
         Arch::Hppa => decode_hppa(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
@@ -24005,9 +24008,2803 @@ const LOONG_TABLES: &[&[(u32, u32, &str, &str)]] = &[
     ],
 ];
 
+// ---- cris (libr/arch/p/cris/{plugin,gnu/cris-dis,gnu/cris-opc}.c) ----
+// Default cpu is CRISv32 (plugin mode 2, no register prefix, syntax
+// not ATT); config endian is ignored by the GNU decoder, which reads
+// the instruction word little-endian from an 8-byte zero-padded
+// buffer. Inputs under 4 bytes print `invalid`. The size is the
+// GNU advance, unless the first byte alone overrides it in the
+// plugin switch (0x3f/0x4f -> 4, 0x6f/0x7f/0xbf -> 6). The
+// switch-case trace state is process-global in the reference, so it
+// is thread-local here. Prefix folding is dead in v32 mode: the
+// prefix opcodes are v0_10-only and filtered out.
+fn cris_spec_reg(num: u32) -> Option<&'static (&'static str, u32, u32, u32, bool)> {
+    CRIS_SPEC
+        .iter()
+        .find(|e| e.1 == num && matches!(e.3, 0 | 1 | 3 | 5 | 11 | 12) && !e.4)
+}
+fn cris_constraint(args: &str, insn: u32) -> Option<i32> {
+    let mut retval = 0i32;
+    for c in args.bytes() {
+        match c {
+            // No prefix in v32 mode, and distype is not v0_v10.
+            b'!' | b'U' | b'S' | b'B' => return None,
+            b'M' => {
+                let tmp = (insn >> 12) & 0xf;
+                if tmp != 0 && tmp != 4 && tmp != 8 {
+                    return None;
+                }
+            }
+            b'm' => {
+                if insn & 0x30 == 0x30 {
+                    return None;
+                }
+            }
+            b'D' => {
+                if (insn >> 12) & 15 != insn & 15 {
+                    return None;
+                }
+                retval = 5;
+            }
+            b'P' => {
+                if cris_spec_reg((insn >> 12) & 15).is_some() {
+                    retval += 3;
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(retval)
+}
+fn cris_get_opcode(insn: u32) -> Option<&'static (&'static str, u32, u32, &'static str, u32, u32)> {
+    let mut best = None;
+    let mut max_level = -1i32;
+    for op in CRIS_OPS {
+        if !matches!(op.5, 0 | 3 | 5 | 11 | 12) {
+            continue;
+        }
+        if op.1 & insn == op.1
+            && op.2 & insn == 0
+            && let Some(mut level) = cris_constraint(op.3, insn)
+        {
+            level += 2 * (op.1 | op.2).count_ones() as i32;
+            if level > max_level {
+                best = Some(op);
+                max_level = level;
+                if level >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+fn cris_reg(regno: u32) -> String {
+    match regno {
+        15 => "acr".to_string(),
+        14 => "sp".to_string(),
+        _ => format!("r{regno}"),
+    }
+}
+thread_local! {
+    static CRIS_CASE: std::cell::Cell<(i64, i64, i64, i64)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+fn cris_bytes_to_skip(op: &(&str, u32, u32, &str, u32, u32), insn: u32) -> usize {
+    let mut to_skip = 2usize;
+    for c in op.3.bytes() {
+        if matches!(c, b's' | b'N' | b'Y') && insn & 0x400 != 0 && insn & 15 == 15 {
+            if op.4 == 1 {
+                to_skip += 4;
+            } else if op.4 == 2 {
+                to_skip += if cris_spec_reg((insn >> 12) & 15).is_none() {
+                    2
+                } else {
+                    4
+                };
+            } else {
+                let mode_size = 1usize << ((insn >> 4) & if op.3.starts_with('z') { 1 } else { 3 });
+                to_skip += (mode_size + 1) & !1;
+            }
+        } else if c == b'n' {
+            to_skip += 4;
+        } else if c == b'b' {
+            to_skip += 2;
+        }
+    }
+    to_skip
+}
+fn decode_cris(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let override_size = match bytes[0] {
+        0x3f | 0x4f => Some(4),
+        0x6f | 0x7f | 0xbf => Some(6),
+        _ => None,
+    };
+    if bytes.len() < 4 {
+        return Ok(invalid_insn(base, bytes, override_size.unwrap_or(2)));
+    }
+    let mut advance = 2usize;
+    let mut buf = [0u8; 8];
+    buf[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
+    let insn = buf[0] as u32 | (buf[1] as u32) << 8;
+    let (mut case_offset, mut counter, mut no_of, mut last_imm) = CRIS_CASE.with(|c| c.get());
+    let text = if counter != 0 {
+        let target =
+            (insn as u16 as i16 as i64).wrapping_add(base as i64 - (no_of - counter) * 2) as u64;
+        let t = format!(
+            "case {}{}: -> 0x{:08x}",
+            case_offset + no_of - counter,
+            if counter == 1 { "/default" } else { "" },
+            target
+        );
+        counter -= 1;
+        if counter == 0 {
+            case_offset = 0;
+        }
+        t
+    } else if insn == 0 {
+        "bcc .".to_string()
+    } else if let Some(op) = cris_get_opcode(insn) {
+        advance = cris_bytes_to_skip(op, insn);
+        // insn_type: 0 nonbranch, 1 branch, 2 jsr, 3 condbranch, 4 dref
+        let mut itype = 0u8;
+        if op.0.starts_with('j') {
+            itype = if op.0.starts_with("jsr") { 2 } else { 1 };
+        }
+        let mut out = op.0.to_string();
+        let mut temp = String::new();
+        let cs = op.3;
+        let mut s = cs;
+        if let Some(r) = s.strip_prefix('p') {
+            s = r;
+        }
+        if s.starts_with(['m', 'M', 'z']) {
+            let c = s.as_bytes()[0];
+            temp.push('.');
+            temp.push(if c == b'M' {
+                if insn & 0x8000 != 0 {
+                    'd'
+                } else if insn & 0x4000 != 0 {
+                    'w'
+                } else {
+                    'b'
+                }
+            } else {
+                b"bwd?"[((insn >> 4) & if c == b'z' { 1 } else { 3 }) as usize] as char
+            });
+            s = if s.len() >= 2 { &s[2..] } else { "" };
+        }
+        if op.1 != 0xdff {
+            temp.push(' ');
+        }
+        for c in s.bytes() {
+            match c {
+                b'T' => temp.push_str(&format!("s{}", (insn >> 12) & 15)),
+                b'A' => temp.push_str("acr"),
+                b'[' | b']' | b',' => {
+                    temp.push(c as char);
+                    temp.push(' ');
+                }
+                b'!' | b'd' | b'B' => {}
+                b'D' | b'r' => temp.push_str(&cris_reg(insn & 15)),
+                b'R' => temp.push_str(&cris_reg((insn >> 12) & 15)),
+                b'n' => {
+                    // The reference sums into a signed int, so a high
+                    // top byte sign-extends.
+                    let number =
+                        u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]) as i32 as i64 as u64;
+                    out.push_str(&temp);
+                    temp.clear();
+                    out.push_str(&format!("0x{:08x}", number.wrapping_add(base)));
+                }
+                b'u' => {
+                    let number = (buf[0] as u64 & 0xf) * 2;
+                    out.push_str(&temp);
+                    temp.clear();
+                    out.push_str(&format!("0x{:08x}", number.wrapping_add(base)));
+                }
+                b'N' | b'y' | b'Y' | b'S' | b's' => {
+                    if insn & 0x400 != 0 && insn & 15 == 15 {
+                        let signedp = (cs.starts_with('z') && insn & 0x20 != 0) || op.1 == 0x0100;
+                        let nbytes = if op.4 == 1 {
+                            4
+                        } else if op.4 == 2 {
+                            if cris_spec_reg((insn >> 12) & 15).is_none() {
+                                42
+                            } else {
+                                4
+                            }
+                        } else {
+                            let mode_size =
+                                1u32 << ((insn >> 4) & if cs.starts_with('z') { 1 } else { 3 });
+                            if mode_size == 1 { 2 } else { mode_size }
+                        };
+                        let mut number: i64 = match nbytes {
+                            2 => {
+                                let mut n = buf[2] as i64 + buf[3] as i64 * 256;
+                                if signedp && n > 32767 {
+                                    n -= 65536;
+                                }
+                                n
+                            }
+                            4 => u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]) as i32 as i64,
+                            _ => {
+                                temp.push_str("bug");
+                                42
+                            }
+                        };
+                        if (cs.starts_with('z') && insn & 0x20 != 0)
+                            || (op.1 == 0x0100 && (nbytes <= 2 || buf[(1 + nbytes) as usize] == 0))
+                        {
+                            last_imm = number;
+                            if signedp {
+                                temp.push_str(&format!("{number}"));
+                            } else {
+                                temp.push_str(&format!("{}", number as u64));
+                            }
+                        } else {
+                            let highbyte = (number >> 24) & 0xff;
+                            if nbytes == 4
+                                && (highbyte == ((base >> 24) & 0xff) as i64
+                                    || (highbyte != 0 && highbyte != 0xff)
+                                    || itype == 1
+                                    || itype == 2)
+                            {
+                                out.push_str(&temp);
+                                temp.clear();
+                                out.push_str(&format!("0x{:08x}", number as u64));
+                            } else {
+                                number &= 0xffffffff;
+                                last_imm = number;
+                                temp.push_str(&format!("0x{:x}", number as u64));
+                            }
+                        }
+                    } else {
+                        if itype != 0 {
+                            itype = 4;
+                        }
+                        temp.push('[');
+                        temp.push_str(&cris_reg(insn & 15));
+                        if insn & 0x400 != 0 {
+                            temp.push('+');
+                        }
+                        temp.push(']');
+                    }
+                }
+                b'x' => {
+                    temp.push_str(&cris_reg((insn >> 12) & 15));
+                    temp.push('.');
+                    temp.push(b"bwd?"[((insn >> 4) & 3) as usize] as char);
+                }
+                b'I' => {
+                    last_imm = (insn & 63) as i64;
+                    temp.push_str(&format!("{}", insn & 63));
+                }
+                b'b' => {
+                    let mut where_ = buf[2] as i64 + buf[3] as i64 * 256;
+                    if where_ > 32767 {
+                        where_ -= 65536;
+                    }
+                    where_ += base as i64;
+                    itype = if insn == 0xedff { 1 } else { 3 };
+                    out.push_str(&temp);
+                    temp.clear();
+                    out.push_str(&format!("{} ", CRIS_CC[(insn >> 12) as usize]));
+                    out.push_str(&format!("0x{:08x}", where_ as u64));
+                }
+                b'c' => {
+                    last_imm = (insn & 31) as i64;
+                    temp.push_str(&format!("{}", insn & 31));
+                }
+                b'C' => {
+                    last_imm = (insn & 15) as i64;
+                    temp.push_str(&format!("{}", insn & 15));
+                }
+                b'o' => {
+                    let mut offset = (insn & 0xfe) as i64;
+                    if insn & 1 != 0 {
+                        offset |= !0xffi64;
+                    }
+                    itype = if op.1 == 0xe000 { 1 } else { 3 };
+                    out.push_str(&temp);
+                    temp.clear();
+                    out.push_str(&format!(
+                        "0x{:08x}",
+                        (base as i64).wrapping_add(offset) as u64
+                    ));
+                }
+                b'Q' | b'O' => {
+                    let mut number = buf[0] as i64;
+                    if number > 127 {
+                        number -= 256;
+                    }
+                    last_imm = number;
+                    temp.push_str(&format!("{number},"));
+                    temp.push_str(&cris_reg((insn >> 12) & 15));
+                }
+                b'f' => {
+                    let flagbits = ((insn >> 8) & 0xf0) | (insn & 15);
+                    for i in 0..8 {
+                        if flagbits & (1 << i) != 0 {
+                            temp.push(b"cvznxiup"[i] as char);
+                        }
+                    }
+                }
+                b'i' => {
+                    let number = if insn & 32 != 0 {
+                        (insn & 31) as i64 | !31i64
+                    } else {
+                        (insn & 31) as i64
+                    };
+                    last_imm = number;
+                    temp.push_str(&format!("{number}"));
+                }
+                b'P' => {
+                    if let Some(sreg) = cris_spec_reg((insn >> 12) & 15) {
+                        temp.push_str(sreg.0);
+                    }
+                }
+                _ => temp.push_str("???"),
+            }
+        }
+        out.push_str(&temp);
+        if counter == 0 {
+            if op.0.starts_with("sub") {
+                case_offset = last_imm;
+            } else if op.0.starts_with("add") {
+                case_offset = -last_imm;
+            } else if op.0.starts_with("bound") {
+                no_of = last_imm + 1;
+            } else if itype == 1 || itype == 2 || itype == 3 {
+                case_offset = 0;
+            }
+        }
+        // The BIAP case-jump sequence that arms the case counter is
+        // prefix-only, hence unreachable in v32 mode.
+        out
+    } else {
+        format!("??0x{:x}", insn)
+    };
+    CRIS_CASE.with(|c| c.set((case_offset, counter, no_of, last_imm)));
+    Ok(split_insn(
+        base,
+        bytes,
+        override_size.unwrap_or(advance),
+        text,
+    ))
+}
+
+// ---- v850 (libr/arch/p/v850/{plugin,v850dis,opc.inc}.c) ----
+// Default cpu model is E2 (pc mask 0x1fffffff); words are
+// little-endian. Invalid/truncated forms print `invalid` or
+// `truncated from N to M`; the plugin returns false for them, so
+// the stream advances one byte.
+fn v850_extract(name: &str, insn: u32) -> (i64, bool) {
+    let i = insn as i64;
+    let mut invalid = false;
+    let v = match name {
+        "extract_i5div1" => {
+            let ret = 32 - (((insn & 0x003c0000) >> 18) as i64) * 2;
+            invalid = !(2..=30).contains(&ret);
+            ret
+        }
+        "extract_i5div2" => {
+            let ret = 32 - (((insn & 0x003c0000) >> 18) as i64) * 2;
+            invalid = !(4..=30).contains(&ret);
+            ret
+        }
+        "extract_i5div3" => {
+            let ret = 32 - (((insn & 0x003c0000) >> 18) as i64) * 2;
+            invalid = !(2..=32).contains(&ret);
+            ret
+        }
+        "extract_d5_4" => ((insn & 0x0f) << 1) as i64,
+        "extract_d8_6" => ((insn & 0x7e) << 1) as i64,
+        "extract_d8_7" => ((insn & 0x7f) << 1) as i64,
+        "extract_v8" => ((insn & 0x1f) | ((insn >> 22) & 0xe0)) as i64,
+        "extract_d9" => {
+            let ret = (((insn >> 7) & 0x1f0) | ((insn >> 3) & 0x0e)) as i64;
+            (ret ^ 0x100) - 0x100
+        }
+        "extract_u16_loop" => ((insn >> 16) & 0xfffe) as i64,
+        "extract_d16_15" => {
+            let ret = ((insn >> 16) & 0xfffe) as i64;
+            (ret ^ 0x8000) - 0x8000
+        }
+        "extract_d16_16" => {
+            let ret = (((insn >> 16) & 0xfffe) | ((insn >> 5) & 1)) as i64;
+            (ret ^ 0x8000) - 0x8000
+        }
+        "extract_d17_16" => {
+            let ret = (((insn >> 16) & 0xfffe) | ((insn << 12) & 0x10000)) as i64;
+            (ret ^ 0x10000) - 0x10000
+        }
+        "extract_d22" => {
+            let ret = (((insn >> 16) & 0xfffe) | ((insn << 16) & 0x3f0000)) as i64;
+            (ret ^ 0x200000) - 0x200000
+        }
+        "extract_d23" => {
+            let ret = (((insn >> 4) & 0x7f) | ((insn >> 9) & 0x7fff80)) as i64;
+            (ret ^ 0x400000) - 0x400000
+        }
+        "extract_i9" => {
+            let ret = (((insn >> 13) & 0x1e0) | (insn & 0x1f)) as i64;
+            (ret ^ 0x100) - 0x100
+        }
+        "extract_u9" => (((insn >> 13) & 0x1e0) | (insn & 0x1f)) as i64,
+        "extract_spe" => 3,
+        "extract_r4" => {
+            let insn2 = insn >> 16;
+            (((insn2 & 0x0080) >> 7) | (insn2 & 0x001e)) as i64
+        }
+        "extract_POS_U" => {
+            let insn2 = insn >> 16;
+            16 + (((insn2 & 0x0800) >> 8) | ((insn2 & 0x000e) >> 1)) as i64
+        }
+        "extract_POS_L" => {
+            let insn2 = insn >> 16;
+            (((insn2 & 0x0800) >> 8) | ((insn2 & 0x000e) >> 1)) as i64
+        }
+        "extract_WIDTH_U" => {
+            let insn2 = insn >> 16;
+            let msb = ((insn2 & 0xf000) >> 12) as i64 + 16;
+            let lsb = (((insn2 & 0x0800) >> 8) | ((insn2 & 0x000e) >> 1)) as i64 + 16;
+            msb - lsb + 1
+        }
+        "extract_WIDTH_M" => {
+            let insn2 = insn >> 16;
+            let msb = ((insn2 & 0xf000) >> 12) as i64 + 16;
+            let lsb = (((insn2 & 0x0800) >> 8) | ((insn2 & 0x000e) >> 1)) as i64;
+            msb - lsb + 1
+        }
+        "extract_WIDTH_L" => {
+            let insn2 = insn >> 16;
+            let msb = ((insn2 & 0xf000) >> 12) as i64;
+            let lsb = (((insn2 & 0x0800) >> 8) | ((insn2 & 0x000e) >> 1)) as i64;
+            msb - lsb + 1
+        }
+        "extract_SELID" => (((insn >> 16) & 0xf800) >> 11) as i64,
+        "extract_VECTOR8" => {
+            let vvv = ((insn >> 16) & 0x3800) >> 11;
+            ((vvv << 5) | (insn & 0x001f)) as i64
+        }
+        "extract_VECTOR5" => (insn & 0x001f) as i64,
+        "extract_CACHEOP" => {
+            let ppppp = ((insn >> 16) & 0xf800) >> 11;
+            let pp = (insn & 0x1800) >> 11;
+            ((pp << 5) | ppppp) as i64
+        }
+        "extract_PREFOP" => (((insn >> 16) & 0xf800) >> 11) as i64,
+        "extract_IMM10U" => {
+            let hi = ((insn >> 16) & 0xf800) >> 11;
+            ((hi << 5) | (insn & 0x001f)) as i64
+        }
+        "extract_SRSEL1" => {
+            let selid = ((insn >> 16) & 0xf800) >> 11;
+            ((selid << 5) | (insn & 0x001f)) as i64
+        }
+        "extract_SRSEL2" => {
+            let selid = ((insn >> 16) & 0xf800) >> 11;
+            let sr = (insn & 0xf800) >> 11;
+            ((selid << 5) | sr) as i64
+        }
+        _ => i,
+    };
+    (v, invalid)
+}
+fn v850_operand_value(
+    operand: &(i32, i64, &'static str, u32),
+    insn: u32,
+    buffer: &[u8],
+) -> (i64, bool) {
+    let flags = operand.3;
+    if flags & 0x80 != 0 || flags & 0x100 != 0 {
+        if buffer.len() < 2 {
+            return (0, false);
+        }
+        let mut value = u16::from_le_bytes([buffer[0], buffer[1]]) as i64;
+        if flags & 0x100 != 0 {
+            value <<= 16;
+        } else if value & 0x8000 != 0 {
+            value -= 0x10000;
+        }
+        return (value, false);
+    }
+    if flags & 0x200 != 0 {
+        if buffer.len() < 2 {
+            return (0, false);
+        }
+        let value = (insn >> 16) | ((u16::from_le_bytes([buffer[0], buffer[1]]) as u32) << 16);
+        return v850_extract(operand.2, value);
+    }
+    if flags & 0x400 != 0 {
+        if buffer.len() < 4 {
+            return (0, false);
+        }
+        return (
+            u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as i64,
+            false,
+        );
+    }
+    if operand.2 != "NULL" {
+        return v850_extract(operand.2, insn);
+    }
+    let mut value: u64 = if operand.0 == -1 {
+        insn as u64 & operand.1 as u64
+    } else {
+        ((insn as u64) >> operand.1) & ((1u64 << operand.0) - 1)
+    };
+    if flags & 0x1000 != 0 && operand.0 > 0 {
+        let sign = 1u64 << (operand.0 - 1);
+        value = (value ^ sign).wrapping_sub(sign);
+    }
+    (value as i64, false)
+}
+const V850_REGS: [&str; 32] = [
+    "r0", "r1", "r2", "sp", "gp", "tp", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27",
+    "r28", "r29", "ep", "lp",
+];
+fn v850_reg_name(reg: i64) -> &'static str {
+    V850_REGS.get(reg as usize).copied().unwrap_or("")
+}
+fn v850_print_value(flags: u32, memaddr: u64, value: i64) -> String {
+    if flags & 0x4000 != 0 {
+        let addr = if flags & 0x1000000 != 0 {
+            memaddr.wrapping_sub(value as u64)
+        } else {
+            memaddr.wrapping_add(value as u64)
+        };
+        format!("0x{:x}", addr & 0x1fffffff)
+    } else if flags & 0x2000 != 0 {
+        if flags & 0x1000 != 0 {
+            format!("{value}")
+        } else {
+            format!("{}", value as u64)
+        }
+    } else if flags & 0x400 != 0 || flags & 0x100 != 0 {
+        format!("0x{:x}", value as u64)
+    } else if flags & 0x1000 != 0 {
+        format!("{value}")
+    } else {
+        format!("{}", value as u64)
+    }
+}
+fn v850_reglist(operand: &(i32, i64, &'static str, u32), value: i64) -> Option<String> {
+    const LIST12: [i32; 32] = [
+        30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 29, 28, 23, 22, 21, 20,
+        27, 26, 25, 24,
+    ];
+    if operand.1 != 0xffe00001 {
+        return None;
+    }
+    let mut mask = 0u32;
+    for (i, &reg) in LIST12.iter().enumerate() {
+        if value as u64 & (1u64 << i) != 0 {
+            if reg == 0 {
+                return None;
+            }
+            mask |= 1u32 << reg;
+        }
+    }
+    let mut sb = "{".to_string();
+    let mut bit = 0;
+    let mut comma = "";
+    while bit < 32 {
+        if mask & (1u32 << bit) != 0 {
+            let first = bit;
+            sb.push_str(comma);
+            sb.push_str(v850_reg_name(first as i64));
+            comma = ", ";
+            bit += 1;
+            while bit < 32 && mask & (1u32 << bit) != 0 {
+                bit += 1;
+            }
+            for i in first + 1..bit {
+                sb.push_str(", ");
+                sb.push_str(v850_reg_name(i as i64));
+            }
+        } else {
+            bit += 1;
+        }
+    }
+    sb.push('}');
+    Some(sb)
+}
+fn decode_v850(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let insn16 = u16::from_le_bytes([bytes[0], bytes[1]]) as u32;
+    let insn2 = if bytes.len() < 4 {
+        0
+    } else {
+        u16::from_le_bytes([bytes[2], bytes[3]]) as u32
+    };
+    let (mut length, mut code_length) = (0usize, 0usize);
+    // E2 is in V850_CPU_E2_UP.
+    if (insn16 == 0x02e0 || insn16 & 0xffe0 == 0x02e0 || insn16 & 0xffe0 == 0x06e0)
+        && insn2 & 1 == 0
+    {
+        length = 2;
+        code_length = 6;
+    }
+    if length == 0 {
+        if insn16 & 0xffe0 == 0x0620 {
+            length = 2;
+            code_length = 6;
+        } else if insn16 & 0xffc0 == 0x0780 && matches!(insn2 & 0x001f, 0x0013 | 0x000b) {
+            length = 4;
+            code_length = 6;
+        } else if insn16 & 0xffc0 == 0x0780 && insn2 & 0x001f == 0x001b {
+            length = 4;
+            code_length = 8;
+        }
+    }
+    let mut insn = insn16;
+    if length == 4 || (length == 0 && insn16 & 0x0600 == 0x0600) {
+        if bytes.len() < 4 {
+            code_length = code_length.max(4);
+            return Ok(split_insn(
+                base,
+                bytes,
+                1,
+                format!("truncated from {} to {}", code_length, bytes.len()),
+            ));
+        }
+        insn = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        length = 4;
+        code_length = code_length.max(4);
+    }
+    if code_length > bytes.len() {
+        return Ok(split_insn(
+            base,
+            bytes,
+            1,
+            format!("truncated from {} to {}", code_length, bytes.len()),
+        ));
+    }
+    if length == 0 {
+        code_length = 2;
+        insn &= 0xffff;
+    } else if length == 2 {
+        insn &= 0xffff;
+    }
+    // v850np_disassemble with cpumodel E2 (8).
+    let mut sb = String::new();
+    for op in V850_OPS {
+        if op.5 & 128 != 0 {
+            continue;
+        }
+        if op.2 & insn != op.1 || op.5 & 8 == 0 {
+            continue;
+        }
+        let extra = if op.2 > 0xffff { 4 } else { 2 };
+        let tail = if bytes.len() > extra {
+            &bytes[extra..]
+        } else {
+            &[][..]
+        };
+        let mut operand_fail = false;
+        for &idx in op.3 {
+            if idx == 0 {
+                break;
+            }
+            let operand = &V850_OPERANDS[idx];
+            let (value, invalid) = v850_operand_value(operand, insn, tail);
+            operand_fail = invalid
+                || (operand.3 & 0x20000 != 0 && value == 0 && op.4 <= 2)
+                || (operand.3 & 0x80000 != 0 && value == 0xd)
+                || (operand.3 & 0x40000 != 0 && value == 0);
+            if operand_fail {
+                break;
+            }
+        }
+        if operand_fail {
+            continue;
+        }
+        sb.push_str(op.0);
+        sb.push(' ');
+        let memop = op.4 as usize;
+        let mut prevalue: i64;
+        let mut value: i64 = 0;
+        let mut broke_invalid = false;
+        for (oi, &idx) in op.3.iter().enumerate() {
+            if idx == 0 {
+                break;
+            }
+            let opnum = oi + 1;
+            let operand = &V850_OPERANDS[idx];
+            prevalue = value;
+            let (v, invalid) = v850_operand_value(operand, insn, tail);
+            value = v;
+            if invalid {
+                broke_invalid = true;
+                break;
+            }
+            let mut square = false;
+            let mut done = false;
+            let prefix = if operand.3 & 0x100000 != 0 {
+                "|"
+            } else if operand.3 & 0x200000 != 0 {
+                "%"
+            } else {
+                ""
+            };
+            if opnum == 1 && opnum == memop {
+                sb.push('[');
+                square = true;
+            } else if (op.0 == "stc.w" || op.0 == "cache" || op.0 == "pref")
+                && opnum == 2
+                && opnum == memop
+            {
+                sb.push_str(", [");
+                square = true;
+            } else if (op.0 == "pushsp" || op.0 == "popsp" || op.0 == "dbpush") && opnum == 2 {
+                sb.push('-');
+            } else if opnum > 1 && V850_OPERANDS[op.3[oi - 1]].3 & 0x2000 != 0 && opnum == memop {
+                if opnum == 2 && value == 0 {
+                    let addr = prevalue as u32;
+                    if !sb.is_empty() {
+                        sb.pop();
+                        while sb.ends_with(char::is_whitespace) {
+                            sb.pop();
+                        }
+                    }
+                    if addr < 256 {
+                        sb = format!("{sb} {addr}");
+                    } else {
+                        sb = format!("{sb} 0x{addr:08x}");
+                    }
+                    done = true;
+                } else {
+                    sb.push_str(prefix);
+                    sb.push('[');
+                    square = true;
+                }
+            } else if opnum == 2
+                && matches!(op.1, 0x00e407e0 | 0x00e207e0 | 0x00e007e0 | 0x00e607e0)
+            {
+                sb.push_str(", ");
+                sb.push_str(prefix);
+                sb.push('[');
+                square = true;
+            } else if opnum > 1 {
+                sb.push_str(", ");
+                sb.push_str(prefix);
+            }
+            if !done {
+                let flag =
+                    operand.3 & (1 | 0x8000 | 2 | 4 | 8 | 0x10 | 0x40 | 0x400000 | 0x800000 | 0x20);
+                match flag {
+                    1 => sb.push_str(v850_reg_name(value)),
+                    0x8001 => sb.push_str(v850_reg_name(value * 2)),
+                    2 => sb.push_str("ep"),
+                    4 => {
+                        const SREG: [&str; 32] = [
+                            "eipc", "eipsw", "fepc", "fepsw", "ecr", "psw", "sr6", "sr7", "sr8",
+                            "sr9", "sr10", "sr11", "sr12", "eiic", "feic", "dbic", "ctpc", "ctpsw",
+                            "dbpc", "dbpsw", "ctbp", "dir", "bpc", "asid", "bpav", "bpam", "bpdv",
+                            "bpdm", "eiwr", "fewr", "dbwr", "bsel",
+                        ];
+                        sb.push_str(
+                            SREG.get(value as usize)
+                                .copied()
+                                .unwrap_or("<invalid s-reg number>"),
+                        );
+                    }
+                    8 => match v850_reglist(operand, value) {
+                        Some(t) => sb.push_str(&t),
+                        None => return Ok(invalid_insn(base, bytes, 1)),
+                    },
+                    0x10 => {
+                        const CC: [&str; 16] = [
+                            "v", "c/l", "z", "nh", "s/n", "t", "lt", "le", "nv", "nc/nl", "nz",
+                            "h", "ns/p", "sa", "ge", "gt",
+                        ];
+                        sb.push_str(CC.get(value as usize).copied().unwrap_or(""));
+                    }
+                    0x20 => {
+                        const FCC: [&str; 16] = [
+                            "f/t", "un/or", "eq/neq", "ueq/ogl", "olt/uge", "ult/oge", "ole/ugt",
+                            "ule/ogt", "sf/st", "ngle/gle", "seq/sne", "ngl/gl", "lt/nlt",
+                            "nge/ge", "le/nle", "ngt/gt",
+                        ];
+                        sb.push_str(FCC.get(value as usize).copied().unwrap_or(""));
+                    }
+                    0x400000 => {
+                        const CODES: [i64; 14] = [
+                            0x00, 0x20, 0x40, 0x60, 0x61, 0x04, 0x06, 0x07, 0x24, 0x26, 0x27, 0x44,
+                            0x64, 0x65,
+                        ];
+                        const NAMES: [&str; 14] = [
+                            "chbii", "cibii", "cfali", "cisti", "cildi", "chbid", "chbiwbd",
+                            "chbwbd", "cibid", "cibiwbd", "cibwbd", "cfald", "cistd", "cildd",
+                        ];
+                        match CODES.iter().position(|&c| c == value) {
+                            Some(p) => sb.push_str(NAMES[p]),
+                            None => sb.push_str(&format!("{value}")),
+                        }
+                    }
+                    0x800000 => match value {
+                        0x00 => sb.push_str("prefi"),
+                        0x04 => sb.push_str("prefd"),
+                        _ => sb.push_str(&format!("{value}")),
+                    },
+                    0x40 => sb.push_str(&format!("vr{value}")),
+                    _ => {
+                        let next_idx = op.3.get(oi + 1).copied().unwrap_or(0);
+                        let (nextvalue, _) =
+                            v850_operand_value(&V850_OPERANDS[next_idx], insn, tail);
+                        if !(operand.3 & 0x2000 != 0
+                            && opnum == 1
+                            && opnum + 1 == memop
+                            && nextvalue == 0
+                            && value < 1)
+                        {
+                            sb.push_str(&v850_print_value(operand.3, base, value));
+                        }
+                    }
+                }
+            }
+            if square {
+                sb.push(']');
+            }
+        }
+        if broke_invalid {
+            continue;
+        }
+        return Ok(split_insn(base, bytes, code_length, sb));
+    }
+    Ok(invalid_insn(base, bytes, 1))
+}
+
+// ---- nds32 (libr/arch/p/nds32/{plugin,nds32-dis}.h) ----
+// Words are read big-endian (bfd_getb16/32) from a zero-padded
+// 4-byte buffer whatever the config endian; buf[0] & 0x80 selects a
+// 16-bit instruction. The plugin maps empty text to `invalid?`,
+// `*unknown*` to `invalid`, all-0xff to `invalid`, then strips
+// `$`/`#` and folds `+ -` (intel syntax).
+fn nds_gf(insn: u32, off: u32, bs: u32) -> u32 {
+    (insn >> off) & ((1u32 << bs) - 1)
+}
+fn nds_imms(insn: u32, bs: u32) -> i32 {
+    let v = (insn & ((1u32 << bs) - 1)) as i32;
+    (v ^ (1i32 << (bs - 1))) - (1i32 << (bs - 1))
+}
+fn nds_addr(pc: u64, v: i32) -> String {
+    // The reference computes (IMMS << 1) in 32-bit unsigned, then
+    // adds pc, so negative offsets zero-extend.
+    format!("0x{:08x}", pc.wrapping_add(v as u32 as u64))
+}
+fn nds_print16(pc: u64, insn: u32) -> String {
+    const R4MAP: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19];
+    const MN96: [&str; 62] = [
+        "0x1",
+        "0x1",
+        "0x2",
+        "0x3",
+        "add45",
+        "sub45",
+        "addi45",
+        "subi45",
+        "srai45",
+        "srli45",
+        "slli333",
+        "0xb",
+        "add333",
+        "sub333",
+        "addi333",
+        "subi333",
+        "lwi333",
+        "lwi333.bi",
+        "lhi333",
+        "lbi333",
+        "swi333",
+        "swi333.bi",
+        "shi333",
+        "sbi333",
+        "addri36.sp",
+        "lwi45.fe",
+        "lwi450",
+        "swi450",
+        "0x1c",
+        "0x1d",
+        "0x1e",
+        "0x1f",
+        "0x20",
+        "0x21",
+        "0x22",
+        "0x23",
+        "0x24",
+        "0x25",
+        "0x26",
+        "0x27",
+        "0x28",
+        "0x29",
+        "0x2a",
+        "0x2b",
+        "0x2c",
+        "0x2d",
+        "0x2e",
+        "0x2f",
+        "slts45",
+        "slt45",
+        "sltsi45",
+        "slti45",
+        "0x34",
+        "0x35",
+        "0x36",
+        "0x37",
+        "0x38",
+        "0x39",
+        "0x3a",
+        "0x3b",
+        "ifcall9",
+        "movpi45",
+    ];
+    const MISC33: [&str; 8] = [
+        "misc33_0", "misc33_1", "neg33", "not33", "mul33", "xor33", "and33", "or33",
+    ];
+    const M0XB: [&str; 8] = [
+        "zeb33", "zeh33", "seb33", "seh33", "xlsb33", "x11b33", "bmski33", "fexti33",
+    ];
+    const BNES38: [&str; 6] = ["jr5", "jral5", "ex9.it", "?", "ret5", "add5.pc"];
+    let rt5 = nds_gf(insn, 5, 5) as usize;
+    let ra5 = nds_gf(insn, 0, 5) as usize;
+    let rt4 = R4MAP[nds_gf(insn, 5, 4) as usize];
+    let imm5u = insn & 31;
+    let imm9u = insn & 511;
+    let rt3 = nds_gf(insn, 6, 3) as usize;
+    let ra3 = nds_gf(insn, 3, 3) as usize;
+    let rb3 = nds_gf(insn, 0, 3) as usize;
+    let rt38 = nds_gf(insn, 8, 3) as usize;
+    let g = NDS_GPR_MAP;
+    if matches!(nds_gf(insn, 7, 8), 0xf8 | 0xf9) {
+        let re = [6usize, 8, 10, 14][nds_gf(insn, 5, 2) as usize];
+        return format!(
+            "{} {}, {}",
+            if insn & 0x80 != 0 { "pop25" } else { "push25" },
+            g[re],
+            imm5u << 3
+        );
+    }
+    if nds_gf(insn, 8, 7) == 0x7d {
+        let rt5e = (nds_gf(insn, 4, 4) << 1) as usize;
+        let ra5e = (insn & 15) << 1;
+        return format!("movd44 {}, {}", g[rt5e], ra5e);
+    }
+    let op96 = nds_gf(insn, 9, 6);
+    match op96 {
+        0x4 | 0x5 | 0x30 | 0x31 => {
+            return format!("{} {}, {}", MN96[op96 as usize], g[rt4], g[ra5]);
+        }
+        0x6 | 0x7 | 0x8 | 0x9 | 0x32 | 0x33 => {
+            return format!("{} {}, {}", MN96[op96 as usize], g[rt4], ra5);
+        }
+        0xc | 0xd => return format!("{} {}, {}, {}", MN96[op96 as usize], g[rt3], g[ra3], g[rb3]),
+        0xa | 0xe | 0xf => {
+            return format!("{} {}, {}, {}", MN96[op96 as usize], g[rt3], g[ra3], rb3);
+        }
+        0x10 | 0x14 => {
+            return format!(
+                "{} {}, [{} + {}]",
+                MN96[op96 as usize],
+                g[rt3],
+                g[ra3],
+                rb3 << 2
+            );
+        }
+        0x12 | 0x16 => {
+            return format!(
+                "{} {}, [{} + {}]",
+                MN96[op96 as usize],
+                g[rt3],
+                g[ra3],
+                rb3 << 1
+            );
+        }
+        0x13 | 0x17 => {
+            return format!("{} {}, [{} + {}]", MN96[op96 as usize], g[rt3], g[ra3], rb3);
+        }
+        0x11 | 0x15 => {
+            return format!(
+                "{} {}, [{}], {}",
+                MN96[op96 as usize],
+                g[rt3],
+                g[ra3],
+                rb3 << 2
+            );
+        }
+        0x18 => return format!("{} {}, {}", MN96[op96 as usize], g[rt3], (insn & 63) << 2),
+        0x19 => {
+            return format!(
+                "{} {}, {}",
+                MN96[op96 as usize],
+                g[rt4],
+                -(((32 - imm5u) << 2) as i32)
+            );
+        }
+        0x1a | 0x1b => return format!("{} {}, [{}]", MN96[op96 as usize], g[rt4], g[ra5]),
+        0x34 => {
+            return format!(
+                "{} {}",
+                if insn & 0x100 != 0 {
+                    "bnezs8"
+                } else {
+                    "beqzs8"
+                },
+                nds_addr(pc, nds_imms(insn, 8) << 1)
+            );
+        }
+        0x35 => {
+            return if imm9u < 32 {
+                format!("break16 {imm9u}")
+            } else {
+                format!("ex9.it {imm9u}")
+            };
+        }
+        0x3c => {
+            return format!(
+                "{} {}",
+                MN96[op96 as usize],
+                nds_addr(pc, nds_imms(insn, 9) << 1)
+            );
+        }
+        0x3d => return format!("{} {}, {}", MN96[op96 as usize], g[rt4], ra5 + 16),
+        0x3f => return format!("{} {}, {}", MISC33[rb3], g[rt3], g[ra3]),
+        0xb => return format!("{} {}, {}", M0XB[rb3], g[rt3], g[ra3]),
+        _ => {}
+    }
+    match nds_gf(insn, 10, 5) {
+        0x0 => {
+            return if rt5 == ra5 && rt5 == 31 {
+                "ifret16".to_string()
+            } else {
+                format!("mov55 {}, {}", g[rt5], g[ra5])
+            };
+        }
+        0x1 => return format!("movi55 {}, {}", g[rt5], nds_imms(insn, 5)),
+        0x1b => return format!("addi10s {}", nds_imms(insn, 10)),
+        _ => {}
+    }
+    match nds_gf(insn, 11, 4) {
+        0x7 => format!(
+            "{} {}, [$fp + 0x{:x}]",
+            if insn & 0x80 != 0 { "swi37" } else { "lwi37" },
+            g[rt38],
+            (insn & 127) << 2
+        ),
+        0x8 | 0x9 => format!(
+            "{} {}, {}",
+            if nds_gf(insn, 11, 4) & 1 != 0 {
+                "bnez38"
+            } else {
+                "beqz38"
+            },
+            g[rt38],
+            nds_addr(pc, nds_imms(insn, 8) << 1)
+        ),
+        0xa => {
+            if rt38 == 5 {
+                format!("j8 {}", nds_addr(pc, nds_imms(insn, 8) << 1))
+            } else {
+                format!(
+                    "beqs38 {}, {}",
+                    g[rt38],
+                    nds_addr(pc, nds_imms(insn, 8) << 1)
+                )
+            }
+        }
+        0xb => {
+            if rt38 == 5 {
+                match nds_gf(insn, 5, 3) {
+                    0 | 1 | 4 => format!("{} {}", BNES38[nds_gf(insn, 5, 3) as usize], g[ra5]),
+                    2 | 5 => format!("{} {}", BNES38[nds_gf(insn, 5, 3) as usize], ra5),
+                    _ => "*unknown*".to_string(),
+                }
+            } else {
+                // No separator before the address in the reference.
+                format!("bnes38 {}{}", g[rt3], nds_addr(pc, nds_imms(insn, 8) << 1))
+            }
+        }
+        0xe => format!(
+            "{} {}, [+ 0x{:x}]",
+            if insn & 0x80 != 0 {
+                "swi37.sp"
+            } else {
+                "lwi37.sp"
+            },
+            g[rt38],
+            (insn & 127) << 2
+        ),
+        _ => String::new(),
+    }
+}
+fn nds_print32_mem(insn: u32) -> String {
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let ra = nds_gf(insn, 15, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let sv = nds_gf(insn, 8, 2);
+    let op = (insn & 0xff) as usize;
+    let g = NDS_GPR_MAP;
+    match op {
+        0x0 | 0x1 | 0x2 | 0x3 | 0x8 | 0x9 | 0xa | 0xb | 0x10 | 0x11 | 0x12 | 0x18 | 0x19 | 0x20
+        | 0x22 | 0x28 | 0x2a => format!(
+            "{} {}, [{} + ({} << {})]",
+            NDS_MNEMONIC_MEM[op], g[rt], g[ra], g[rb], sv
+        ),
+        0x4 | 0x5 | 0x6 | 0x7 | 0xc | 0xd | 0xe | 0xf | 0x14 | 0x15 | 0x16 => format!(
+            "{} {}, [{}], ({} << {})",
+            NDS_MNEMONIC_MEM[op], g[rt], g[ra], g[rb], sv
+        ),
+        0x13 => format!(
+            "dpref {}, [{} + ({} << {})]",
+            NDS_KEYWORD_DPREF[rt & 0xf],
+            g[ra],
+            g[rb],
+            sv
+        ),
+        _ => "*unknown*".to_string(),
+    }
+}
+fn nds_print32_alu1(insn: u32) -> String {
+    let op = (insn & 0x1f) as usize;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let ra = nds_gf(insn, 15, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let rd = nds_gf(insn, 5, 5) as usize;
+    let g = NDS_GPR_MAP;
+    match op {
+        0x0..=0x4 => {
+            if rd != 0 {
+                format!(
+                    "{}_slli {}, {}, {}, #{}",
+                    NDS_MNEMONIC_ALU1[op], g[rt], g[ra], g[rb], rd
+                )
+            } else {
+                format!("{} {}, {}, {}", NDS_MNEMONIC_ALU1[op], g[rt], g[ra], g[rb])
+            }
+        }
+        0x1c | 0x1d | 0x1e | 0x1f | 0x15 => format!(
+            "{} {}, {}, {}, #{}",
+            NDS_MNEMONIC_ALU1[op], g[rt], g[ra], g[rb], rd
+        ),
+        0x5 | 0x6 | 0x7 | 0xc | 0xd | 0xe | 0xf | 0x12 | 0x18 | 0x19 | 0x1a | 0x1b => {
+            format!("{} {}, {}, {}", NDS_MNEMONIC_ALU1[op], g[rt], g[ra], g[rb])
+        }
+        0x9 if ra == 0 && rb == 0 => "nop".to_string(),
+        0x8..=0xb => {
+            format!("{} {}, {}, #{}", NDS_MNEMONIC_ALU1[op], g[rt], g[ra], rb)
+        }
+        0x10 | 0x11 | 0x13 | 0x14 => format!("{} {}, {}", NDS_MNEMONIC_ALU1[op], g[rt], g[ra]),
+        0x16 | 0x17 => format!(
+            "{} {}, {}, {}, {}",
+            NDS_MNEMONIC_ALU1[op], g[rt], g[rd], g[ra], g[rb]
+        ),
+        _ => "*unknown*".to_string(),
+    }
+}
+fn nds_print32_alu2(insn: u32) -> String {
+    let op = (insn & 0x3ff) as usize;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let ra = nds_gf(insn, 15, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let g = NDS_GPR_MAP;
+    if insn & 0x7f == 0x4e {
+        return format!("ffbi {}, {}, #0x{:x}", g[rt], g[ra], nds_gf(insn, 7, 8));
+    }
+    match op {
+        0x0 | 0x1 | 0x2 | 0xc | 0xd | 0xe | 0xf | 0x17 | 0x24 => {
+            format!("{} {}, {}, {}", NDS_MNEMONIC_ALU20[op], g[rt], g[ra], g[rb])
+        }
+        0x3 | 0x6 | 0x7 => format!("{} {}, {}", NDS_MNEMONIC_ALU20[op], g[rt], g[ra]),
+        0x4 | 0x5 | 0x8 | 0x9 | 0xa | 0xb => format!(
+            "{} {}, {}, #{}",
+            NDS_MNEMONIC_ALU20[op],
+            g[rt],
+            g[ra],
+            nds_gf(insn >> 10, 0, 5)
+        ),
+        0x20 | 0x21 => {
+            let i = nds_gf(insn, 10, 5) as usize;
+            let j = nds_gf(insn, 15, 5) as usize;
+            let usrmap = if i > 2 {
+                "?"
+            } else if NDS_USR[i][j].is_empty() {
+                "(null)"
+            } else {
+                NDS_USR[i][j]
+            };
+            format!("{} {}, ${}", NDS_MNEMONIC_ALU20[op], g[rt], usrmap)
+        }
+        0x28 | 0x29 | 0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f | 0x31 | 0x33 | 0x35 => format!(
+            "{} $d{}, {}, {}",
+            NDS_MNEMONIC_ALU20[op],
+            rt >> 1,
+            g[ra],
+            g[rb]
+        ),
+        0x4f | 0x68 | 0x69 | 0x73 | 0x75 => format!(
+            "{} {}, {}, {}",
+            NDS_MNEMONIC_ALU21[op & 0x3f],
+            g[rt],
+            g[ra],
+            g[rb]
+        ),
+        _ => "*unknown*".to_string(),
+    }
+}
+fn nds_print32_jreg(insn: u32) -> String {
+    let op = insn & 0xff;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let dtit = nds_gf(insn, 8, 2) as usize;
+    let g = NDS_GPR_MAP;
+    match op {
+        0 => format!("jr{} {}", ["", ".iton", ".dton", ".ton"][dtit], g[rb]),
+        0x20 => format!("ret{} {}", ["", ".itoff", ".dtoff", ".toff"][dtit], g[rb]),
+        1..=3 => format!(
+            "{}{} {}, {}",
+            ["jr", "jral", "jrnez", "jralnez"][op as usize],
+            ["", ".iton", ".dton", ".ton"][dtit],
+            g[rt],
+            g[rb]
+        ),
+        0x60 => String::new(),
+        _ => "*unknown*".to_string(),
+    }
+}
+fn nds_print32_misc(insn: u32) -> String {
+    let op = (insn & 0x1f) as usize;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let g = NDS_GPR_MAP;
+    match op {
+        0x0 => {
+            let id = nds_gf(insn, 5, 20);
+            if (id as usize) < 3 {
+                format!(
+                    "standby {}",
+                    ["no_wake_grant", "wake_grant", "wait_done"][id as usize]
+                )
+            } else {
+                format!("standby {id}")
+            }
+        }
+        0x1 => "cctl !FIXME".to_string(),
+        0x8 | 0x9 | 0xd | 0xc | 0x4 => NDS_MNEMONIC_MISC[op].to_string(),
+        0x5 | 0xa | 0xb => format!("{} {}", NDS_MNEMONIC_MISC[op], nds_gf(insn, 5, 15)),
+        0x2 | 0x3 => {
+            let sr = NDS_SR[nds_gf(insn, 17, 3) as usize][nds_gf(insn, 13, 4) as usize]
+                [nds_gf(insn, 10, 3) as usize];
+            format!(
+                "{} {}, ${}",
+                NDS_MNEMONIC_MISC[op],
+                g[rt],
+                if sr.is_empty() { "(null)" } else { sr }
+            )
+        }
+        0x6 | 0x7 => format!(
+            "{} {}, {}",
+            NDS_MNEMONIC_MISC[op],
+            g[rt],
+            nds_gf(insn, 5, 15)
+        ),
+        0xe => {
+            let id = nds_gf(insn, 5, 5);
+            if (id as usize) < 8 {
+                format!(
+                    "tlbop {}",
+                    ["TRD", "TWR", "RWR", "RWLK", "UNLK", "PB", "INV", "FLUA"][id as usize]
+                )
+            } else {
+                format!("tlbop {id}")
+            }
+        }
+        _ => String::new(),
+    }
+}
+fn nds_print32_fpu(insn: u32) -> String {
+    let op = insn & 0xf;
+    let mask_sub_op = ((insn & 0x3c0) >> 6) as usize;
+    let mask_bi = insn & 0x80 != 0;
+    let mask_cfg = (insn & 0x7c00) >> 10;
+    let mask_f2op = ((insn & 0x7c00) >> 10) as usize;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let ra = nds_gf(insn, 15, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let sv = nds_gf(insn, 8, 2);
+    let g = NDS_GPR_MAP;
+    // Fallthrough between the C switch cases is preserved.
+    if op == 0x0 || op == 0x8 {
+        let dp = op & 0x8 != 0;
+        let wd = if dp { 'd' } else { 's' };
+        let dp_insn = if dp { 14 } else { 0 };
+        match mask_sub_op {
+            0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0x5 | 0x8 | 0x9 | 0xc | 0xd => {
+                return format!(
+                    "{} $f{}{}, $f{}{}, $f{}{}",
+                    NDS_MNEMONIC_ALU[mask_sub_op + dp_insn],
+                    wd,
+                    rt,
+                    wd,
+                    ra,
+                    wd,
+                    rb
+                );
+            }
+            0x6 | 0x7 => {
+                return format!(
+                    "{} $f{}{}, $f{}{}, $fs{}",
+                    NDS_MNEMONIC_ALU[mask_sub_op + dp_insn],
+                    wd,
+                    rt,
+                    wd,
+                    ra,
+                    rb
+                );
+            }
+            0xf => {
+                let dp_insn = if dp { 0x1d } else { 0 };
+                match mask_f2op {
+                    0x0 => {
+                        return if dp {
+                            format!(
+                                "{} $fs{}, $fd{}",
+                                NDS_MNEMONIC_FPU_2OP[mask_f2op + dp_insn],
+                                rt,
+                                ra
+                            )
+                        } else {
+                            format!(
+                                "{} $fd{}, $fs{}",
+                                NDS_MNEMONIC_FPU_2OP[mask_f2op + dp_insn],
+                                rt,
+                                ra
+                            )
+                        };
+                    }
+                    0x1 | 0x5 => {
+                        return format!(
+                            "{} $f{}{}, $f{}{}",
+                            NDS_MNEMONIC_FPU_2OP[mask_f2op + dp_insn],
+                            wd,
+                            rt,
+                            wd,
+                            ra
+                        );
+                    }
+                    0x8 | 0xc => {
+                        return format!(
+                            "{} $f{}{}, $fs{}",
+                            NDS_MNEMONIC_FPU_2OP[mask_f2op + dp_insn],
+                            wd,
+                            rt,
+                            ra
+                        );
+                    }
+                    0x10 | 0x14 | 0x18 | 0x1c => {
+                        return format!(
+                            "{} $fs{}, $f{}{}",
+                            NDS_MNEMONIC_FPU_2OP[mask_f2op + dp_insn],
+                            rt,
+                            wd,
+                            ra
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if op == 0x0 || op == 0x8 || op == 0x1 {
+        match mask_sub_op {
+            0x0 => return format!("fmfsr {}, $fs{}", g[rt], ra),
+            0x1 => return format!("fmfdr {}, $fd{}", g[rt], ra),
+            0xc => {
+                return if mask_cfg != 0 {
+                    format!("fmfcsr {}", g[rt])
+                } else {
+                    format!("fmfcfg {}", g[rt])
+                };
+            }
+            _ => {}
+        }
+    }
+    if op == 0x9 {
+        match mask_sub_op {
+            0x0 => return format!("fmtsr {}, $fs{}", g[rt], ra),
+            0x1 => return format!("fmtdr {}, $fd{}", g[rt], ra),
+            0xc => return format!("fmtcsr {}", g[rt]),
+            _ => {}
+        }
+    }
+    match op {
+        // Unmatched fs1/fd1/mfcp forms fall through to fls, and
+        // unmatched mtcp forms fall through to fss.
+        0x0 | 0x1 | 0x2 | 0x8 => {
+            if mask_bi {
+                format!("fls.bi $fs{}, [{}], ({} << {})", rt, g[ra], g[rb], sv)
+            } else {
+                format!("fls $fs{}, [{} + ({} << {})]", rt, g[ra], g[rb], sv)
+            }
+        }
+        0x3 => {
+            if mask_bi {
+                format!("fld.bi $fd{}, [{}], ({} << {})", rt, g[ra], g[rb], sv)
+            } else {
+                format!("fld $fd{}, [{} + ({} << {})]", rt, g[ra], g[rb], sv)
+            }
+        }
+        0x4 => {
+            let name = if mask_sub_op < 10 {
+                NDS_MNEMONIC_FS2_CMP[mask_sub_op]
+            } else {
+                "fs2cmp?"
+            };
+            format!("{name} $fs{rt}, $fs{ra}, $fs{rb}")
+        }
+        0x9 | 0xa => {
+            if mask_bi {
+                format!("fss.bi $fs{}, [{}], ({} << {})", rt, g[ra], g[rb], sv)
+            } else {
+                format!("fss $fs{}, [{} + ({} << {})]", rt, g[ra], g[rb], sv)
+            }
+        }
+        0xb => {
+            if mask_bi {
+                format!("fsd.bi $fd{}, [{}], ({} << {})", rt, g[ra], g[rb], sv)
+            } else {
+                format!("fsd $fd{}, [{} + ({} << {})]", rt, g[ra], g[rb], sv)
+            }
+        }
+        0xc => {
+            if mask_sub_op < 8 {
+                format!(
+                    "{} $fs{}, $fd{}, $fd{}",
+                    NDS_MNEMONIC_FD2_CMP[mask_sub_op], rt, ra, rb
+                )
+            } else {
+                format!("fd2cmp{} $fs{}, $fd{}, $fd{}", mask_sub_op, rt, ra, rb)
+            }
+        }
+        _ => String::new(),
+    }
+}
+fn nds_print32(pc: u64, insn: u32) -> String {
+    let op = nds_gf(insn, 25, 6) as usize;
+    let rt = nds_gf(insn, 20, 5) as usize;
+    let ra = nds_gf(insn, 15, 5) as usize;
+    let rb = nds_gf(insn, 10, 5) as usize;
+    let imm15s = nds_imms(insn, 15);
+    let imm15u = insn & 32767;
+    let g = NDS_GPR_MAP;
+    match op {
+        0x0 | 0x1 | 0x2 | 0x3 | 0x8 | 0x9 | 0xa | 0xb | 0x10 | 0x11 | 0x12 => format!(
+            "{} {}, [{} + #{}]",
+            NDS_MNEMONIC_OP6[op],
+            g[rt],
+            g[ra],
+            imm15s << (op & 3)
+        ),
+        0x4 | 0x5 | 0x6 | 0x7 | 0xc | 0xd | 0xe | 0xf | 0x14 | 0x15 | 0x16 => format!(
+            "{} {}, [{}], #{}",
+            NDS_MNEMONIC_OP6[op],
+            g[rt],
+            g[ra],
+            imm15s << (op & 3)
+        ),
+        0x13 => {
+            let (wd, shift) = if rt & 0x10 != 0 { ('d', 3) } else { ('w', 2) };
+            format!(
+                "{}.{} {}, [{} + #{}]",
+                NDS_MNEMONIC_OP6[op],
+                wd,
+                NDS_KEYWORD_DPREF[rt & 0xf],
+                g[ra],
+                imm15s << shift
+            )
+        }
+        0x17 => format!(
+            "{} {}, [+ {}]",
+            if insn & (1 << 19) != 0 {
+                "lbsi.gp"
+            } else {
+                "lbi.gp"
+            },
+            g[rt],
+            nds_imms(insn, 19)
+        ),
+        0x18..=0x1b => {
+            if nds_gf(insn, 13, 2) == 0 {
+                let ls = if op & 1 != 0 { 's' } else { 'l' };
+                let wd = if op & 2 != 0 { 'd' } else { 's' };
+                if insn & (1 << 12) != 0 {
+                    format!(
+                        "f{ls}{wd}i.bi $f{wd}{}, [{}], {}",
+                        rt,
+                        g[ra],
+                        nds_imms(insn, 12) << 2
+                    )
+                } else {
+                    format!(
+                        "f{ls}{wd}i $f{wd}{}, [{} + {}]",
+                        rt,
+                        g[ra],
+                        nds_imms(insn, 12) << 2
+                    )
+                }
+            } else {
+                let ls = if op & 1 != 0 { 's' } else { 'l' };
+                let wd = if op & 2 != 0 { 'd' } else { 'w' };
+                let cp = nds_gf(insn, 13, 2);
+                if insn & (1 << 12) != 0 {
+                    format!(
+                        "cp{ls}{wd}i cp{cp}, $cpr{}, [{}], {}",
+                        rt,
+                        g[ra],
+                        nds_imms(insn, 12) << 2
+                    )
+                } else {
+                    format!(
+                        "cp{ls}{wd}i cp{cp}, $cpr{}, [{} + {}]",
+                        rt,
+                        g[ra],
+                        nds_imms(insn, 12) << 2
+                    )
+                }
+            }
+        }
+        0x1c => nds_print32_mem(insn),
+        0x1d => {
+            let enb4 = nds_gf(insn, 6, 4);
+            let ls = if insn & (1 << 5) != 0 { 's' } else { 'l' };
+            let ab = if insn & (1 << 4) != 0 { 'a' } else { 'b' };
+            let mut di = if insn & (1 << 3) != 0 { "d" } else { "i" };
+            let m = if insn & (1 << 2) != 0 { "m" } else { "" };
+            if insn & 3 == 2 {
+                di = "";
+            }
+            format!(
+                "{ls}mw{}.{ab}{di}{m} {}, [{}], {}, 0x{:x}",
+                ["", "a", "zb", "?"][(insn & 3) as usize],
+                g[rt],
+                g[ra],
+                g[rb],
+                enb4
+            )
+        }
+        0x1e => {
+            let sub = nds_gf(insn, 17, 3) as usize;
+            if sub <= 5 {
+                format!(
+                    "{} {}, [+ {}]",
+                    NDS_MNEMONIC_HWGP[sub],
+                    g[rt],
+                    nds_imms(insn, 18) << 1
+                )
+            } else {
+                format!(
+                    "{} {}, [+ {}]",
+                    NDS_MNEMONIC_HWGP[sub],
+                    g[rt],
+                    nds_imms(insn, 17) << 2
+                )
+            }
+        }
+        0x1f => {
+            if insn & (1 << 19) != 0 {
+                format!("addi.gp {}, {}", g[rt], nds_imms(insn, 19))
+            } else {
+                format!("sbi.gp {}, [+ {}]", g[rt], nds_imms(insn, 19))
+            }
+        }
+        0x20 => nds_print32_alu1(insn),
+        0x21 => nds_print32_alu2(insn),
+        0x22 => format!("movi {}, {}", g[rt], nds_imms(insn, 20)),
+        0x23 => format!("sethi {}, 0x{:x}", g[rt], insn & ((1 << 20) - 1)),
+        0x24 => format!(
+            "{} {}",
+            if insn & (1 << 24) != 0 { "jal" } else { "j" },
+            nds_addr(pc, nds_imms(insn, 24) << 1)
+        ),
+        0x25 => nds_print32_jreg(insn),
+        0x26 => format!(
+            "{} {}, {}, {}",
+            if insn & (1 << 14) != 0 { "bne" } else { "beq" },
+            g[rt],
+            g[ra],
+            nds_addr(pc, nds_imms(insn, 14) << 1)
+        ),
+        0x27 => format!(
+            "{} {}, {}",
+            NDS_MNEMONIC_BR2[nds_gf(insn, 16, 4) as usize],
+            g[rt],
+            nds_addr(pc, nds_imms(insn, 16) << 1)
+        ),
+        0x28 | 0x2e | 0x2f | 0x29 => {
+            format!("{} {}, {}, {}", NDS_MNEMONIC_OP6[op], g[rt], g[ra], imm15s)
+        }
+        0x2a | 0x2b | 0x2c | 0x33 => {
+            format!("{} {}, {}, {}", NDS_MNEMONIC_OP6[op], g[rt], g[ra], imm15u)
+        }
+        0x2d => {
+            let imm11 = {
+                let v = nds_gf(insn, 8, 11) as i32;
+                (v ^ (1 << 10)) - (1 << 10)
+            };
+            format!(
+                "{} {}, {}, {}",
+                if insn & (1 << 19) != 0 {
+                    "bnec"
+                } else {
+                    "beqc"
+                },
+                g[rt],
+                imm11,
+                nds_addr(pc, nds_imms(insn, 8) << 1)
+            )
+        }
+        0x30 => {
+            // aext: mnemonic_op6 only, no print case in the reference
+            // switch, so the text stays empty.
+            String::new()
+        }
+        0x32 => nds_print32_misc(insn),
+        0x35 => nds_print32_fpu(insn),
+        _ => String::new(),
+    }
+}
+fn decode_nds32(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let mut buf = [0u8; 4];
+    buf[..bytes.len().min(4)].copy_from_slice(&bytes[..bytes.len().min(4)]);
+    let (size, text) = if buf[0] & 0x80 != 0 {
+        (
+            2,
+            nds_print16(base, u16::from_be_bytes([buf[0], buf[1]]) as u32),
+        )
+    } else {
+        (4, nds_print32(base, u32::from_be_bytes(buf)))
+    };
+    let left = bytes.len().min(size);
+    if bytes[..left].iter().all(|&b| b == 0xff) {
+        return Ok(invalid_insn(base, bytes, size));
+    }
+    if text.is_empty() {
+        return Ok(split_insn(base, bytes, size, "invalid?".to_string()));
+    }
+    if text.contains("unknown") {
+        return Ok(invalid_insn(base, bytes, size));
+    }
+    let text = text.replace(['$', '#'], "").replace("+ -", "-");
+    Ok(split_insn(base, bytes, size, text))
+}
+
+const CRIS_SPEC: &[(&str, u32, u32, u32, bool)] = &[
+    ("bz", 0, 1, 12, false),
+    ("p0", 0, 1, 0, false),
+    ("vr", 1, 1, 0, false),
+    ("p1", 1, 1, 0, false),
+    ("pid", 2, 1, 12, false),
+    ("p2", 2, 1, 12, false),
+    ("p2", 2, 1, 1, false),
+    ("srs", 3, 1, 12, false),
+    ("p3", 3, 1, 12, false),
+    ("p3", 3, 1, 1, false),
+    ("wz", 4, 2, 12, false),
+    ("p4", 4, 2, 0, false),
+    ("ccr", 5, 2, 7, false),
+    ("exs", 5, 4, 12, false),
+    ("p5", 5, 2, 7, false),
+    ("p5", 5, 4, 12, false),
+    ("dcr0", 6, 2, 2, false),
+    ("eda", 6, 4, 12, false),
+    ("p6", 6, 2, 2, false),
+    ("p6", 6, 4, 12, false),
+    ("dcr1/mof", 7, 4, 11, true),
+    ("dcr1/mof", 7, 2, 2, true),
+    ("mof", 7, 4, 11, false),
+    ("dcr1", 7, 2, 2, false),
+    ("p7", 7, 4, 11, false),
+    ("p7", 7, 2, 2, false),
+    ("dz", 8, 4, 12, false),
+    ("p8", 8, 4, 0, false),
+    ("ibr", 9, 4, 7, false),
+    ("ebp", 9, 4, 12, false),
+    ("p9", 9, 4, 0, false),
+    ("irp", 10, 4, 7, false),
+    ("erp", 10, 4, 12, false),
+    ("p10", 10, 4, 0, false),
+    ("srp", 11, 4, 0, false),
+    ("p11", 11, 4, 0, false),
+    ("bar/dtp0", 12, 4, 1, true),
+    ("nrp", 12, 4, 12, false),
+    ("bar", 12, 4, 9, false),
+    ("dtp0", 12, 4, 2, false),
+    ("p12", 12, 4, 0, false),
+    ("dccr/dtp1", 13, 4, 1, true),
+    ("ccs", 13, 4, 12, false),
+    ("dccr", 13, 4, 9, false),
+    ("dtp1", 13, 4, 2, false),
+    ("p13", 13, 4, 0, false),
+    ("brp", 14, 4, 8, false),
+    ("usp", 14, 4, 12, false),
+    ("p14", 14, 4, 3, false),
+    ("usp", 15, 4, 10, false),
+    ("spc", 15, 4, 12, false),
+    ("p15", 15, 4, 11, false),
+];
+const CRIS_CC: &[&str] = &[
+    "hs", "lo", "ne", "eq", "vc", "vs", "pl", "mi", "ls", "hi", "ge", "lt", "gt", "le", "a", "wf",
+];
+// (name, match, lose, args, imm_size, version)
+const CRIS_OPS: &[(&str, u32, u32, &str, u32, u32)] = &[
+    ("abs", 1712, 2368, "r,R", 0, 0),
+    ("add", 1536, 2496, "m r,R", 0, 0),
+    ("add", 2560, 448, "m s,R", 5, 0),
+    ("add", 2560, 448, "m S,D", 0, 7),
+    ("add", 2560, 1472, "m S,R,r", 0, 7),
+    ("add", 2560, 448, "m s,R", 5, 12),
+    ("addc", 1392, 2688, "r,R", 1, 12),
+    ("addc", 2464, 592, "s,R", 1, 12),
+    ("addi", 1344, 2688, "x,r,A", 0, 12),
+    ("addi", 1280, 2752, "x,r", 0, 0),
+    ("addoq", 256, 3584, "Q,A", 0, 12),
+    ("addo", 2368, 640, "m s,R,A", 3, 12),
+    ("addo", 256, 3584, "O,A", 0, 12),
+    ("addq", 512, 3520, "I,R", 0, 0),
+    ("adds", 1056, 3008, "z r,R", 0, 0),
+    ("adds", 2080, 960, "z s,R", 5, 0),
+    ("adds", 2080, 960, "z S,D", 0, 7),
+    ("adds", 2080, 1984, "z S,R,r", 0, 7),
+    ("addu", 1024, 3040, "z r,R", 0, 0),
+    ("addu", 2048, 992, "z s,R", 5, 0),
+    ("addu", 2048, 992, "z S,D", 0, 7),
+    ("addu", 2048, 2016, "z S,R,r", 0, 7),
+    ("and", 1792, 2240, "m r,R", 0, 0),
+    ("and", 2816, 192, "m s,R", 5, 0),
+    ("and", 2816, 192, "m S,D", 0, 7),
+    ("and", 2816, 1216, "m S,R,r", 0, 7),
+    ("andq", 768, 3264, "i,R", 0, 0),
+    ("asr", 1920, 2112, "m r,R", 0, 0),
+    ("asrq", 928, 3136, "c,R", 0, 0),
+    ("ax", 5552, 59983, "", 0, 0),
+    ("b", 3583, 512, "b", 0, 0),
+    ("ba", 57344, 7936, "o", 0, 0),
+    ("ba", 3775, 61760, "n", 1, 12),
+    ("bas", 3775, 320, "n,P", 1, 12),
+    ("basc", 3839, 256, "n,P", 1, 12),
+    ("bcc", 0, 65280, "o", 0, 0),
+    ("bcs", 4096, 61184, "o", 0, 0),
+    ("bdap", 2368, 640, "pm s,R", 3, 7),
+    ("bdap", 256, 3584, "pO", 0, 7),
+    ("beq", 12288, 52992, "o", 0, 0),
+    ("bwf", 61440, 3840, "o", 0, 10),
+    ("bext", 61440, 3840, "o", 0, 2),
+    ("bge", 40960, 24320, "o", 0, 0),
+    ("bgt", 49152, 16128, "o", 0, 0),
+    ("bhi", 36864, 28416, "o", 0, 0),
+    ("bhs", 0, 65280, "o", 0, 0),
+    ("biap", 1344, 2688, "pm r,R", 0, 7),
+    ("ble", 53248, 12032, "o", 0, 0),
+    ("blo", 4096, 61184, "o", 0, 0),
+    ("bls", 32768, 32512, "o", 0, 0),
+    ("blt", 45056, 20224, "o", 0, 0),
+    ("bmi", 28672, 36608, "o", 0, 0),
+    ("bmod", 2736, 320, "s,R", 1, 6),
+    ("bmod", 2736, 320, "S,D", 0, 6),
+    ("bmod", 2736, 1344, "S,R,r", 0, 6),
+    ("bne", 8192, 57088, "o", 0, 0),
+    ("bound", 1472, 2560, "m r,R", 0, 0),
+    ("bound", 2496, 512, "m s,R", 5, 7),
+    ("bound", 3535, 512, "m Y,R", 5, 0),
+    ("bound", 2496, 512, "m S,D", 0, 7),
+    ("bound", 2496, 1536, "m S,R,r", 0, 7),
+    ("bpl", 24576, 40704, "o", 0, 0),
+    ("break", 59696, 5824, "C", 0, 3),
+    ("bsb", 61440, 3840, "o", 0, 12),
+    ("bsr", 48831, 16704, "n", 1, 12),
+    ("bsrc", 48895, 16640, "n", 1, 12),
+    ("bstore", 2800, 256, "s,R", 1, 1),
+    ("bstore", 2800, 256, "S,D", 0, 1),
+    ("bstore", 2800, 1280, "S,R,r", 0, 1),
+    ("btst", 1264, 2816, "r,R", 0, 0),
+    ("btstq", 896, 3168, "c,R", 0, 0),
+    ("bvc", 16384, 48896, "o", 0, 0),
+    ("bvs", 20480, 44800, "o", 0, 0),
+    ("clear", 1648, 14720, "M r", 0, 0),
+    ("clear", 2672, 12672, "M y", 0, 0),
+    ("clear", 2672, 12672, "M S", 0, 7),
+    ("clearf", 1520, 2560, "f", 0, 0),
+    ("cmp", 1728, 2304, "m r,R", 0, 0),
+    ("cmp", 2752, 256, "m s,R", 5, 0),
+    ("cmp", 2752, 256, "m S,D", 0, 7),
+    ("cmpq", 704, 3328, "i,R", 0, 0),
+    ("cmps", 2272, 768, "z s,R", 5, 0),
+    ("cmps", 2272, 768, "z S,D", 0, 7),
+    ("cmpu", 2240, 800, "z s,R", 5, 0),
+    ("cmpu", 2240, 800, "z S,D", 0, 7),
+    ("di", 9712, 55823, "", 0, 0),
+    ("dip", 2416, 62080, "ps", 1, 7),
+    ("div", 2432, 1600, "m R,r", 5, 0),
+    ("dstep", 1776, 2304, "r,R", 0, 0),
+    ("ei", 9648, 55887, "", 0, 0),
+    ("fidxd", 2736, 62784, "[r]", 0, 12),
+    ("fidxi", 3376, 62144, "[r]", 0, 12),
+    ("ftagd", 6832, 58688, "[r]", 0, 12),
+    ("ftagi", 7472, 58048, "[r]", 0, 12),
+    ("halt", 63792, 1743, "", 0, 12),
+    ("jas", 2480, 1600, "r,P", 0, 12),
+    ("jas", 3519, 576, "N,P", 1, 12),
+    ("jasc", 2864, 1216, "r,P", 0, 12),
+    ("jasc", 3903, 192, "N,P", 1, 12),
+    ("jbrc", 27056, 38464, "r", 0, 9),
+    ("jbrc", 26928, 37568, "s", 1, 9),
+    ("jbrc", 26928, 37568, "S", 0, 9),
+    ("jir", 43440, 22080, "r", 0, 9),
+    ("jir", 43312, 21184, "s", 1, 9),
+    ("jir", 43312, 21184, "S", 0, 9),
+    ("jirc", 10672, 54848, "r", 0, 9),
+    ("jirc", 10544, 53952, "s", 1, 9),
+    ("jirc", 10544, 53952, "S", 0, 9),
+    ("jsr", 47536, 17984, "r", 0, 0),
+    ("jsr", 47408, 17088, "s", 1, 7),
+    ("jsr", 48575, 16960, "N", 1, 12),
+    ("jsr", 47408, 17088, "S", 0, 7),
+    ("jsrc", 14768, 50752, "r", 0, 9),
+    ("jsrc", 14640, 49856, "s", 1, 9),
+    ("jsrc", 14640, 49856, "S", 0, 9),
+    ("jsrc", 47920, 17600, "r", 0, 12),
+    ("jsrc", 48959, 16576, "N", 1, 12),
+    ("jump", 2480, 63040, "r", 0, 0),
+    ("jump", 2352, 62144, "s", 1, 7),
+    ("jump", 2352, 62144, "S", 0, 7),
+    ("jump", 2544, 1551, "P", 0, 12),
+    ("jump", 3519, 62016, "N", 1, 12),
+    ("jmpu", 35120, 29376, "s", 1, 10),
+    ("jmpu", 35120, 29376, "S", 0, 10),
+    ("lapc", 2416, 1664, "U,R", 0, 12),
+    ("lapc", 3455, 640, "dn,R", 1, 12),
+    ("lapcq", 2416, 1664, "u,R", 0, 12),
+    ("lsl", 1216, 2816, "m r,R", 0, 0),
+    ("lslq", 960, 3104, "c,R", 0, 0),
+    ("lsr", 1984, 2048, "m r,R", 0, 0),
+    ("lsrq", 992, 3072, "c,R", 0, 0),
+    ("lz", 1840, 2240, "r,R", 0, 3),
+    ("mcp", 2032, 2048, "P,r", 0, 12),
+    ("move", 1600, 2432, "m r,R", 0, 0),
+    ("move", 2624, 384, "m s,R", 5, 0),
+    ("move", 2624, 384, "m S,D", 0, 7),
+    ("move", 1584, 2496, "r,P", 0, 0),
+    ("move", 1648, 2432, "P,r", 0, 0),
+    ("move", 3008, 0, "m R,y", 5, 0),
+    ("move", 3008, 0, "m D,S", 0, 7),
+    ("move", 2608, 448, "s,P", 2, 0),
+    ("move", 2608, 448, "S,P", 0, 7),
+    ("move", 2672, 384, "P,y", 2, 0),
+    ("move", 2672, 384, "P,S", 0, 7),
+    ("move", 2928, 1152, "r,T", 0, 12),
+    ("move", 3952, 128, "T,r", 0, 12),
+    ("movem", 3056, 0, "R,y", 1, 0),
+    ("movem", 3056, 0, "D,S", 0, 7),
+    ("movem", 2992, 64, "s,R", 1, 0),
+    ("movem", 2992, 64, "S,D", 0, 7),
+    ("moveq", 576, 3456, "i,R", 0, 0),
+    ("movs", 1120, 2944, "z r,R", 0, 0),
+    ("movs", 2144, 896, "z s,R", 5, 0),
+    ("movs", 2144, 896, "z S,D", 0, 7),
+    ("movu", 1088, 2976, "z r,R", 0, 0),
+    ("movu", 2112, 928, "z s,R", 5, 0),
+    ("movu", 2112, 928, "z S,D", 0, 7),
+    ("mstep", 2032, 2048, "r,R", 0, 7),
+    ("muls", 3328, 704, "m r,R", 0, 11),
+    ("mulu", 2304, 1728, "m r,R", 0, 11),
+    ("neg", 1408, 2624, "m r,R", 0, 0),
+    ("nop", 1295, 64240, "", 0, 7),
+    ("nop", 1456, 64079, "", 0, 12),
+    ("not", 34672, 30848, "r", 0, 0),
+    ("or", 1856, 2176, "m r,R", 0, 0),
+    ("or", 2880, 128, "m s,R", 5, 0),
+    ("or", 2880, 128, "m S,D", 0, 7),
+    ("or", 2880, 1152, "m S,R,r", 0, 7),
+    ("orq", 832, 3200, "i,R", 0, 0),
+    ("pop", 3694, 401, "!R", 0, 7),
+    ("pop", 3646, 449, "!P", 0, 7),
+    ("push", 4078, 17, "BR", 0, 7),
+    ("push", 3710, 385, "BP", 0, 7),
+    ("rbf", 15152, 49344, "y", 0, 10),
+    ("rbf", 15152, 49344, "S", 0, 10),
+    ("rfe", 10544, 54991, "", 0, 12),
+    ("rfg", 18736, 46799, "", 0, 12),
+    ("rfn", 22832, 42703, "", 0, 12),
+    ("ret", 46719, 18816, "", 0, 7),
+    ("ret", 47600, 17935, "", 0, 12),
+    ("retb", 59007, 6528, "", 0, 7),
+    ("rete", 43504, 22031, "", 0, 12),
+    ("reti", 42623, 22912, "", 0, 7),
+    ("retn", 51696, 13839, "", 0, 12),
+    ("sbfs", 15216, 49280, "y", 0, 10),
+    ("sbfs", 15216, 49280, "S", 0, 10),
+    ("sa", 58672, 6848, "r", 0, 0),
+    ("ssb", 62768, 2752, "r", 0, 12),
+    ("scc", 1328, 64192, "r", 0, 0),
+    ("scs", 5424, 60096, "r", 0, 0),
+    ("seq", 13616, 51904, "r", 0, 0),
+    ("setf", 1456, 2624, "f", 0, 0),
+    ("sfe", 14640, 50895, "", 0, 12),
+    ("swf", 62768, 2752, "r", 0, 10),
+    ("sext", 62768, 2752, "r", 0, 2),
+    ("sge", 42288, 23232, "r", 0, 0),
+    ("sgt", 50480, 15040, "r", 0, 0),
+    ("shi", 38192, 27328, "r", 0, 0),
+    ("shs", 1328, 64192, "r", 0, 0),
+    ("sle", 54576, 10944, "r", 0, 0),
+    ("slo", 5424, 60096, "r", 0, 0),
+    ("sls", 34096, 31424, "r", 0, 0),
+    ("slt", 46384, 19136, "r", 0, 0),
+    ("smi", 30000, 35520, "r", 0, 0),
+    ("sne", 9520, 56000, "r", 0, 0),
+    ("spl", 25904, 39616, "r", 0, 0),
+    ("sub", 1664, 2368, "m r,R", 0, 0),
+    ("sub", 2688, 320, "m s,R", 5, 0),
+    ("sub", 2688, 320, "m S,D", 0, 7),
+    ("sub", 2688, 1344, "m S,R,r", 0, 7),
+    ("subq", 640, 3392, "I,R", 0, 0),
+    ("subs", 1184, 2880, "z r,R", 0, 0),
+    ("subs", 2208, 832, "z s,R", 5, 0),
+    ("subs", 2208, 832, "z S,D", 0, 7),
+    ("subs", 2208, 1856, "z S,R,r", 0, 7),
+    ("subu", 1152, 2912, "z r,R", 0, 0),
+    ("subu", 2176, 864, "z s,R", 5, 0),
+    ("subu", 2176, 864, "z S,D", 0, 7),
+    ("subu", 2176, 1888, "z S,R,r", 0, 7),
+    ("svc", 17712, 47808, "r", 0, 0),
+    ("svs", 21808, 43712, "r", 0, 0),
+    ("swapn", 34672, 30848, "r", 0, 5),
+    ("swapw", 18288, 47232, "r", 0, 5),
+    ("swapnw", 51056, 14464, "r", 0, 5),
+    ("swapb", 10096, 55424, "r", 0, 5),
+    ("swapnb", 42864, 22656, "r", 0, 5),
+    ("swapwb", 26480, 39040, "r", 0, 5),
+    ("swapnwb", 59248, 6272, "r", 0, 5),
+    ("swapr", 6000, 59520, "r", 0, 5),
+    ("swapnr", 38768, 26752, "r", 0, 5),
+    ("swapwr", 22384, 43136, "r", 0, 5),
+    ("swapnwr", 55152, 10368, "r", 0, 5),
+    ("swapbr", 14192, 51328, "r", 0, 5),
+    ("swapnbr", 46960, 18560, "r", 0, 5),
+    ("swapwbr", 30576, 34944, "r", 0, 5),
+    ("swapnwbr", 63344, 2176, "r", 0, 5),
+    ("test", 1600, 2432, "m D", 0, 7),
+    ("test", 2944, 61504, "m y", 5, 0),
+    ("test", 2944, 61504, "m S", 0, 7),
+    ("xor", 1968, 2112, "r,R", 0, 0),
+];
+// (bits, shift, extract, flags)
+const V850_OPERANDS: &[(i32, i64, &str, u32)] = &[
+    (0, 0, "NULL", 0),
+    (5, 0, "NULL", 1),
+    (5, 0, "NULL", 131073),
+    (4, 1, "NULL", 32769),
+    (5, 0, "NULL", 1048577),
+    (5, 0, "NULL", 2097153),
+    (5, 11, "NULL", 1),
+    (5, 11, "NULL", 131073),
+    (4, 12, "NULL", 32769),
+    (5, 16, "NULL", 131073),
+    (5, 27, "NULL", 1),
+    (5, 27, "NULL", 131073),
+    (4, 28, "NULL", 32769),
+    (4, 28, "NULL", 163841),
+    (5, 0, "extract_r4", 1),
+    (4, 17, "NULL", 32769),
+    (2, 0, "extract_spe", 1),
+    (0, 0, "NULL", 2),
+    (-1, 4292870145, "NULL", 8),
+    (5, 0, "NULL", 4),
+    (0, 0, "extract_SRSEL1", 4),
+    (5, 11, "NULL", 4),
+    (0, 0, "extract_SRSEL2", 4),
+    (3, 17, "NULL", 0),
+    (4, 0, "NULL", 16),
+    (4, 17, "NULL", 524304),
+    (4, 17, "NULL", 16),
+    (4, 27, "NULL", 32),
+    (1, 3, "NULL", 0),
+    (1, 0, "NULL", 0),
+    (2, 17, "NULL", 0),
+    (2, 0, "NULL", 0),
+    (2, 2, "NULL", 0),
+    (3, 11, "NULL", 0),
+    (3, 17, "NULL", 0),
+    (3, 0, "NULL", 0),
+    (4, 0, "NULL", 0),
+    (4, 11, "NULL", 262144),
+    (4, 0, "NULL", 8192),
+    (5, 0, "NULL", 4096),
+    (5, 0, "extract_i5div1", 0),
+    (5, 0, "extract_i5div2", 0),
+    (5, 0, "extract_i5div3", 0),
+    (5, 0, "NULL", 0),
+    (5, 1, "NULL", 0),
+    (5, 0, "extract_d5_4", 8192),
+    (6, 0, "NULL", 0),
+    (7, 0, "NULL", 8192),
+    (8, 0, "extract_d8_7", 8192),
+    (8, 0, "extract_d8_6", 8192),
+    (8, 0, "extract_v8", 0),
+    (9, 0, "extract_i9", 4096),
+    (9, 0, "extract_u9", 0),
+    (9, 0, "extract_d9", 28672),
+    (9, 0, "extract_d9", 30720),
+    (16, 16, "NULL", 4096),
+    (16, 32, "NULL", 4224),
+    (16, 16, "NULL", 256),
+    (16, 16, "NULL", 0),
+    (16, 16, "NULL", 12288),
+    (16, 0, "extract_d16_16", 12288),
+    (16, 0, "extract_d16_15", 12288),
+    (16, 0, "extract_u16_loop", 16803840),
+    (17, 0, "extract_d17_16", 28672),
+    (22, 0, "extract_d22", 28672),
+    (23, 0, "extract_d23", 12800),
+    (23, 0, "extract_d23", 12800),
+    (32, 32, "NULL", 1024),
+    (32, 32, "NULL", 13312),
+    (32, 32, "NULL", 29696),
+    (0, 0, "extract_POS_U", 0),
+    (0, 0, "extract_POS_L", 0),
+    (0, 0, "extract_POS_L", 0),
+    (0, 0, "extract_WIDTH_U", 0),
+    (0, 0, "extract_WIDTH_M", 0),
+    (0, 0, "extract_WIDTH_L", 0),
+    (5, 27, "extract_SELID", 0),
+    (5, 11, "NULL", 0),
+    (4, 0, "NULL", 0),
+    (0, 0, "extract_VECTOR8", 0),
+    (0, 0, "extract_VECTOR5", 0),
+    (5, 0, "NULL", 64),
+    (5, 11, "NULL", 64),
+    (0, 0, "extract_CACHEOP", 4194304),
+    (0, 0, "extract_PREFOP", 8388608),
+    (0, 0, "extract_IMM10U", 0),
+];
+// (name, opcode, mask, operands, memop, processors)
+type V850Op = (&'static str, u32, u32, &'static [usize], u32, u32);
+const V850_OPS: &[V850Op] = &[
+    ("add", 448, 2016, &[1, 6], 0, 63),
+    ("add", 576, 2016, &[39, 6], 0, 63),
+    ("addi", 1536, 2016, &[55, 1, 6], 0, 63),
+    ("adf", 60819424, 132188128, &[25, 1, 6, 10], 0, 56),
+    ("and", 320, 2016, &[1, 6], 0, 63),
+    ("andi", 1728, 2016, &[58, 1, 6], 0, 63),
+    ("bge", 1422, 1935, &[54], 0, 63),
+    ("bgt", 1423, 1935, &[54], 0, 63),
+    ("ble", 1415, 1935, &[54], 0, 63),
+    ("blt", 1414, 1935, &[54], 0, 63),
+    ("bh", 1419, 1935, &[54], 0, 63),
+    ("bl", 1409, 1935, &[54], 0, 63),
+    ("bnh", 1411, 1935, &[54], 0, 63),
+    ("bnl", 1417, 1935, &[54], 0, 63),
+    ("be", 1410, 1935, &[54], 0, 63),
+    ("bne", 1418, 1935, &[54], 0, 63),
+    ("bc", 1409, 1935, &[54], 0, 63),
+    ("bf", 1418, 1935, &[54], 0, 63),
+    ("bn", 1412, 1935, &[54], 0, 63),
+    ("bnc", 1417, 1935, &[54], 0, 63),
+    ("bnv", 1416, 1935, &[54], 0, 63),
+    ("bnz", 1418, 1935, &[54], 0, 63),
+    ("bp", 1420, 1935, &[54], 0, 63),
+    ("br", 1413, 1935, &[54], 0, 63),
+    ("bsa", 1421, 1935, &[54], 0, 63),
+    ("bt", 1410, 1935, &[54], 0, 63),
+    ("bv", 1408, 1935, &[54], 0, 63),
+    ("bz", 1410, 1935, &[54], 0, 63),
+    ("bge", 67566, 131055, &[63], 0, 32),
+    ("bgt", 67567, 131055, &[63], 0, 32),
+    ("ble", 67559, 131055, &[63], 0, 32),
+    ("blt", 67558, 131055, &[63], 0, 32),
+    ("bh", 67563, 131055, &[63], 0, 32),
+    ("bl", 67553, 131055, &[63], 0, 32),
+    ("bnh", 67555, 131055, &[63], 0, 32),
+    ("bnl", 67561, 131055, &[63], 0, 32),
+    ("be", 67554, 131055, &[63], 0, 32),
+    ("bne", 67562, 131055, &[63], 0, 32),
+    ("bc", 67553, 131055, &[63], 0, 32),
+    ("bf", 67562, 131055, &[63], 0, 32),
+    ("bn", 67556, 131055, &[63], 0, 32),
+    ("bnc", 67561, 131055, &[63], 0, 32),
+    ("bnv", 67560, 131055, &[63], 0, 32),
+    ("bnz", 67562, 131055, &[63], 0, 32),
+    ("bp", 67564, 131055, &[63], 0, 32),
+    ("br", 67557, 131055, &[63], 0, 32),
+    ("bsa", 67565, 131055, &[63], 0, 32),
+    ("bt", 67554, 131055, &[63], 0, 32),
+    ("bv", 67552, 131055, &[63], 0, 32),
+    ("bz", 67554, 131055, &[63], 0, 32),
+    ("bge17", 67566, 131055, &[63], 0, 160),
+    ("bgt17", 67567, 131055, &[63], 0, 160),
+    ("ble17", 67559, 131055, &[63], 0, 160),
+    ("blt17", 67558, 131055, &[63], 0, 160),
+    ("bh17", 67563, 131055, &[63], 0, 160),
+    ("bl17", 67553, 131055, &[63], 0, 160),
+    ("bnh17", 67555, 131055, &[63], 0, 160),
+    ("bnl17", 67561, 131055, &[63], 0, 160),
+    ("be17", 67554, 131055, &[63], 0, 160),
+    ("bne17", 67562, 131055, &[63], 0, 160),
+    ("bc17", 67553, 131055, &[63], 0, 160),
+    ("bf17", 67562, 131055, &[63], 0, 160),
+    ("bn17", 67556, 131055, &[63], 0, 160),
+    ("bnc17", 67561, 131055, &[63], 0, 160),
+    ("bnv17", 67560, 131055, &[63], 0, 160),
+    ("bnz17", 67562, 131055, &[63], 0, 160),
+    ("bp17", 67564, 131055, &[63], 0, 160),
+    ("br17", 67557, 131055, &[63], 0, 160),
+    ("bsa17", 67565, 131055, &[63], 0, 160),
+    ("bt17", 67554, 131055, &[63], 0, 160),
+    ("bv17", 67552, 131055, &[63], 0, 160),
+    ("bz17", 67554, 131055, &[63], 0, 160),
+    ("bsh", 54659040, 134154239, &[6, 10], 0, 62),
+    ("bsw", 54527968, 134154239, &[6, 10], 0, 62),
+    ("bins", 9439200, 133236704, &[1, 70, 73, 6], 0, 32),
+    ("bins", 11536352, 133236704, &[1, 71, 74, 6], 0, 32),
+    ("bins", 13633504, 133236704, &[1, 72, 75, 6], 0, 32),
+    ("binsu", 9439200, 133236704, &[1, 70, 73, 6], 0, 160),
+    ("binsm", 11536352, 133236704, &[1, 71, 74, 6], 0, 160),
+    ("binsl", 13633504, 133236704, &[1, 72, 75, 6], 0, 160),
+    ("cache", 23128032, 134211552, &[83, 1], 2, 32),
+    ("callt", 512, 65472, &[46], 0, 62),
+    ("caxi", 15599584, 134154208, &[1, 6, 10], 1, 56),
+    ("clr1", 34752, 51168, &[33, 59, 1], 3, 63),
+    ("clr1", 14944224, 4294903776, &[6, 1], 3, 62),
+    ("cmov", 52430816, 132188128, &[26, 1, 6, 10], 0, 62),
+    ("cmov", 50333664, 132188128, &[26, 39, 6, 10], 0, 62),
+    ("cmp", 480, 2016, &[1, 6], 0, 63),
+    ("cmp", 608, 2016, &[39, 6], 0, 63),
+    ("ctret", 21235680, 4294967295, &[0], 0, 62),
+    ("dbcp", 59456, 65535, &[0], 0, 32),
+    ("dbhvtrap", 57408, 65535, &[0], 0, 32),
+    ("dbpush", 23093216, 134217696, &[1, 10], 0, 32),
+    ("dbret", 21366752, 4294967295, &[0], 0, 62),
+    ("dbtag", 23121888, 134217696, &[85], 0, 32),
+    ("dbtrap", 63552, 65535, &[0], 0, 62),
+    ("di", 23070688, 4294967295, &[0], 0, 63),
+    ("dispose", 1600, 2097088, &[44, 18], 0, 62),
+    ("dispose", 1600, 65472, &[44, 18, 9], 3, 62),
+    ("div", 46139360, 134154208, &[1, 6, 10], 0, 62),
+    ("divh", 41945056, 134154208, &[1, 6, 10], 0, 62),
+    ("divh", 64, 2016, &[2, 7], 0, 63),
+    ("divhn", 41945056, 130222048, &[40, 1, 6, 10], 0, 126),
+    ("divhu", 42076128, 134154208, &[1, 6, 10], 0, 62),
+    ("divhun", 42076128, 130222048, &[40, 1, 6, 10], 0, 126),
+    ("divn", 46139360, 130222048, &[41, 1, 6, 10], 0, 126),
+    ("divq", 50071520, 134154208, &[1, 6, 10], 0, 56),
+    ("divqu", 50202592, 134154208, &[1, 6, 10], 0, 56),
+    ("divu", 46270432, 134154208, &[1, 6, 10], 0, 62),
+    ("divun", 46270432, 130222048, &[41, 1, 6, 10], 0, 126),
+    ("dst", 20187104, 4294967295, &[0], 0, 32),
+    ("ei", 23103456, 4294967295, &[0], 0, 63),
+    ("eiret", 21497824, 4294967295, &[0], 0, 56),
+    ("est", 20056032, 4294967295, &[0], 0, 32),
+    ("feret", 21628896, 4294967295, &[0], 0, 56),
+    ("fetrap", 64, 34815, &[37], 0, 56),
+    ("halt", 18876384, 4294967295, &[0], 0, 63),
+    ("hsh", 54921184, 134154239, &[6, 10], 0, 56),
+    ("hsw", 54790112, 134154239, &[6, 10], 0, 62),
+    ("hvcall", 1096865760, 1107296224, &[79], 0, 32),
+    ("hvtrap", 17827808, 4294967264, &[80], 0, 32),
+    ("jarl", 23119840, 134217696, &[1, 11], 1, 32),
+    ("jarl", 1920, 67520, &[64, 7], 0, 63),
+    ("jarl", 736, 65504, &[69, 2], 0, 56),
+    ("jarlr", 23119840, 134217696, &[1, 11], 1, 160),
+    ("jarl22", 1920, 67520, &[64, 7], 0, 191),
+    ("jarl32", 736, 65504, &[69, 2], 0, 184),
+    ("jarlw", 736, 65504, &[69, 2], 0, 184),
+    ("jmp", 1760, 131040, &[68, 1], 2, 32),
+    ("jmp", 1760, 65504, &[68, 1], 2, 24),
+    ("jmp", 96, 65504, &[1], 1, 63),
+    ("jmp22", 96, 65504, &[1], 1, 191),
+    ("jmp32", 1760, 65504, &[68, 1], 2, 184),
+    ("jmpw", 1760, 65504, &[68, 1], 2, 184),
+    ("jr", 1920, 131008, &[64], 0, 63),
+    ("jr", 736, 65535, &[69], 0, 56),
+    ("jr22", 1920, 131008, &[64], 0, 191),
+    ("jr32", 736, 65535, &[69], 0, 184),
+    ("jgt", 1423, 1935, &[54], 0, 63),
+    ("jge", 1422, 1935, &[54], 0, 63),
+    ("jlt", 1414, 1935, &[54], 0, 63),
+    ("jle", 1415, 1935, &[54], 0, 63),
+    ("jh", 1419, 1935, &[54], 0, 63),
+    ("jnh", 1411, 1935, &[54], 0, 63),
+    ("jl", 1409, 1935, &[54], 0, 63),
+    ("jnl", 1417, 1935, &[54], 0, 63),
+    ("je", 1410, 1935, &[54], 0, 63),
+    ("jne", 1418, 1935, &[54], 0, 63),
+    ("jv", 1408, 1935, &[54], 0, 63),
+    ("jnv", 1416, 1935, &[54], 0, 63),
+    ("jn", 1412, 1935, &[54], 0, 63),
+    ("jp", 1420, 1935, &[54], 0, 63),
+    ("jc", 1409, 1935, &[54], 0, 63),
+    ("jnc", 1417, 1935, &[54], 0, 63),
+    ("jz", 1410, 1935, &[54], 0, 63),
+    ("jnz", 1418, 1935, &[54], 0, 63),
+    ("jbr", 1413, 1935, &[54], 0, 63),
+    ("ldacc", 197396448, 4294903776, &[1, 6], 0, 120),
+    ("ld.b", 1792, 2016, &[59, 1, 6], 2, 63),
+    ("ld.b", 329600, 1048544, &[65, 1, 10], 2, 56),
+    ("ld.b23", 329600, 985056, &[65, 1, 10], 2, 184),
+    ("ld.bu", 67456, 67520, &[60, 1, 7], 2, 62),
+    ("ld.bu", 329632, 1048544, &[65, 1, 10], 2, 56),
+    ("ld.bu23", 329632, 985056, &[65, 1, 10], 2, 184),
+    ("ld.dw", 591776, 2097120, &[66, 1, 12], 2, 32),
+    ("ld.dw23", 591776, 2097120, &[66, 1, 12], 2, 160),
+    ("ld.h", 1824, 67552, &[61, 1, 6], 2, 63),
+    ("ld.h", 460672, 985056, &[66, 1, 10], 2, 56),
+    ("ld.h23", 460672, 985056, &[66, 1, 10], 2, 184),
+    ("ld.hu", 67552, 67552, &[61, 1, 7], 2, 62),
+    ("ld.hu", 460704, 985056, &[66, 1, 10], 2, 56),
+    ("ld.hu23", 460704, 985056, &[66, 1, 10], 2, 184),
+    ("ld.w", 67360, 67552, &[61, 1, 6], 2, 63),
+    ("ld.w", 591744, 2097120, &[66, 1, 10], 2, 56),
+    ("ld.w23", 591744, 2033632, &[66, 1, 10], 2, 184),
+    ("ldl.w", 58197984, 134217696, &[1, 10], 1, 32),
+    ("ldsr", 2099168, 134154208, &[1, 22, 76], 0, 32),
+    ("ldsr", 2099168, 134154208, &[1, 22], 0, 32),
+    ("ldsr", 2099168, 134154208, &[1, 21], 0, 31),
+    ("ldtc.gr", 3278816, 4294903776, &[1, 6], 0, 32),
+    ("ldtc.sr", 3147744, 134154208, &[1, 22, 76], 0, 32),
+    ("ldtc.sr", 3147744, 134154208, &[1, 22], 0, 32),
+    ("ldtc.vr", 137496544, 4294903776, &[1, 82], 0, 32),
+    ("ldtc.pc", 4164028384, 4294903776, &[1], 0, 32),
+    ("ldvc.sr", 3409888, 134154208, &[1, 22, 76], 0, 32),
+    ("ldvc.sr", 3409888, 134154208, &[1, 22], 0, 32),
+    ("loop", 67296, 131040, &[1, 62], 0, 32),
+    ("macacc", 197134304, 4294903776, &[1, 6], 0, 120),
+    ("mac", 62916576, 266405856, &[1, 6, 12, 15], 0, 56),
+    ("macu", 65013728, 266405856, &[1, 6, 12, 15], 0, 56),
+    ("macuacc", 197265376, 4294903776, &[1, 6], 0, 120),
+    ("mov", 0, 2016, &[1, 7], 0, 63),
+    ("mov", 512, 2016, &[39, 7], 0, 63),
+    ("mov", 1568, 65504, &[67, 1], 0, 62),
+    ("movl", 1568, 65504, &[67, 1], 0, 190),
+    ("movea", 1568, 2016, &[55, 1, 7], 0, 63),
+    ("movhi", 1600, 2016, &[55, 1, 7], 0, 63),
+    ("mul", 35653600, 134154208, &[1, 6, 10], 0, 62),
+    ("mul", 37750752, 130222048, &[51, 6, 10], 0, 62),
+    ("mulh", 736, 2016, &[39, 7], 0, 63),
+    ("mulh", 224, 2016, &[1, 7], 0, 63),
+    ("mulhi", 1760, 2016, &[55, 1, 7], 0, 63),
+    ("mulu", 35784672, 134154208, &[1, 6, 10], 0, 62),
+    ("mulu", 37881824, 130222048, &[52, 6, 10], 0, 62),
+    ("nop", 0, 65535, &[0], 0, 63),
+    ("not", 32, 2016, &[1, 6], 0, 63),
+    ("not1", 18368, 51168, &[33, 59, 1], 3, 63),
+    ("not1", 14813152, 4294903776, &[6, 1], 3, 62),
+    ("or", 256, 2016, &[1, 6], 0, 63),
+    ("ori", 1664, 2016, &[58, 1, 6], 0, 63),
+    ("popsp", 23095264, 134217696, &[1, 10], 0, 32),
+    ("pref", 23125984, 134217696, &[84, 1], 2, 32),
+    ("prepare", 198528, 2097088, &[18, 44, 16], 0, 62),
+    ("prepare", 722816, 2097088, &[18, 44, 56], 0, 62),
+    ("prepare", 1247104, 2097088, &[18, 44, 57], 0, 62),
+    ("prepare", 1771392, 2097088, &[18, 44, 67], 0, 62),
+    ("prepare", 67456, 2097088, &[18, 44], 0, 62),
+    ("pushsp", 23087072, 134217696, &[1, 10], 0, 32),
+    ("rotl", 12978144, 134154208, &[1, 6, 10], 0, 32),
+    ("rotl", 12847072, 134154208, &[43, 6, 10], 0, 32),
+    ("reti", 20973536, 4294967295, &[0], 0, 63),
+    ("sar", 10618848, 134154208, &[1, 6, 10], 0, 56),
+    ("sar", 672, 2016, &[43, 6], 0, 63),
+    ("sar", 10487776, 4294903776, &[1, 6], 0, 63),
+    ("sasf", 33556448, 4294903792, &[24, 6], 0, 62),
+    ("satadd", 62523360, 134154208, &[1, 6, 10], 0, 56),
+    ("satadd", 544, 2016, &[39, 7], 0, 63),
+    ("satadd", 192, 2016, &[1, 7], 0, 63),
+    ("satsub", 60426208, 134154208, &[1, 6, 10], 0, 56),
+    ("satsub", 160, 2016, &[1, 7], 0, 63),
+    ("satsubi", 1632, 2016, &[55, 1, 7], 0, 63),
+    ("satsubr", 128, 2016, &[1, 7], 0, 63),
+    ("sbf", 58722272, 132188128, &[25, 1, 6, 10], 0, 56),
+    ("sch0l", 56887264, 134154239, &[6, 10], 0, 56),
+    ("sch0r", 56625120, 134154239, &[6, 10], 0, 56),
+    ("sch1l", 57018336, 134154239, &[6, 10], 0, 56),
+    ("sch1r", 56756192, 134154239, &[6, 10], 0, 56),
+    ("sdivhn", 25167840, 130222048, &[42, 1, 6, 10], 0, 126),
+    ("sdivhun", 25298912, 130222048, &[42, 1, 6, 10], 0, 126),
+    ("sdivn", 29362144, 130222048, &[42, 1, 6, 10], 0, 126),
+    ("sdivun", 29493216, 130222048, &[42, 1, 6, 10], 0, 126),
+    ("set1", 1984, 51168, &[33, 59, 1], 3, 63),
+    ("set1", 14682080, 4294903776, &[6, 1], 3, 62),
+    ("setf", 2016, 4294903792, &[24, 6], 0, 63),
+    ("shl", 12716000, 134154208, &[1, 6, 10], 0, 56),
+    ("shl", 704, 2016, &[43, 6], 0, 63),
+    ("shl", 12584928, 4294903776, &[1, 6], 0, 63),
+    ("shr", 8521696, 134154208, &[1, 6, 10], 0, 56),
+    ("shr", 640, 2016, &[43, 6], 0, 63),
+    ("shr", 8390624, 4294903776, &[1, 6], 0, 63),
+    ("sld.b", 768, 1920, &[47, 17, 6], 2, 63),
+    ("sld.bu", 96, 2032, &[38, 17, 7], 2, 62),
+    ("sld.h", 1024, 1920, &[48, 17, 6], 2, 63),
+    ("sld.hu", 112, 2032, &[45, 17, 7], 2, 62),
+    ("sld.w", 1280, 1921, &[49, 17, 6], 2, 63),
+    ("snooze", 18878432, 4294967295, &[0], 0, 32),
+    ("sst.b", 896, 1920, &[6, 47, 17], 3, 63),
+    ("sst.h", 1152, 1920, &[6, 48, 17], 3, 63),
+    ("sst.w", 1281, 1921, &[6, 49, 17], 3, 63),
+    ("stacch", 197789664, 4294903807, &[6], 0, 120),
+    ("staccl", 197658592, 4294903807, &[6], 0, 120),
+    ("st.b", 1856, 2016, &[6, 59, 1], 3, 63),
+    ("st.b", 853888, 985056, &[10, 65, 1], 3, 56),
+    ("st.b23", 853888, 985056, &[10, 65, 1], 3, 184),
+    ("st.dw", 984992, 2097120, &[12, 66, 1], 3, 32),
+    ("st.dw23", 984992, 2097120, &[12, 66, 1], 3, 160),
+    ("st.h", 1888, 67552, &[6, 61, 1], 3, 63),
+    ("st.h", 853920, 985056, &[10, 66, 1], 3, 56),
+    ("st.h23", 853920, 985056, &[10, 66, 1], 3, 184),
+    ("st.w", 67424, 67552, &[6, 61, 1], 3, 63),
+    ("st.w", 984960, 985056, &[10, 66, 1], 3, 56),
+    ("st.w23", 984960, 985056, &[10, 66, 1], 3, 184),
+    ("stc.w", 58329056, 134217696, &[10, 1], 2, 32),
+    ("stsr", 4196320, 134154208, &[20, 6, 76], 0, 32),
+    ("stsr", 4196320, 134154208, &[20, 6], 0, 32),
+    ("stsr", 4196320, 134154208, &[19, 6], 0, 31),
+    ("sttc.gr", 5375968, 4294903776, &[1, 6], 0, 32),
+    ("sttc.sr", 5244896, 134154208, &[20, 6, 76], 0, 32),
+    ("sttc.sr", 5244896, 134154208, &[20, 6], 0, 32),
+    ("sttc.vr", 139593696, 4294903776, &[81, 6], 0, 32),
+    ("sttc.pc", 4166125536, 4294903776, &[6], 0, 32),
+    ("stvc.sr", 5507040, 134154208, &[20, 6, 76], 0, 32),
+    ("stvc.sr", 5507040, 134154208, &[20, 6], 0, 32),
+    ("sub", 416, 2016, &[1, 6], 0, 63),
+    ("subr", 384, 2016, &[1, 6], 0, 63),
+    ("switch", 64, 65504, &[2], 0, 62),
+    ("sxb", 160, 65504, &[1], 0, 62),
+    ("sxh", 224, 65504, &[1], 0, 62),
+    ("tlbai", 2304804832, 4294967295, &[0], 0, 32),
+    ("tlbr", 3915417568, 4294967295, &[0], 0, 32),
+    ("tlbs", 3244328928, 4294967295, &[0], 0, 32),
+    ("tlbvi", 2170587104, 4294967295, &[0], 0, 32),
+    ("tlbw", 3781199840, 4294967295, &[0], 0, 32),
+    ("trap", 16779232, 4294967264, &[43], 0, 63),
+    ("tst", 352, 2016, &[1, 6], 0, 63),
+    ("tst1", 51136, 51168, &[33, 59, 1], 3, 63),
+    ("tst1", 15075296, 4294903776, &[6, 1], 3, 62),
+    ("xor", 288, 2016, &[1, 6], 0, 63),
+    ("xori", 1696, 2016, &[58, 1, 6], 0, 63),
+    ("zxb", 128, 65504, &[1], 0, 62),
+    ("zxh", 192, 65504, &[1], 0, 62),
+    ("absf.d", 72878048, 268374015, &[8, 12], 0, 48),
+    ("absf.s", 71829472, 134154239, &[6, 10], 0, 48),
+    ("addf.d", 74450912, 268373985, &[3, 8, 12], 0, 48),
+    ("addf.s", 73402336, 134154208, &[1, 6, 10], 0, 48),
+    ("ceilf.dl", 72615906, 268374015, &[8, 12], 0, 48),
+    ("ceilf.dul", 72615922, 268374015, &[8, 12], 0, 48),
+    ("ceilf.duw", 72353778, 134156287, &[8, 10], 0, 48),
+    ("ceilf.dw", 72353762, 134156287, &[8, 10], 0, 48),
+    ("ceilf.sl", 71567330, 268371967, &[6, 12], 0, 48),
+    ("ceilf.sul", 71567346, 268371967, &[6, 12], 0, 48),
+    ("ceilf.suw", 71305202, 134154239, &[6, 10], 0, 48),
+    ("ceilf.sw", 71305186, 134154239, &[6, 10], 0, 48),
+    ("cmovf.d", 68159456, 267456481, &[23, 3, 8, 13], 0, 48),
+    ("cmovf.d", 68159456, 268373985, &[3, 8, 13], 0, 48),
+    ("cmovf.s", 67110880, 133236704, &[23, 1, 6, 11], 0, 48),
+    ("cmovf.s", 67110880, 134154208, &[1, 6, 11], 0, 48),
+    ("cmpf.d", 70256608, 2280722401, &[27, 8, 3, 23], 0, 48),
+    ("cmpf.d", 70256608, 2281639905, &[27, 8, 3], 0, 48),
+    ("cmpf.s", 69208032, 2280720352, &[27, 6, 1, 23], 0, 48),
+    ("cmpf.s", 69208032, 2281637856, &[27, 6, 1], 0, 48),
+    ("cvtf.dl", 72615908, 268374015, &[8, 12], 0, 48),
+    ("cvtf.ds", 72484835, 134156287, &[8, 10], 0, 48),
+    ("cvtf.dul", 72615924, 268374015, &[8, 12], 0, 48),
+    ("cvtf.duw", 72353780, 134156287, &[8, 10], 0, 48),
+    ("cvtf.dw", 72353764, 134156287, &[8, 10], 0, 48),
+    ("cvtf.hs", 71436258, 134154239, &[6, 10], 0, 32),
+    ("cvtf.ld", 72484833, 268374015, &[8, 12], 0, 48),
+    ("cvtf.ls", 71436257, 134156287, &[8, 10], 0, 48),
+    ("cvtf.sd", 72484834, 268371967, &[6, 12], 0, 48),
+    ("cvtf.sl", 71567332, 268371967, &[6, 12], 0, 48),
+    ("cvtf.sh", 71436259, 134154239, &[6, 10], 0, 32),
+    ("cvtf.sul", 71567348, 268371967, &[6, 12], 0, 48),
+    ("cvtf.suw", 71305204, 134154239, &[6, 10], 0, 48),
+    ("cvtf.sw", 71305188, 134154239, &[6, 10], 0, 48),
+    ("cvtf.uld", 72484849, 268374015, &[8, 12], 0, 48),
+    ("cvtf.uls", 71436273, 134156287, &[8, 10], 0, 48),
+    ("cvtf.uwd", 72484848, 268371967, &[6, 12], 0, 48),
+    ("cvtf.uws", 71436272, 134154239, &[6, 10], 0, 48),
+    ("cvtf.wd", 72484832, 268371967, &[6, 12], 0, 48),
+    ("cvtf.ws", 71436256, 134154239, &[6, 10], 0, 48),
+    ("divf.d", 75368416, 268373985, &[3, 8, 12], 0, 48),
+    ("divf.s", 74319840, 134154208, &[2, 6, 10], 0, 48),
+    ("floorf.dl", 72615907, 268374015, &[8, 12], 0, 48),
+    ("floorf.dul", 72615923, 268374015, &[8, 12], 0, 48),
+    ("floorf.duw", 72353779, 134156287, &[8, 10], 0, 48),
+    ("floorf.dw", 72353763, 134156287, &[8, 10], 0, 48),
+    ("floorf.sl", 71567331, 268371967, &[6, 12], 0, 48),
+    ("floorf.sul", 71567347, 268371967, &[6, 12], 0, 48),
+    ("floorf.suw", 71305203, 134154239, &[6, 10], 0, 48),
+    ("floorf.sw", 71305187, 134154239, &[6, 10], 0, 48),
+    ("maddf.s", 83888096, 123799520, &[1, 6, 10, 14], 0, 16),
+    ("fmaf.s", 81790944, 134154208, &[1, 6, 10], 0, 32),
+    ("maxf.d", 74975200, 268373985, &[3, 8, 12], 0, 48),
+    ("maxf.s", 73926624, 134154208, &[1, 6, 10], 0, 48),
+    ("minf.d", 75106272, 268373985, &[3, 8, 12], 0, 48),
+    ("minf.s", 74057696, 134154208, &[1, 6, 10], 0, 48),
+    ("msubf.s", 85985248, 123799520, &[1, 6, 10, 14], 0, 16),
+    ("fmsf.s", 81922016, 134154208, &[1, 6, 10], 0, 32),
+    ("mulf.d", 74713056, 268373985, &[3, 8, 12], 0, 48),
+    ("mulf.s", 73664480, 134154208, &[1, 6, 10], 0, 48),
+    ("negf.d", 72878049, 268374015, &[8, 12], 0, 48),
+    ("negf.s", 71829473, 134154239, &[6, 10], 0, 48),
+    ("nmaddf.s", 88082400, 123799520, &[1, 6, 10, 14], 0, 16),
+    ("fnmaf.s", 82053088, 134154208, &[1, 6, 10], 0, 32),
+    ("nmsubf.s", 90179552, 123799520, &[1, 6, 10, 14], 0, 16),
+    ("fnmsf.s", 82184160, 134154208, &[1, 6, 10], 0, 32),
+    ("recipf.d", 73271265, 268374015, &[8, 12], 0, 48),
+    ("recipf.s", 72222689, 134154239, &[6, 10], 0, 48),
+    ("roundf.dl", 72615904, 268374015, &[8, 12], 0, 112),
+    ("roundf.dul", 72615920, 268374015, &[8, 12], 0, 112),
+    ("roundf.duw", 72353776, 134156287, &[8, 10], 0, 112),
+    ("roundf.dw", 72353760, 134156287, &[8, 10], 0, 112),
+    ("roundf.sl", 71567328, 268371967, &[6, 12], 0, 112),
+    ("roundf.sul", 71567344, 268371967, &[6, 12], 0, 112),
+    ("roundf.suw", 71305200, 134154239, &[6, 10], 0, 112),
+    ("roundf.sw", 71305184, 134154239, &[6, 10], 0, 112),
+    ("rsqrtf.d", 73271266, 268374015, &[8, 12], 0, 48),
+    ("rsqrtf.s", 72222690, 134154239, &[6, 10], 0, 48),
+    ("sqrtf.d", 73271264, 268374015, &[8, 12], 0, 48),
+    ("sqrtf.s", 72222688, 134154239, &[6, 10], 0, 48),
+    ("subf.d", 74581984, 268373985, &[3, 8, 12], 0, 48),
+    ("subf.s", 73533408, 134154208, &[1, 6, 10], 0, 48),
+    ("trfsr", 67110880, 4294049791, &[23], 0, 48),
+    ("trfsr", 67110880, 4294967295, &[0], 0, 48),
+    ("trncf.dl", 72615905, 268374015, &[8, 12], 0, 48),
+    ("trncf.dul", 72615921, 268374015, &[8, 12], 0, 48),
+    ("trncf.duw", 72353777, 134156287, &[8, 10], 0, 48),
+    ("trncf.dw", 72353761, 134156287, &[8, 10], 0, 48),
+    ("trncf.sl", 71567329, 268371967, &[6, 12], 0, 48),
+    ("trncf.sul", 71567345, 134154239, &[6, 10], 0, 48),
+    ("trncf.suw", 71305201, 134154239, &[6, 10], 0, 48),
+    ("trncf.sw", 71305185, 134154239, &[6, 10], 0, 48),
+    ("breakpoint", 1, 65535, &[0], 0, 63),
+    ("synci", 28, 65535, &[0], 0, 32),
+    ("synce", 29, 65535, &[0], 0, 48),
+    ("syncm", 30, 65535, &[0], 0, 48),
+    ("syncp", 31, 65535, &[0], 0, 48),
+    ("syscall", 23123936, 3355443168, &[50], 0, 48),
+    ("sync", 31, 65535, &[0], 0, 176),
+    ("rmtrap", 61504, 65535, &[0], 0, 48),
+    ("rie", 64, 65535, &[0], 0, 48),
+    ("rie", 2032, 4294903792, &[77, 78], 0, 48),
+];
+const NDS_MNEMONIC_OP6: &[&str] = &[
+    "lbi", "lhi", "lwi", "ldi", "lbi.bi", "lhi.bi", "lwi.bi", "ldi.bi", "sbi", "shi", "swi", "sdi",
+    "sbi.bi", "shi.bi", "swi.bi", "sdi.bi", "lbsi", "lhsi", "lwsi", "dprefi", "lbsi.bi", "lhsi.bi",
+    "lwsi.bi", "lbgp", "lwc", "swc", "ldc", "sdc", "mem", "lsmw", "hwgp", "sbgp", "alu1", "alu2",
+    "movi", "sethi", "ji", "jreg", "br1", "br2", "addi", "subri", "andi", "xori", "ori", "br3",
+    "slti", "sltsi", "aext", "cext", "misc", "bitci", "op_64", "cop",
+];
+const NDS_MNEMONIC_MEM: &[&str] = &[
+    "lb", "lh", "lw", "ld", "lb.bi", "lh.bi", "lw.bi", "ld.bi", "sb", "sh", "sw", "sd", "sb.bi",
+    "sh.bi", "sw.bi", "sd.bi", "lbs", "lhs", "lws", "dpref", "lbs.bi", "lhs.bi", "lws.bi", "27",
+    "llw", "scw", "32", "33", "34", "35", "36", "37", "lbup", "41", "lwup", "43", "44", "45", "46",
+    "47", "sbup", "51", "swup",
+];
+const NDS_MNEMONIC_ALU1: &[&str] = &[
+    "add", "sub", "and", "xor", "or", "nor", "slt", "slts", "slli", "srli", "srai", "rotri", "sll",
+    "srl", "sra", "rotr", "seb", "seh", "bitc", "zeh", "wsbh", "or_srli", "divsr", "divr", "sva",
+    "svs", "cmovz", "cmovn", "add_srli", "sub_srli", "and_srli", "xor_srli",
+];
+const NDS_MNEMONIC_ALU20: &[&str] = &[
+    "max", "min", "ave", "abs", "clips", "clip", "clo", "clz", "bset", "bclr", "btgl", "btst",
+    "bse", "bsp", "ffb", "ffmism", "add.sc", "sub.sc", "add.wc", "sub.wc", "24", "25", "26",
+    "ffzmism", "qadd", "qsub", "32", "33", "34", "35", "36", "37", "mfusr", "mtusr", "42", "43",
+    "mul", "45", "46", "47", "mults64", "mult64", "madds64", "madd64", "msubs64", "msub64", "divs",
+    "div", "60", "mult32", "62", "madd32", "64", "msub32", "65", "66", "dmadd", "dmaddc", "dmsub",
+    "dmsubc", "rmfhi", "qmflo",
+];
+const NDS_MNEMONIC_ALU21: &[&str] = &[
+    "00", "01", "02", "03", "04", "05", "06", "07", "10", "11", "12", "13", "14", "15", "ffbi",
+    "flmism", "20", "21", "22", "23", "24", "25", "26", "27", "30", "31", "32", "33", "34", "35",
+    "36", "37", "40", "41", "42", "43", "44", "45", "46", "47", "mulsr64", "mulr64", "52", "53",
+    "54", "55", "56", "57", "60", "61", "62", "maddr32", "64", "msubr32", "66", "67", "70", "71",
+    "72", "73", "74", "75", "76", "77",
+];
+const NDS_MNEMONIC_BR2: &[&str] = &[
+    "ifcall", "01", "beqz", "bnez", "bgez", "bltz", "bgtz", "blez", "10", "11", "12", "13",
+    "bgezal", "bltzal", "b16", "?",
+];
+const NDS_MNEMONIC_MISC: &[&str] = &[
+    "standby", "cctl", "mfsr", "mtsr", "iret", "trap", "teqz", "tnez", "dsb", "isb", "break",
+    "syscall", "msync", "isync", "tlbop", "?",
+];
+const NDS_MNEMONIC_HWGP: &[&str] = &[
+    "lhi.gp", "lhi.gp", "lhsi.gp", "lhsi.gp", "shi.gp", "shi.gp", "lwi.gp", "swi.gp",
+];
+const NDS_KEYWORD_DPREF: &[&str] = &[
+    "SRD", "MRD", "SWR", "MWR", "PTE", "CLWR", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+    "15",
+];
+const NDS_MNEMONIC_ALU: &[&str] = &[
+    "fadds", "fsubs", "fcpynss", "fcpyss", "fmadds", "fmsubs", "fcmovns", "fcmovzs", "fnmadds",
+    "fnmsubs", "10", "11", "fmuls", "fdivs", "faddd", "fsubd", "fcpynsd", "fcpysd", "fmaddd",
+    "fmsubd", "fcmovnd", "fcmovzd", "fnmaddd", "fnmsubd", "24", "25", "fmuld", "fdivd",
+];
+const NDS_MNEMONIC_FPU_2OP: &[&str] = &[
+    "fs2d", "fsqrts", "2", "3", "4", "fabss", "6", "7", "fui2s", "9", "10", "11", "fsi2s", "13",
+    "14", "15", "fs2ui", "17", "18", "19", "fs2ui.z", "21", "22", "23", "fs2si", "25", "26", "27",
+    "fs2si.z", "fd2s", "fsqrtd", "31", "32", "33", "fabsd", "35", "36", "fui2d", "38", "39", "40",
+    "fsi2d", "42", "43", "44", "fd2ui", "46", "47", "48", "fd2ui.z", "50", "51", "52", "fd2si",
+    "54", "55", "56", "fd2si.z",
+];
+const NDS_MNEMONIC_FS2_CMP: &[&str] = &[
+    "fcmpeqs",
+    "fcmpeqs.e",
+    "fcmplts",
+    "fcmplts.e",
+    "fcmples",
+    "fcmples.e",
+    "fcmpuns",
+    "fcmpuns.e",
+    "fcmp.unk0",
+    "fcmp.unk1",
+];
+const NDS_MNEMONIC_FD2_CMP: &[&str] = &[
+    "fcmpeqd",
+    "fcmpeqd.e",
+    "fcmpltd",
+    "fcmpltd.e",
+    "fcmpled",
+    "fcmpled.e",
+    "fcmpund",
+    "fcmpund.e",
+];
+const NDS_GPR_MAP: &[&str] = &[
+    "$a0", "$a1", "$a2", "$a3", "$a4", "$a5", "$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6",
+    "$s7", "$s8", "$ta", "$t0", "$t1", "$t2", "$t3", "$t4", "$t5", "$t6", "$t7", "$t8", "$t9",
+    "$p0", "$p1", "$fp", "$gp", "$lp", "$sp",
+];
+const NDS_USR: &[[&str; 32]; 3] = &[
+    [
+        "d0.lo", "d0.hi", "d1.lo", "d1.hi", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
+        "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28",
+        "29", "30", "pc",
+    ],
+    [
+        "DMA_CFG",
+        "DMA_GCSW",
+        "DMA_CHNSEL",
+        "DMA_ACT",
+        "DMA_SETUP",
+        "DMA_ISADDR",
+        "DMA_ESADDR",
+        "DMA_TCNT",
+        "DMA_STATUS",
+        "DMA_2DSET",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "DMA_2DSCTL",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ],
+    [
+        "PFMC0", "PFMC1", "PFMC2", "3", "PFM_CTL", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+    ],
+];
+const NDS_SR: &[[[&str; 8]; 16]; 8] = &[
+    [
+        ["CPU_VER", "CORE_ID", "", "", "", "", "", ""],
+        ["ICM_CFG", "", "", "", "", "", "", ""],
+        ["DCM_CFG", "", "", "", "", "", "", ""],
+        ["MMU_CFG", "", "", "", "", "", "", ""],
+        ["MSC_CFG", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["PSW", "IPSW", "P_IPSW", "", "", "", "", ""],
+        ["0", "IVB", "INT_CTRL", "", "", "", "", ""],
+        ["0", "EVA", "P_EVA", "", "", "", "", ""],
+        ["0", "ITYPE", "P_ITYPE", "", "", "", "", ""],
+        ["0", "MERR", "", "", "", "", "", ""],
+        ["0", "IPC", "P_IPC", "OIPC", "", "", "", ""],
+        ["0", "1", "P_P0", "", "", "", "", ""],
+        ["0", "1", "P_P1", "", "", "", "", ""],
+        ["INT_MASK", "INT_MASK2", "", "", "", "", "", ""],
+        ["INT_PEND", "INT_PEND2", "2", "3", "INT_TRIGGER", "", "", ""],
+        ["SP_USR", "SP_PRIV", "", "", "", "", "", ""],
+        ["INT_PRI", "INT_PRI2", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["MMU_CTL", "", "", "", "", "", "", ""],
+        ["L1_PPTB", "", "", "", "", "", "", ""],
+        ["TLB_VPN", "", "", "", "", "", "", ""],
+        ["TLB_DATA", "", "", "", "", "", "", ""],
+        ["TLB_MISC", "", "", "", "", "", "", ""],
+        ["VLPT_IDX", "", "", "", "", "", "", ""],
+        ["ILMB", "", "", "", "", "", "", ""],
+        ["DLMB", "", "", "", "", "", "", ""],
+        ["CACHE_CTL", "", "", "", "", "", "", ""],
+        ["HSMP_SADDR", "HSMP_EADDR", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["SDZ_CTL", "MISC_CTL", "", "", "", "", "", ""],
+    ],
+    [
+        [
+            "BPC0", "BPC1", "BPC2", "BPC3", "BPC4", "BPC5", "BPC6", "BPC7",
+        ],
+        [
+            "BPA0", "BPA1", "BPA2", "BPA3", "BPA4", "BPA5", "BPA6", "BPA7",
+        ],
+        [
+            "BPAM0", "BPAM1", "BPAM2", "BPAM3", "BPAM4", "BPAM5", "BPAM6", "BPAM7",
+        ],
+        [
+            "BPV0", "BPV1", "BPV2", "BPV3", "BPV4", "BPV5", "BPV6", "BPV7",
+        ],
+        [
+            "BPCID0", "BPCID1", "BPCID2", "BPCID3", "BPCID4", "BPCID5", "BPCID6", "BPCID7",
+        ],
+        ["EDM_CFG", "", "", "", "", "", "", ""],
+        ["EDMSW", "", "", "", "", "", "", ""],
+        ["EDM_CTL", "", "", "", "", "", "", ""],
+        ["EDM_DTR", "", "", "", "", "", "", ""],
+        ["BPMTC", "", "", "", "", "", "", ""],
+        ["DIMBR", "", "", "", "", "", "", ""],
+        ["EDM_PROBE", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["TECR0", "TECR1", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["PFMC0", "PFMC1", "PFMC2", "", "", "", "", ""],
+        ["PFM_CTL", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["0", "", "", "", "", "", "", ""],
+        ["PRUSR_ACC_CTL", "", "", "", "", "", "", ""],
+        ["FUCOP_CTL", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["DMA_CFG", "", "", "", "", "", "", ""],
+        ["DMA_GCSW", "", "", "", "", "", "", ""],
+        ["DMA_CHNSEL", "", "", "", "", "", "", ""],
+        ["DMA_ACT", "", "", "", "", "", "", ""],
+        ["DMA_SETUP", "", "", "", "", "", "", ""],
+        ["DMA_ISADDR", "", "", "", "", "", "", ""],
+        ["DMA_ESADDR", "", "", "", "", "", "", ""],
+        ["DMA_TCNT", "", "", "", "", "", "", ""],
+        ["DMA_STATUS", "", "", "", "", "", "", ""],
+        ["DMA_2DSET", "DMA_2DSCTL", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+    [
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+    ],
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cris_v850_nds32_basics() {
+        // Spellings verified against the reference rasm2 (round 47
+        // diff_probe.py 895628/895628).
+        let insn = decode_one(Arch::Cris, &[0x00, 0x01, 0, 0], 0).unwrap();
+        assert_eq!(insn.text(), "addoq 0,r0, acr");
+        // Immediate [pc+] operand advances past the immediate word.
+        let insn = decode_one(Arch::Cris, &[0x0f, 0x0c, 0x34, 0x12], 0).unwrap();
+        assert_eq!(insn.text(), "addu.b 0x1234, r0");
+        assert_eq!(insn.size(), 4);
+        let insn = decode_one(Arch::Cris, &[0xff, 0xff], 0).unwrap();
+        assert_eq!(insn.text(), "invalid");
+        assert_eq!(insn.size(), 2);
+        let insn = decode_one(Arch::V850, &[0x00, 0x00], 0).unwrap();
+        assert_eq!(insn.text(), "nop");
+        // False-return forms advance one byte in the stream.
+        let insn = decode_one(Arch::V850, &[0xff, 0xff], 0).unwrap();
+        assert_eq!(insn.text(), "truncated from 4 to 2");
+        assert_eq!(insn.size(), 1);
+        let insn = decode_one(Arch::V850, &[0x40, 0x00], 0).unwrap();
+        assert_eq!(insn.text(), "invalid");
+        assert_eq!(insn.size(), 1);
+        // NDS32 words are big-endian regardless of config endian.
+        let insn = decode_one(Arch::Nds32, &[0x00, 0x01, 0x02, 0x03], 0).unwrap();
+        assert_eq!(insn.text(), "lbi a0, [a2 + 515]");
+        assert_eq!(insn.size(), 4);
+        let insn = decode_one(Arch::Nds32, &[0xff, 0xff], 0).unwrap();
+        assert_eq!(insn.text(), "invalid");
+        assert_eq!(insn.size(), 2);
+    }
 
     #[test]
     fn sh_loongarch_sbpf_basics() {

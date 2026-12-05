@@ -641,6 +641,25 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         Arch::Sbpf => &[
             "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "sp", "pc",
         ],
+        // cris plugin regs: sp/acr/pc/srp aliases plus r0-r15.
+        Arch::Cris => &[
+            "sp", "acr", "pc", "srp", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9",
+            "r10", "r11", "r12", "r13", "r14", "r15",
+        ],
+        // v850 plugin regs: r0-r29 with sp/gp/tp/ep/lp aliases, pc.
+        Arch::V850 => &[
+            "r0", "r1", "r2", "sp", "r3", "gp", "r4", "tp", "r5", "r6", "r7", "r8", "r9", "r10",
+            "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22",
+            "r23", "r24", "r25", "r26", "r27", "r28", "r29", "ep", "lp", "pc",
+        ],
+        // nds32 plugin regs: r0-r31 with a/s/t/p/fp/gp/lp/sp aliases, pc.
+        Arch::Nds32 => &[
+            "r0", "a0", "r1", "a1", "r2", "a2", "r3", "a3", "r4", "a4", "r5", "a5", "r6", "s0",
+            "r7", "s1", "r8", "s2", "r9", "s3", "r10", "s4", "r11", "s5", "r12", "s6", "r13", "s7",
+            "r14", "s8", "r15", "ta", "r16", "t0", "r17", "t1", "r18", "t2", "r19", "t3", "r20",
+            "t4", "r21", "t5", "r22", "t6", "r23", "t7", "r24", "t8", "r25", "t9", "r26", "p0",
+            "r27", "p1", "r28", "s9", "fp", "r29", "gp", "r30", "lp", "lr", "r31", "sp", "pc",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -667,7 +686,14 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Chip8 => "pc",
         Arch::Bf => "pc",
         Arch::I8080 | Arch::Gb | Arch::Z80 => "pc",
-        Arch::Sh | Arch::ShCs | Arch::TriCore | Arch::LoongArch | Arch::Sbpf => "pc",
+        Arch::Sh
+        | Arch::ShCs
+        | Arch::TriCore
+        | Arch::LoongArch
+        | Arch::Sbpf
+        | Arch::Cris
+        | Arch::V850
+        | Arch::Nds32 => "pc",
         Arch::Java
         | Arch::Null
         | Arch::Uxn
@@ -742,6 +768,9 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Sh | Arch::ShCs => "r15",
         Arch::LoongArch => "sp",
         Arch::Sbpf => "sp",
+        Arch::Cris => "r14",
+        Arch::V850 => "sp",
+        Arch::Nds32 => "sp",
         Arch::TriCore => "a10",
         Arch::Java
         | Arch::Null

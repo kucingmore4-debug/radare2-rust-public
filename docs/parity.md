@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-304 / 558 done.
+307 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 79 / 90 done
+- Architectures: 82 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -90,7 +90,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] cil (round 37; table decoder incl. 0xfe extended ops, switch, ill/truncated forms; diff_probe.py 22983/22983 with dis/pickle)
 - [x] cosmac
 - [x] cr16 (round 38; full cr16_disas.c port incl. ld/st, biti, bcond/br forms; diff_probe.py 154492/154492, every 16-bit word)
-- [ ] cris
+- [x] cris (round 47; GNU cris-dis/cris-opc table port, v32 default, GNU advance with first-byte size override, signed-int immediate sign-extension, case-trace state thread-local; diff_probe.py 895628/895628 with v850/nds32)
 - [x] dalvik (round 41; 256-entry opcode/format table incl. payload size-0 invalid and truncated one-byte invalid; diff_probe.py 63466/63466 with stm8/h8300)
 - [x] dalvik_ns (round 42; dalvik.ns plugin port incl. payload pseudo-ops and bare-mnemonic TODO formats; not registered in installed reference, source-verified like malbolge)
 - [x] dis (round 37; Inferno Dis VM operand encoding incl. ut8 truncation quirks; diff_probe.py 22983/22983 with cil/pickle)
@@ -120,7 +120,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] mips
 - [ ] mips_gnu
 - [x] msp430
-- [ ] nds32
+- [x] nds32 (round 47; nds32-dis.h port, words always big-endian, 16/32-bit forms, FPU switch fallthrough to fls/fss, plugin invalid/unknown post-processing; diff_probe.py 895628/895628)
 - [x] nios2
 - [x] null (round 29; registers as arch "none", every byte decodes one-byte invalid, no regs; diff_probe.py 5/5)
 - [x] or1k
@@ -152,7 +152,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] tricore_cs
 - [x] uxn (round 30; 256-mnemonic table + operand-length quirks from uxndisass.inc.c; diff_probe.py 22/22 with ws)
 - [x] v810
-- [ ] v850
+- [x] v850 (round 47; v850dis/opc.inc table port, default cpu E2, extract functions, reglist failure rejects match, invalid/truncated advance one byte; diff_probe.py 895628/895628)
 - [x] vax (round 43; votstrs table, 8-byte plugin buffer with buffer[1] zeroed before matching so two-byte opcodes never match, crossing multi-byte fetches read zeros where reference prints uninitialized stack; diff_probe.py 232161/232161)
 - [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
 - [x] ws (round 30; wsdis.c port incl. push-prints-size and flow overrun; diff_probe.py 22/22 with uxn)
