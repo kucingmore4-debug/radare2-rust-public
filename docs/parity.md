@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-329 / 558 done.
+332 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 84 / 95 done (includes 9 demanglers and 11 writers/extractors)
+- Binary formats: 87 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -195,7 +195,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] hunk
 - [x] io (round 54; check always fails, forced load always succeeds, arm/64/big-endian info, class from 0x100, empty sections/symbols/entries without IO backend; diff_probe.py 51/51)
 - [x] java (round 25; JVM .class parser: constant pool (incl. double-slot Long/Double), interfaces, fields, methods, class attributes; sections/symbols/imports/entries/strings verified vs reference rabin2 on game/minimal/noattr fixtures; diff_probe.py 89/89)
-- [ ] ldr_linux
+- [x] ldr_linux (round 57; load succeeds only with an extractor object, API in crates/bin/src/xtr.rs; diff_probe.py 169/169 with write_elf/write_elf64)
 - [x] le (round 20; LX/LE + MZ-wrapped LX, 176-byte header, legal + iterated page sections, resident + non-resident symbols, 6 fixup shapes; diff_probe.py 30/30 across game.le/game2.le/game3.le; reference has no bintype for LE)
 - [x] lua (round 53; 5.3/5.4/5.5 headers + recursive protos, segments/symbols/entries post-order, const/debug strings; diff_probe.py 55/55 with xbe)
 - [x] mach0
@@ -244,8 +244,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] vsf
 - [x] wad
 - [x] wasm (round 21; sections/symbols/imports/exports/entry/strings verified vs reference on synthetic fixtures; diff_probe.py 66/66)
-- [ ] write_elf
-- [ ] write_elf64
+- [x] write_elf (round 57; scn_resize/scn_perms/seg_perms/rpath_del/entry/addlib/symbol_weak/checksum in crates/bin/src/write.rs, wired to `rabin2 -O e/r/R/a/w/p/P/c`; diff_probe.py 169/169)
+- [x] write_elf64 (round 57; 64-bit twin of write_elf, same ops incl. BE addlib/symbol_weak/checksum and cross-endian resize/perms rejection; diff_probe.py 169/169)
 - [ ] write_mach0
 - [ ] write_mach064
 - [x] write_pe (round 56; scn_perms + checksum in crates/bin/src/write.rs, wired to `rabin2 -O p/...`/`-O c[/fix]`; diff_probe.py 22/22 with write_pe64/xtr_dyldcache)

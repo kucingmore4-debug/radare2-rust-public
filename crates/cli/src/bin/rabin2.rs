@@ -82,73 +82,304 @@ struct Args {
     output: Option<String>,
 }
 
+fn parse_num(s: &str) -> u64 {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).unwrap_or(0)
+    } else {
+        s.parse::<u64>().unwrap_or(0)
+    }
+}
+
+/// Reference `r_str_rwx`: atoi, else r/w/x/s/m letters; "---" and
+/// "s---" are valid zero, anything else empty is -1.
+fn parse_perms(s: &str) -> i32 {
+    let numeric = parse_num(s) as i32;
+    if numeric >= 1 {
+        return numeric;
+    }
+    let atoi: i32 = {
+        let digits: String = s
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse().unwrap_or(0)
+    };
+    if atoi != 0 {
+        return if !(0..32).contains(&atoi) { -1 } else { atoi };
+    }
+    let mut ret = 0;
+    for (c, v) in [('s', 8), ('m', 16), ('r', 4), ('w', 2), ('x', 1)] {
+        if s.contains(c) {
+            ret |= v;
+        }
+    }
+    if ret == 0 && s != "---" && s != "s---" {
+        -1
+    } else {
+        ret
+    }
+}
+
 fn run_operation(args: &Args, op: &str) -> Result<i32> {
     if op == "help" {
         println!("Usage: iO [expression]:");
+        println!(" e/0x8048000       change entrypoint");
+        println!(" d/s/1024          dump symbols");
+        println!(" d/S/.text         dump section");
+        println!(" r/.data/1024      resize section");
+        println!(" R                 remove RPATH");
+        println!(" a/l/LIBRARY      add ELF DT_NEEDED or Mach-O LC_LOAD_DYLIB");
+        println!(" w/weak//usr/lib/libfoo.dylib    make Mach-O dylib load weak");
+        println!(" w/strong//usr/lib/libfoo.dylib  make Mach-O dylib load required");
+        println!(" w/symweak/NAME    make an ELF or Mach-O import weak");
+        println!(" w/symstrong/NAME  restore a required ELF or Mach-O import");
         println!(" p/.data/rwx       change section permissions");
+        println!(
+            " P/LOAD0/rwx       change segment permissions (elf: LOAD0, GNU_STACK, PHDR, ...; mach-o: __TEXT, __DATA, ...)"
+        );
         println!(
             " c                 verify checksums and code signature hashes (dex, elf, pe, mach-o, snes, smd, sms)"
         );
         println!(" c/fix             rewrite the checksums that do not match");
+        println!(" C                 show LDID entitlements");
         return Ok(0);
     }
     let mut data = std::fs::read(&args.file)?;
-    let parts: Vec<&str> = op.split('/').collect();
-    let rc = match parts.as_slice() {
-        ["p", name, perms_str] => {
-            let mut perms = 0;
-            for c in perms_str.chars() {
-                perms |= match c {
-                    'r' => r2bin::write::PERM_R,
-                    'w' => r2bin::write::PERM_W,
-                    'x' => r2bin::write::PERM_X,
-                    's' => r2bin::write::PERM_SHAR,
-                    _ => 0,
-                };
-            }
-            let patched = r2bin::write::write_pe_scn_perms(&mut data, name, perms)
-                .or_else(|| r2bin::write::write_pe64_scn_perms(&mut data, name, perms));
+    let output = args.output.as_deref().unwrap_or(&args.file);
+    // Reference split: arg / ptr / ptr2 (ptr2 keeps any slashes).
+    let (arg, rest) = match op.split_once('/') {
+        Some((a, r)) => (a, Some(r)),
+        None => (op, None),
+    };
+    let (ptr, ptr2) = match rest {
+        Some(r) => match r.split_once('/') {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (Some(r), None),
+        },
+        None => (None, None),
+    };
+    let unknown = || {
+        eprintln!("ERROR: Unknown operation. use -O help");
+        1
+    };
+    let cannot = || {
+        eprintln!("ERROR: Cannot perform operation");
+        1
+    };
+    let rc = match arg {
+        "e" => {
+            let addr = ptr.map(parse_num).unwrap_or(0);
+            let patched = r2bin::write::write_elf_entry(&mut data, addr)
+                .or_else(|| r2bin::write::write_elf64_entry(&mut data, addr));
             match patched {
-                Some((newperms, patchoff)) => {
-                    println!("wx {newperms:08x} @ 0x{patchoff:x}");
-                    std::fs::write(args.output.as_deref().unwrap_or(&args.file), &data)?;
+                Some(line) => {
+                    print!("{line}");
+                    std::fs::write(output, &data)?;
                     0
                 }
-                None => {
-                    eprintln!(
-                        "ERROR: Cannot patch section '{name}' permissions (unsupported or not found)"
-                    );
-                    eprintln!("ERROR: Cannot perform operation");
-                    1
-                }
+                None => cannot(),
             }
         }
-        ["c"] | ["c", "fix"] => {
-            let fix = parts.len() == 2;
-            let result = r2bin::write::write_pe_checksum(&mut data, fix)
-                .or_else(|| r2bin::write::write_pe64_checksum(&mut data, fix));
-            match result {
-                Some((mismatches, report)) => {
-                    print!("{report}");
-                    if fix {
-                        std::fs::write(args.output.as_deref().unwrap_or(&args.file), &data)?;
-                        0
-                    } else if mismatches > 0 {
-                        1
-                    } else {
+        "r" => match (ptr, ptr2) {
+            (Some(name), Some(size)) if !size.is_empty() => {
+                let size = parse_num(size);
+                let mut vec = data.clone();
+                let (done, log) = r2bin::write::write_elf_scn_resize(&mut vec, name, size);
+                let (done, log) = if done.is_some() || !log.is_empty() {
+                    (done, log)
+                } else {
+                    r2bin::write::write_elf64_scn_resize(&mut vec, name, size)
+                };
+                eprint!("{log}");
+                match done {
+                    Some(_) => {
+                        std::fs::write(output, &vec)?;
                         0
                     }
+                    None => cannot(),
                 }
-                None => {
-                    eprintln!("ERROR: Cannot perform operation");
+            }
+            _ => unknown(),
+        },
+        "R" => {
+            // The reference ignores rpath_del's result, and
+            // del_rpath patches the ELF object's buffer rather
+            // than the bin file buffer rabin2 writes out, so the
+            // output image is unchanged.
+            let mut scratch = data.clone();
+            let _ = r2bin::write::write_elf_rpath_del(&mut scratch)
+                || r2bin::write::write_elf64_rpath_del(&mut scratch);
+            std::fs::write(output, &data)?;
+            0
+        }
+        "a" => match (ptr, ptr2) {
+            (Some("l"), Some(lib)) if !lib.is_empty() => {
+                let mut vec = data.clone();
+                if r2bin::write::write_elf_addlib(&mut vec, lib)
+                    || r2bin::write::write_elf64_addlib(&mut vec, lib)
+                {
+                    std::fs::write(output, &vec)?;
+                    0
+                } else {
+                    eprintln!(
+                        "ERROR: Cannot add library (unsupported format or layout, or invalid name)"
+                    );
                     1
                 }
             }
+            (Some("l"), _) => {
+                eprintln!(
+                    "ERROR: Cannot add library (unsupported format or layout, or invalid name)"
+                );
+                1
+            }
+            _ => unknown(),
+        },
+        "w" => match (ptr, ptr2) {
+            (Some(kind), Some(name)) if !name.is_empty() => {
+                let weak = match kind {
+                    "symweak" => Some(true),
+                    "symstrong" => Some(false),
+                    _ => None,
+                };
+                let result = match weak {
+                    Some(weak) => {
+                        let mut trial = data.clone();
+                        match r2bin::write::write_elf_symbol_weak(&mut trial, name, weak) {
+                            Ok(()) => {
+                                data = trial;
+                                Ok(())
+                            }
+                            Err(e1) => {
+                                let mut trial = data.clone();
+                                match r2bin::write::write_elf64_symbol_weak(&mut trial, name, weak)
+                                {
+                                    Ok(()) => {
+                                        data = trial;
+                                        Ok(())
+                                    }
+                                    Err(e2) => Err(e2.or(e1)),
+                                }
+                            }
+                        }
+                    }
+                    // Mach-O lib weak/strong lands with write_mach0.
+                    _ => Err(None),
+                };
+                match result {
+                    Ok(()) => {
+                        std::fs::write(output, &data)?;
+                        0
+                    }
+                    Err(msg) => {
+                        if let Some(msg) = msg {
+                            eprintln!("{msg}");
+                        }
+                        eprintln!(
+                            "ERROR: Cannot change weak binding (unsupported, missing, or ambiguous name)"
+                        );
+                        1
+                    }
+                }
+            }
+            _ => unknown(),
+        },
+        "p" | "P" => match (ptr, ptr2) {
+            (Some(name), Some(perms_str)) if !perms_str.is_empty() => {
+                let perms = parse_perms(perms_str);
+                if perms < 0 {
+                    eprintln!("ERROR: Invalid permissions string ({perms_str})");
+                    1
+                } else if arg == "P" {
+                    let patched = match r2bin::write::write_elf_seg_perms(&mut data, name, perms) {
+                        Ok(v) => Ok(v),
+                        Err(e1) => r2bin::write::write_elf64_seg_perms(&mut data, name, perms)
+                            .map_err(|e2| e2.or(e1)),
+                    };
+                    match patched {
+                        Ok(_) => {
+                            std::fs::write(output, &data)?;
+                            0
+                        }
+                        Err(msg) => {
+                            if let Some(msg) = msg {
+                                eprintln!("{msg}");
+                            }
+                            eprintln!(
+                                "ERROR: Cannot patch segment '{name}' permissions (unsupported or not found)"
+                            );
+                            cannot()
+                        }
+                    }
+                } else {
+                    let pe = r2bin::write::write_pe_scn_perms(&mut data, name, perms)
+                        .or_else(|| r2bin::write::write_pe64_scn_perms(&mut data, name, perms));
+                    if let Some((newperms, patchoff)) = pe {
+                        println!("wx {newperms:08x} @ 0x{patchoff:x}");
+                        std::fs::write(output, &data)?;
+                        0
+                    } else {
+                        let patched =
+                            match r2bin::write::write_elf_scn_perms(&mut data, name, perms) {
+                                Ok(v) => Ok(v),
+                                Err(e1) => {
+                                    r2bin::write::write_elf64_scn_perms(&mut data, name, perms)
+                                        .map_err(|e2| e2.or(e1))
+                                }
+                            };
+                        match patched {
+                            Ok(_) => {
+                                std::fs::write(output, &data)?;
+                                0
+                            }
+                            Err(msg) => {
+                                if let Some(msg) = msg {
+                                    eprintln!("{msg}");
+                                }
+                                eprintln!(
+                                    "ERROR: Cannot patch section '{name}' permissions (unsupported or not found)"
+                                );
+                                cannot()
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unknown(),
+        },
+        "c" => {
+            if let Some(p) = ptr
+                && p != "fix"
+            {
+                unknown()
+            } else {
+                let fix = ptr.is_some();
+                let result = r2bin::write::write_pe_checksum(&mut data, fix)
+                    .or_else(|| r2bin::write::write_pe64_checksum(&mut data, fix))
+                    .or_else(|| r2bin::write::write_elf_checksum(&mut data, fix))
+                    .or_else(|| r2bin::write::write_elf64_checksum(&mut data, fix));
+                match result {
+                    Some((mismatches, report)) => {
+                        print!("{report}");
+                        if fix && mismatches > 0 {
+                            std::fs::write(output, &data)?;
+                            0
+                        } else if mismatches > 0 && !fix {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    None => {
+                        eprintln!("ERROR: No checksums to verify in this file");
+                        1
+                    }
+                }
+            }
         }
-        _ => {
-            eprintln!("ERROR: Unknown operation. use -O help");
-            1
-        }
+        _ => unknown(),
     };
     Ok(rc)
 }

@@ -1495,3 +1495,18 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   first-command patch offsets) and XtrData gained the reference
   `size` field. write_pe/pe64 scn_perms+checksum live in
   `crates/bin/src/write.rs` and are wired to `rabin2 -O`.
+
+## Round 57 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 56, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 57 instead lands write_elf +
+  write_elf64 + ldr_linux (329 -> 332/558). All eight ELF write
+  ops are wired to `rabin2 -O`; the reference `del_rpath`
+  buffer quirk (output unchanged) is kept, and resize/perms
+  reject cross-endian while addlib/symbol_weak/checksum are
+  endian-aware.

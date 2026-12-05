@@ -576,6 +576,16 @@ pub fn xtr_dyldcache_extractall(data: &[u8]) -> Option<Vec<XtrData>> {
     Some(out)
 }
 
+// --- ldr_linux (bin_ldr_linux.c) ---
+
+/// `ldr.linux` load: succeeds only when the current bin file
+/// already carries an extractor object (`xtr_obj`); it also
+/// adopts the current file as the loader file when unset, which
+/// has no separate state in this crate.
+pub fn ldr_linux_load(has_xtr_obj: bool) -> bool {
+    has_xtr_obj
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,5 +763,10 @@ mod tests {
         assert_eq!(xtr_dyldcache_extract(&data, 2), None);
         assert_eq!(xtr_dyldcache_extractall(b"garbage"), None);
         assert_eq!(xtr_dyldcache_extractall(&[]), None);
+    }
+    #[test]
+    fn ldr_linux() {
+        assert!(ldr_linux_load(true));
+        assert!(!ldr_linux_load(false));
     }
 }
