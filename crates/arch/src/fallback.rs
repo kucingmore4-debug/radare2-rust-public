@@ -15306,7 +15306,8 @@ fn decode_h8300(bytes: &[u8], base: u64) -> Result<Instruction> {
 // .word last); .word and truncated long forms print invalid, the
 // latter advancing one byte like the reference rasm2 loop.
 // Operand type codes follow enum AVR_Operand_Types.
-const AVR_OPS: &[(&str, u16, u8, [u16; 2], [u8; 2])] = &[
+type AvrOp = (&'static str, u16, u8, [u16; 2], [u8; 2]);
+const AVR_OPS: &[AvrOp] = &[
     ("break", 0x9598, 0, [0x0000, 0x0000], [0, 0]),
     ("clc", 0x9488, 0, [0x0000, 0x0000], [0, 0]),
     ("clh", 0x94d8, 0, [0x0000, 0x0000], [0, 0]),
@@ -15547,7 +15548,7 @@ fn decode_avr(bytes: &[u8], base: u64) -> Result<Instruction> {
         let op = operands[i];
         parts.push(match otypes[i] {
             0 | 1 => String::new(),
-            2 | 3 | 4 | 5 => format!("r{op}"),
+            2..=5 => format!("r{op}"),
             10 | 12 => format!("0x{op:02x}"),
             13 => format!("{op}"),
             6 | 7 => format!("0x{:x}", (base as u32).wrapping_add(op as u32)),
@@ -16097,10 +16098,11 @@ fn decode_dalvik_ns(bytes: &[u8], base: u64) -> Result<Instruction> {
     if fmt == 255 || size > bytes.len() {
         return Ok(invalid_insn(base, bytes, 1));
     }
-    if op == 0 && matches!(bytes[1], 1..=3) {
-        if let Some(total) = dalvik_ns_payload(bytes) {
-            return Ok(split_insn(base, bytes, total, "nop".to_string()));
-        }
+    if op == 0
+        && matches!(bytes[1], 1..=3)
+        && let Some(total) = dalvik_ns_payload(bytes)
+    {
+        return Ok(split_insn(base, bytes, total, "nop".to_string()));
     }
     let b = |i: usize| bytes[i];
     let le16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
