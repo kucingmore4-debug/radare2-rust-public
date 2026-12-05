@@ -9,6 +9,108 @@ pub struct Assembler {
     arch: Arch,
     bits: u32,
     endian: crate::Endian,
+    cpu: Option<String>,
+    syntax: Option<String>,
+}
+
+/// Temp file removed on drop, in `TMPDIR` (std::env::temp_dir).
+struct TempFile(std::path::PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+fn temp_file(tag: &str) -> Result<TempFile> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("r_{tag}.{}.{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(TempFile(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Assemble(format!("temp file: {e}"))),
+        }
+    }
+    Err(Error::Assemble("temp file: too many collisions".into()))
+}
+fn run_prog(prog: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<std::process::Output> {
+    use std::io::Write;
+    // The reference builds a shell command, so a configured program
+    // may carry its own flags ("ccache as"); split on whitespace.
+    let mut parts = prog.split_whitespace();
+    let exe = parts
+        .next()
+        .ok_or_else(|| Error::Assemble("empty assembler program".into()))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(parts).args(args);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Assemble(format!("running '{exe}': {e}")))?;
+    if let Some(data) = stdin {
+        let _ = child.stdin.take().unwrap().write_all(data);
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| Error::Assemble(format!("running '{exe}': {e}")))
+}
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+/// binutils_as.c: assemble header+watermarks+text, extract the bytes
+/// between BEGINMARK and ENDMARK from the first 4096 output bytes.
+fn binutils_assemble(
+    prog: &str,
+    env_override: Option<&str>,
+    header: &str,
+    opts: &[&str],
+    text: &str,
+) -> Result<Vec<u8>> {
+    let prog = match env_override.and_then(|k| std::env::var(k).ok()) {
+        Some(v) if !v.is_empty() => v,
+        Some(_) => {
+            return Err(Error::Assemble(format!(
+                "Please set {} env to define an assembler program",
+                env_override.unwrap()
+            )));
+        }
+        None => prog.to_string(),
+    };
+    let input = temp_file("as")?;
+    let output = temp_file("as")?;
+    let body = format!("{header}.ascii \"   BEGINMARK\"\n{text}\n.ascii \"ENDMARK\"\n");
+    std::fs::write(&input.0, body).map_err(|e| Error::Assemble(e.to_string()))?;
+    let mut args: Vec<&str> = opts.to_vec();
+    args.push(input.0.to_str().unwrap());
+    args.push("-o");
+    args.push(output.0.to_str().unwrap());
+    // Reference order is `as <opts> <in> -o <out>` via one string;
+    // GNU as accepts either, keep opts first as in binutils_as.c
+    // (`%s %s %s -o %s` with cmd_opt before ipath).
+    let out = run_prog(&prog, &args, None)?;
+    if !out.status.success() {
+        return Err(Error::Assemble(format!(
+            "running: {prog} {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let data = std::fs::read(&output.0).map_err(|e| Error::Assemble(e.to_string()))?;
+    let data = &data[..data.len().min(4096)];
+    let begin = find_subslice(data, b"BEGINMARK");
+    let end = find_subslice(data, b"ENDMARK");
+    match (begin, end) {
+        (Some(b), Some(e)) if e > b + 9 => Ok(data[b + 9..e].to_vec()),
+        _ => Err(Error::Assemble("Cannot find water marks".into())),
+    }
 }
 
 fn parse_num(text: &str) -> Result<i64> {
@@ -108,10 +210,31 @@ impl Assembler {
     }
 
     pub fn with_bits_endian(arch: Arch, bits: u32, endian: crate::Endian) -> Result<Assembler> {
+        Self::with_cpu_syntax(arch, bits, endian, None, None)
+    }
+
+    pub fn with_cpu_syntax(
+        arch: Arch,
+        bits: u32,
+        endian: crate::Endian,
+        cpu: Option<String>,
+        syntax: Option<String>,
+    ) -> Result<Assembler> {
         match arch {
-            Arch::X86_64 | Arch::Aarch64 | Arch::Arm | Arch::Wasm | Arch::PpcNz => {
-                Ok(Assembler { arch, bits, endian })
-            }
+            Arch::X86_64
+            | Arch::Aarch64
+            | Arch::Arm
+            | Arch::Wasm
+            | Arch::PpcNz
+            | Arch::AnyAs
+            | Arch::AnyVasm
+            | Arch::X86Nasm => Ok(Assembler {
+                arch,
+                bits,
+                endian,
+                cpu,
+                syntax,
+            }),
             _ => Err(Error::UnsupportedArch(format!(
                 "no assembler for {}",
                 arch.name()
@@ -128,7 +251,8 @@ impl Assembler {
         let mut cur = addr;
         for line in text.split(['\n', ';']) {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            let external = matches!(self.arch, Arch::AnyAs | Arch::AnyVasm | Arch::X86Nasm);
+            if line.is_empty() || (!external && (line.starts_with('#') || line.starts_with("//"))) {
                 continue;
             }
             let bytes = match self.arch {
@@ -137,12 +261,164 @@ impl Assembler {
                 Arch::Arm => self.assemble_arm(line, cur)?,
                 Arch::Wasm => crate::wasm::assemble_wasm(line)?,
                 Arch::PpcNz => self.assemble_ppc_nz(line, cur)?,
+                Arch::AnyAs => self.assemble_any_as(line, cur)?,
+                Arch::AnyVasm => self.assemble_any_vasm(line, cur)?,
+                Arch::X86Nasm => self.assemble_x86_nasm(line, cur)?,
                 _ => unreachable!(),
             };
             cur += bytes.len() as u64;
             out.extend_from_slice(&bytes);
         }
         Ok(out)
+    }
+
+    /// any.as (libr/arch/p/any_as/plugin.c): delegate to the system
+    /// GNU/LLVM assembler selected by cpu/bits/endian/syntax.
+    fn assemble_any_as(&self, line: &str, _addr: u64) -> Result<Vec<u8>> {
+        let gas = std::env::var("RASM2_AS").unwrap_or_else(|_| "as".into());
+        let cpu = self.cpu.as_deref().unwrap_or("x86");
+        let big = self.endian == crate::Endian::Big;
+        match cpu {
+            "ppc" => {
+                let a = format!("-a{}", self.bits);
+                let opts = ["-mregnames", a.as_str(), if big { "-be" } else { "-le" }];
+                binutils_assemble(&gas, Some("R2_PPC_AS"), "", &opts, line)
+            }
+            "arm" => {
+                let env = if self.bits == 64 {
+                    "R2_ARM64_AS"
+                } else {
+                    "R2_ARM32_AS"
+                };
+                let mut opts: Vec<&str> = Vec::new();
+                if self.bits == 16 {
+                    opts.push("-mthumb");
+                }
+                opts.push(if big { "-EB" } else { "-EL" });
+                let header = if self.bits <= 32 {
+                    ".syntax unified\n"
+                } else {
+                    ""
+                };
+                binutils_assemble(&gas, Some(env), header, &opts, line)
+            }
+            "gas" => {
+                let body = format!("BITS {}\nORG 0x{_addr:x}\n{line}\n", self.bits);
+                let out = run_prog(
+                    "gas",
+                    &["/dev/stdin", "-o", "/dev/stdout"],
+                    Some(body.as_bytes()),
+                )?;
+                if out.stdout.is_empty() {
+                    return Err(Error::Assemble("running 'gas'".into()));
+                }
+                Ok(out.stdout)
+            }
+            "x86" => {
+                let syntax = match self.syntax.as_deref() {
+                    Some("att") => ".att_syntax\n",
+                    Some("intel") | None => ".intel_syntax noprefix\n",
+                    Some(_) => "",
+                };
+                let header = format!("{syntax}.code{}\n", self.bits);
+                binutils_assemble(&gas, None, &header, &[], line)
+            }
+            _ => {
+                // Generic path: assemble to a.out, extract .text with
+                // rabin2 (reference shells out the same way).
+                let dir = temp_file("asdir")?;
+                let _ = std::fs::remove_file(&dir.0);
+                std::fs::create_dir(&dir.0).map_err(|e| Error::Assemble(e.to_string()))?;
+                let aout = dir.0.join("a.out");
+                let aout_s = aout.to_str().unwrap().to_string();
+                let out = run_prog(
+                    &gas,
+                    &["-o", &aout_s, "/dev/stdin"],
+                    Some(format!("{line}\n").as_bytes()),
+                )?;
+                let result = if out.status.success() {
+                    let r = run_prog("rabin2", &["-rO", "d/S/*text", &aout_s], None)?;
+                    if r.stdout.is_empty() {
+                        Err(Error::Assemble("any.as: empty .text".into()))
+                    } else {
+                        Ok(r.stdout)
+                    }
+                } else {
+                    Err(Error::Assemble(format!(
+                        "running: {gas} {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )))
+                };
+                let _ = std::fs::remove_dir_all(&dir.0);
+                result
+            }
+        }
+    }
+
+    /// any.vasm (libr/arch/p/any_vasm/plugin.c): `r2pm -r
+    /// vasm<cpu>_std -Fbin -quiet -o /dev/stdout /dev/stdin`.
+    fn assemble_any_vasm(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
+        let cpu = self.cpu.as_deref().unwrap_or("x86");
+        if cpu.is_empty()
+            || !cpu
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(Error::Assemble(format!("bad cpu `{cpu}`")));
+        }
+        let prog = format!("vasm{cpu}_std");
+        let body = format!(".org 0x{addr:x}\n{line}\n");
+        let out = run_prog(
+            "r2pm",
+            &[
+                "-r",
+                &prog,
+                "-Fbin",
+                "-quiet",
+                "-o",
+                "/dev/stdout",
+                "/dev/stdin",
+            ],
+            Some(body.as_bytes()),
+        )?;
+        if out.stdout.is_empty() {
+            return Err(Error::Assemble(format!("running '{prog}'")));
+        }
+        Ok(out.stdout)
+    }
+
+    /// x86.nasm (libr/arch/p/x86_nasm/plugin.c): intel syntax only,
+    /// xmmword/ymmword/zmmword stripped, 512-byte output cap.
+    fn assemble_x86_nasm(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
+        if let Some(s) = self.syntax.as_deref()
+            && s != "intel"
+        {
+            return Err(Error::Assemble(
+                "asm.x86.nasm only support intel syntax".into(),
+            ));
+        }
+        let clean = line
+            .replace("xmmword ", "")
+            .replace("ymmword ", "")
+            .replace("zmmword ", "");
+        let input = temp_file("nasm")?;
+        let output = temp_file("nasm")?;
+        let body = format!("[BITS {}]\nORG 0x{addr:x}\n{clean}\n", self.bits);
+        std::fs::write(&input.0, body).map_err(|e| Error::Assemble(e.to_string()))?;
+        let out = run_prog(
+            "nasm",
+            &[input.0.to_str().unwrap(), "-o", output.0.to_str().unwrap()],
+            None,
+        )?;
+        if !out.status.success() {
+            return Err(Error::Assemble("running 'nasm'".into()));
+        }
+        let data = std::fs::read(&output.0).map_err(|e| Error::Assemble(e.to_string()))?;
+        let data = data[..data.len().min(512)].to_vec();
+        if data.is_empty() {
+            return Err(Error::Assemble("running 'nasm'".into()));
+        }
+        Ok(data)
     }
 
     fn assemble_x86_64(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
@@ -1271,6 +1547,68 @@ mod tests {
         assert_eq!(dis[0].mnemonic, "bl");
         assert!(asm.assemble("mov r0, #256", 0).is_err());
         assert!(asm.assemble("bogus", 0).is_err());
+    }
+
+    #[test]
+    fn external_assemblers() {
+        // any.as delegates to the system `as` when present.
+        if std::process::Command::new("as")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let asm = Assembler::with_cpu_syntax(
+                Arch::AnyAs,
+                64,
+                crate::Endian::Little,
+                Some("x86".into()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                asm.assemble("mov rax, 1", 0).unwrap(),
+                [0x48, 0xc7, 0xc0, 1, 0, 0, 0]
+            );
+            let att = Assembler::with_cpu_syntax(
+                Arch::AnyAs,
+                64,
+                crate::Endian::Little,
+                Some("x86".into()),
+                Some("att".into()),
+            )
+            .unwrap();
+            assert_eq!(
+                att.assemble("mov $1, %rax", 0).unwrap(),
+                [0x48, 0xc7, 0xc0, 1, 0, 0, 0]
+            );
+            assert!(asm.assemble("bogus", 0).is_err());
+        }
+        // x86.nasm rejects non-intel syntax before invoking nasm.
+        let nasm = Assembler::with_cpu_syntax(
+            Arch::X86Nasm,
+            64,
+            crate::Endian::Little,
+            None,
+            Some("att".into()),
+        )
+        .unwrap();
+        assert!(nasm.assemble("mov rax, 1", 0).is_err());
+        // any.vasm rejects a cpu that is not a plain name.
+        let vasm = Assembler::with_cpu_syntax(
+            Arch::AnyVasm,
+            64,
+            crate::Endian::Little,
+            Some("../evil".into()),
+            None,
+        )
+        .unwrap();
+        assert!(vasm.assemble("nop", 0).is_err());
+        // Encode-only any.* decode as one-byte invalid.
+        let dis = crate::disassemble(Arch::AnyAs, &[0x90, 0xc3], 0).unwrap();
+        assert_eq!(dis.len(), 2);
+        assert_eq!(dis[0].mnemonic, "invalid");
+        let dis = crate::disassemble(Arch::X86Nasm, &[0x90, 0xc3], 0).unwrap();
+        assert_eq!(dis[0].mnemonic, "nop");
     }
 
     #[test]

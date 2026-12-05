@@ -624,6 +624,13 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
             "r26", "r27", "r28", "r29", "r30", "r31", "lr", "ctr", "pc", "cr",
         ],
+        // any.as/any.vasm have no regs callback.
+        Arch::AnyAs | Arch::AnyVasm => &[],
+        // x86.nasm has no regs callback; the x86 profile applies.
+        Arch::X86Nasm => &[
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "eflags",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -634,7 +641,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
 pub fn program_counter(arch: Arch) -> &'static str {
     match arch {
         Arch::X86 => "eip",
-        Arch::X86_64 => "rip",
+        Arch::X86_64 | Arch::X86Nasm => "rip",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "pc",
         Arch::Riscv32 | Arch::Riscv64 => "pc",
         Arch::Mips | Arch::Mips64 => "pc",
@@ -687,7 +694,13 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Rsp => "pc",
         Arch::Dalvik | Arch::DalvikNs => "ip",
         Arch::Lanai => "r2",
-        Arch::Vax | Arch::S390Gnu | Arch::Alpha | Arch::Hppa | Arch::PpcNz => "pc",
+        Arch::Vax
+        | Arch::S390Gnu
+        | Arch::Alpha
+        | Arch::Hppa
+        | Arch::PpcNz
+        | Arch::AnyAs
+        | Arch::AnyVasm => "pc",
         Arch::BpfMr => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
@@ -696,7 +709,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
 
 pub fn stack_pointer(arch: Arch) -> &'static str {
     match arch {
-        Arch::X86 | Arch::X86_64 => "rsp",
+        Arch::X86 | Arch::X86_64 | Arch::X86Nasm => "rsp",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "sp",
         Arch::Riscv32 | Arch::Riscv64 => "sp",
         Arch::Mips | Arch::Mips64 => "sp",
@@ -747,7 +760,13 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Rsp
         | Arch::Lh5801 => "sp",
         Arch::BpfMr => "gp",
-        Arch::Lanai | Arch::Vax | Arch::S390Gnu | Arch::Alpha | Arch::Hppa => "sp",
+        Arch::Lanai
+        | Arch::Vax
+        | Arch::S390Gnu
+        | Arch::Alpha
+        | Arch::Hppa
+        | Arch::AnyAs
+        | Arch::AnyVasm => "sp",
         Arch::PpcNz => "r1",
         Arch::H8300 => "r7",
         Arch::Pic => "stkptr",

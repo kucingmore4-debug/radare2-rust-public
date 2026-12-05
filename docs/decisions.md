@@ -1322,3 +1322,20 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   DS-form 64-bit gating, trailing-junk tolerance). Shared ppc
   capstone text now prints generic `bc` for BO 20-23/28-31 like
   the reference, and truncated capstone tails advance one byte.
+
+## Round 45 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 44, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- any_as/any_vasm/x86_nasm arch ports preserve reference
+  behavior (any.as cpu/syntax/endian tool selection with
+  BEGINMARK extraction and env overrides; any.vasm r2pm
+  delegation with cpu validated as a plain name rather than
+  shell-interpolated; x86.nasm intel-only with size-word strip
+  and 512-byte cap; any.* decode one-byte invalid, x86.nasm
+  decode via x86 capstone at 32/64 bits). External tools run via
+  Command + TMPDIR temp files, no shell. Shared x86 decode text
+  aligned to reference capstone (no `ptr`, unsigned
+  sign-extended immediates, enter/movsxd/rip forms, LOCK and
+  lea-reg rejection).

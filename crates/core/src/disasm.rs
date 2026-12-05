@@ -101,6 +101,13 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("alpha", _) => Arch::Alpha,
         ("hppa", _) => Arch::Hppa,
         ("ppc.nz" | "ppc_nz", _) => Arch::PpcNz,
+        // Encode-only plugins: any.* decode as one-byte invalid,
+        // x86.nasm falls back to the x86 capstone plugin at the
+        // configured bitness.
+        ("any.as" | "any_as", _) => Arch::AnyAs,
+        ("any.vasm" | "any_vasm", _) => Arch::AnyVasm,
+        ("x86.nasm" | "x86_nasm", 16 | 32) => Arch::X86,
+        ("x86.nasm" | "x86_nasm", _) => Arch::X86Nasm,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

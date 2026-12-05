@@ -165,12 +165,163 @@ fn flow_from_capstone(arch: Arch, insn: &capstone::Insn) -> FlowInsn {
 /// so our text matches the reference and so operand-based checks (e.g.
 /// the `addiu sp` prologue test) see the register name at the start of
 /// the operand string.
-fn normalize_operands(arch: Arch, operands: &str) -> String {
+fn normalize_operands(arch: Arch, mnemonic: &str, operands: &str) -> String {
     match arch {
         Arch::Mips | Arch::Mips64 | Arch::Sparc | Arch::Sparc64 | Arch::S390 => operands
             .chars()
             .filter(|c| *c != '$' && *c != '%')
             .collect(),
+        // The reference x86 plugin's capstone prints `qword [rax]`
+        // (no `ptr`) and sign-extended immediates as unsigned hex
+        // at the operand width (`add rax, 0xffffffffffffffff`,
+        // `add eax, 0xffffffff`); bundled capstone prints
+        // `qword ptr [rax]` and `-1`.
+        Arch::X86 | Arch::X86_64 | Arch::X86Nasm => {
+            let mut ops = operands.replace(" ptr ", " ");
+            if let Some(rest) = ops.strip_prefix("ptr ") {
+                ops = rest.to_string();
+            }
+            // enter imm16, imm8 are unsigned in the reference.
+            if mnemonic == "enter" {
+                let conv = |t: &str, width: u32| -> String {
+                    let v = t
+                        .strip_prefix("-0x")
+                        .and_then(|h| i64::from_str_radix(h, 16).ok())
+                        .map(|v| -v)
+                        .or_else(|| t.parse::<i64>().ok());
+                    match v {
+                        Some(v) if v < 0 => {
+                            format!("0x{:x}", (v as u64) & ((1u64 << width) - 1))
+                        }
+                        _ => t.to_string(),
+                    }
+                };
+                if let Some((a, b)) = ops.split_once(", ") {
+                    return format!("{}, {}", conv(a, 16), conv(b, 8));
+                }
+            }
+            // Bundled capstone omits the size on movsxd memory
+            // operands; the reference prints `dword [...]`.
+            if mnemonic == "movsxd"
+                && ops.contains('[')
+                && !ops.contains("dword [")
+                && !ops.contains("qword [")
+            {
+                ops = ops.replacen('[', "dword [", 1);
+            }
+            let (head, last) = match ops.rsplit_once(", ") {
+                Some((h, l)) => (format!("{h}, "), l.to_string()),
+                None => (String::new(), ops.clone()),
+            };
+            let neg = last
+                .strip_prefix("-0x")
+                .and_then(|h| i64::from_str_radix(h, 16).ok())
+                .map(|v| -v)
+                .or_else(|| last.parse::<i64>().ok().filter(|v| *v < 0));
+            let Some(neg) = neg else { return ops };
+            let first = ops.split(',').next().unwrap_or("").trim();
+            let reg64 = matches!(
+                first,
+                "rax"
+                    | "rbx"
+                    | "rcx"
+                    | "rdx"
+                    | "rsi"
+                    | "rdi"
+                    | "rsp"
+                    | "rbp"
+                    | "r8"
+                    | "r9"
+                    | "r10"
+                    | "r11"
+                    | "r12"
+                    | "r13"
+                    | "r14"
+                    | "r15"
+                    | "rip"
+            );
+            let reg32 = matches!(
+                first,
+                "eax"
+                    | "ebx"
+                    | "ecx"
+                    | "edx"
+                    | "esi"
+                    | "edi"
+                    | "esp"
+                    | "ebp"
+                    | "r8d"
+                    | "r9d"
+                    | "r10d"
+                    | "r11d"
+                    | "r12d"
+                    | "r13d"
+                    | "r14d"
+                    | "r15d"
+                    | "eip"
+            );
+            let width = if mnemonic == "push" {
+                if arch == Arch::X86 { 32 } else { 64 }
+            } else if reg64 || first.starts_with("qword ") {
+                64
+            } else if reg32 || first.starts_with("dword ") {
+                32
+            } else if first.starts_with("word ")
+                || matches!(
+                    first,
+                    "ax" | "bx"
+                        | "cx"
+                        | "dx"
+                        | "si"
+                        | "di"
+                        | "sp"
+                        | "bp"
+                        | "r8w"
+                        | "r9w"
+                        | "r10w"
+                        | "r11w"
+                        | "r12w"
+                        | "r13w"
+                        | "r14w"
+                        | "r15w"
+                )
+            {
+                16
+            } else if first.starts_with("byte ")
+                || matches!(
+                    first,
+                    "al" | "bl"
+                        | "cl"
+                        | "dl"
+                        | "ah"
+                        | "bh"
+                        | "ch"
+                        | "dh"
+                        | "sil"
+                        | "dil"
+                        | "spl"
+                        | "bpl"
+                        | "r8b"
+                        | "r9b"
+                        | "r10b"
+                        | "r11b"
+                        | "r12b"
+                        | "r13b"
+                        | "r14b"
+                        | "r15b"
+                )
+            {
+                8
+            } else {
+                return ops;
+            };
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            format!("{head}0x{:x}", (neg as u64) & mask)
+        }
         _ => operands.to_string(),
     }
 }
@@ -181,6 +332,75 @@ fn normalize_operands(arch: Arch, operands: &str) -> String {
 /// it as `stx` or print it as `fcb $ff`.
 fn m680x_rejects(bytes: &[u8]) -> bool {
     bytes.first() == Some(&0xff) && (bytes.len() == 1 || bytes.get(1) == Some(&0xff))
+}
+
+/// Whether the reference x86 plugin rejects a LOCK-prefixed form:
+/// its capstone refuses `lock` on non-lockable instructions and on
+/// register operands (`f0 b0 e1` is one-byte `invalid`, then
+/// `mov al, 0xe1`), while bundled capstone silently drops the
+/// prefix and decodes the instruction.
+fn x86_lock_rejects(arch: Arch, bytes: &[u8]) -> bool {
+    // Scan the legacy prefix run; LOCK before a REP prefix is
+    // dropped by the reference capstone (`f0 f3 90` = pause),
+    // while REP before LOCK applies it (xacquire/xrelease).
+    let mut i = 0;
+    let mut lock_at: Option<usize> = None;
+    let mut rep_after_lock = false;
+    while matches!(
+        bytes.get(i),
+        Some(0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3)
+    ) {
+        match bytes[i] {
+            0xf0 => lock_at = Some(i),
+            0xf2 | 0xf3 if lock_at.is_some() => rep_after_lock = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if arch != Arch::X86 && matches!(bytes.get(i), Some(0x40..=0x4f)) {
+        i += 1;
+    }
+    let Some(&op) = bytes.get(i) else {
+        return lock_at.is_some() && !rep_after_lock;
+    };
+    let modrm = bytes.get(i + 1).copied().unwrap_or(0xc0);
+    // lea with a register operand is invalid in the reference.
+    if op == 0x8d && modrm >> 6 == 3 {
+        return true;
+    }
+    if lock_at.is_none() || rep_after_lock {
+        return false;
+    }
+    let mem = modrm >> 6 != 3;
+    let reg = (modrm >> 3) & 7;
+    let lockable = match op {
+        // add/or/adc/sbb/and/sub/xor mem<->reg (not cmp/test)
+        0x00..=0x03
+        | 0x08..=0x0b
+        | 0x10..=0x13
+        | 0x18..=0x1b
+        | 0x20..=0x23
+        | 0x28..=0x2b
+        | 0x30..=0x33 => mem,
+        0x80 | 0x81 | 0x83 => mem && reg != 7,
+        0x86 | 0x87 => mem,
+        0xf6 | 0xf7 => mem && matches!(reg, 2 | 3),
+        0xfe | 0xff => mem && matches!(reg, 0 | 1),
+        0x0f => {
+            let op2 = bytes.get(i + 2).copied().unwrap_or(0);
+            let modrm2 = bytes.get(i + 3).copied().unwrap_or(0xc0);
+            let mem2 = modrm2 >> 6 != 3;
+            let reg2 = (modrm2 >> 3) & 7;
+            match op2 {
+                0xb0 | 0xb1 | 0xc0 | 0xc1 => mem2,
+                0xba => mem2 && matches!(reg2, 5..=7),
+                0xc7 => mem2 && reg2 == 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    !lockable
 }
 
 /// Byte-swap each complete 4-byte word; a trailing partial word is
@@ -252,7 +472,7 @@ fn strip_arm_condition<'a>(mnemonic: &'a str, operands: &str) -> (&'a str, bool)
 
 fn short_from_capstone(arch: Arch, insn: &capstone::Insn) -> ShortInsn {
     let mnemonic = insn.mnemonic().unwrap_or("invalid");
-    let operands = normalize_operands(arch, insn.op_str().unwrap_or(""));
+    let operands = normalize_operands(arch, mnemonic, insn.op_str().unwrap_or(""));
     // See `strip_arm_condition`: an IT-block suffix must not change
     // the class the sweep/expansion sees.
     let (base, conditional) = strip_arm_condition(mnemonic, &operands);
@@ -346,7 +566,9 @@ fn build_capstone(arch: Arch, endian: Endian) -> Option<Capstone> {
     let builder = Capstone::new();
     let built = match arch {
         Arch::X86 => builder.x86().mode(x86::ArchMode::Mode32).build(),
-        Arch::X86_64 => builder.x86().mode(x86::ArchMode::Mode64).build(),
+        // x86.nasm is encode-only; decoding falls back to the x86
+        // capstone plugin, like the reference.
+        Arch::X86_64 | Arch::X86Nasm => builder.x86().mode(x86::ArchMode::Mode64).build(),
         Arch::Arm => builder
             .arm()
             .mode(arm::ArchMode::Arm)
@@ -573,7 +795,10 @@ impl Disassembler {
                         if insn.address() != base + covered as u64 {
                             break;
                         }
-                        if self.arch == Arch::M680x && m680x_rejects(&bytes[covered..]) {
+                        if (self.arch == Arch::M680x && m680x_rejects(&bytes[covered..]))
+                            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
+                                && x86_lock_rejects(self.arch, &bytes[covered..]))
+                        {
                             break;
                         }
                         out.push(self.unswap(from_capstone(self.arch, self.endian, insn)));
@@ -713,7 +938,10 @@ impl Disassembler {
                                 carry = carry.min(start);
                                 break;
                             }
-                            if self.arch == Arch::M680x && m680x_rejects(&bytes[offset + start..]) {
+                            if (self.arch == Arch::M680x && m680x_rejects(&bytes[offset + start..]))
+                                || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
+                                    && x86_lock_rejects(self.arch, &bytes[offset + start..]))
+                            {
                                 done = true;
                                 break;
                             }
@@ -878,7 +1106,10 @@ impl Disassembler {
         if bytes.is_empty() {
             return Ok(None);
         }
-        if self.arch == Arch::M680x && m680x_rejects(bytes) {
+        if (self.arch == Arch::M680x && m680x_rejects(bytes))
+            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
+                && x86_lock_rejects(self.arch, bytes))
+        {
             return Err(Error::Truncated { offset: 0 });
         }
         // Stream one instruction with disasm_iter instead of
@@ -914,7 +1145,10 @@ impl Disassembler {
         if bytes.is_empty() {
             return Ok(None);
         }
-        if self.arch == Arch::M680x && m680x_rejects(bytes) {
+        if (self.arch == Arch::M680x && m680x_rejects(bytes))
+            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
+                && x86_lock_rejects(self.arch, bytes))
+        {
             return Err(Error::Truncated { offset: 0 });
         }
         // See disassemble_one: disasm_iter decodes exactly the one
@@ -943,7 +1177,10 @@ impl Disassembler {
         if bytes.is_empty() {
             return Ok(None);
         }
-        if self.arch == Arch::M680x && m680x_rejects(bytes) {
+        if (self.arch == Arch::M680x && m680x_rejects(bytes))
+            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
+                && x86_lock_rejects(self.arch, bytes))
+        {
             return Err(Error::Truncated { offset: 0 });
         }
         if let Some(cs) = &self.capstone
@@ -1035,7 +1272,7 @@ fn split_mnemonic(line: &str) -> (String, String) {
 
 fn from_capstone(arch: Arch, endian: Endian, insn: &capstone::Insn) -> Instruction {
     let mut mnemonic = insn.mnemonic().unwrap_or("invalid").to_string();
-    let mut operands = normalize_operands(arch, insn.op_str().unwrap_or(""));
+    let mut operands = normalize_operands(arch, &mnemonic, insn.op_str().unwrap_or(""));
     match arch {
         // Capstone 0.14 (bundled capstone 5.0.6) decodes AArch64
         // UDF words as `udf #imm`; the reference (capstone 5.0.9

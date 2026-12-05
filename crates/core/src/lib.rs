@@ -9,7 +9,7 @@ pub mod error;
 pub mod flags;
 pub mod hash;
 
-pub use asm::{assemble, assemble_endian};
+pub use asm::{assemble, assemble_cpu_syntax, assemble_endian};
 pub use bin::{BinInfo, FileFormat, Section, Symbol, SymbolKind};
 pub use config::{Config, ConfigValue};
 pub use core::{Core, Function, hexdump_str};

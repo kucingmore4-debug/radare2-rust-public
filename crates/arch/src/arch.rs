@@ -81,6 +81,9 @@ pub enum Arch {
     Alpha,
     Hppa,
     PpcNz,
+    AnyAs,
+    AnyVasm,
+    X86Nasm,
 }
 
 impl Arch {
@@ -166,6 +169,9 @@ impl Arch {
             Arch::Alpha => "alpha",
             Arch::Hppa => "hppa",
             Arch::PpcNz => "ppc.nz",
+            Arch::AnyAs => "any.as",
+            Arch::AnyVasm => "any.vasm",
+            Arch::X86Nasm => "x86.nasm",
         }
     }
 
@@ -256,6 +262,9 @@ impl Arch {
             "alpha" => Arch::Alpha,
             "hppa" => Arch::Hppa,
             "ppc.nz" | "ppc_nz" => Arch::PpcNz,
+            "any.as" | "any_as" => Arch::AnyAs,
+            "any.vasm" | "any_vasm" => Arch::AnyVasm,
+            "x86.nasm" | "x86_nasm" => Arch::X86Nasm,
             _ => return None,
         })
     }
@@ -338,6 +347,9 @@ impl Arch {
             | Arch::S390Gnu
             | Arch::Alpha
             | Arch::PpcNz
+            | Arch::AnyAs
+            | Arch::AnyVasm
+            | Arch::X86Nasm
             | Arch::Ptx => 64,
         }
     }
@@ -436,6 +448,8 @@ impl Arch {
                 | Arch::S390Gnu
                 | Arch::Alpha
                 | Arch::Hppa
+                | Arch::AnyAs
+                | Arch::AnyVasm
         )
     }
 
@@ -499,6 +513,9 @@ impl Arch {
                 | Arch::S390Gnu
                 | Arch::Alpha
                 | Arch::Hppa
+                | Arch::AnyAs
+                | Arch::AnyVasm
+                | Arch::X86Nasm
         )
     }
 
@@ -580,6 +597,9 @@ impl Arch {
             Arch::Alpha,
             Arch::Hppa,
             Arch::PpcNz,
+            Arch::AnyAs,
+            Arch::AnyVasm,
+            Arch::X86Nasm,
         ]
     }
 }

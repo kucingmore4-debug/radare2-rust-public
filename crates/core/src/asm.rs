@@ -13,6 +13,9 @@ fn target_arch(arch: &str, bits: u32) -> Result<Arch> {
         // the reference falls back to x86 (rasm2 -a null nop = 90).
         ("null", 64) => Ok(Arch::X86_64),
         ("ppc.nz" | "ppc_nz", _) => Ok(Arch::PpcNz),
+        ("any.as" | "any_as", _) => Ok(Arch::AnyAs),
+        ("any.vasm" | "any_vasm", _) => Ok(Arch::AnyVasm),
+        ("x86.nasm" | "x86_nasm", _) => Ok(Arch::X86Nasm),
         _ => Err(Error::Unsupported(format!(
             "assembler only supports x86/64, aarch64 and wasm, got {arch}/{bits}"
         ))),
@@ -123,7 +126,7 @@ fn is_label(name: &str) -> bool {
             .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
 
-fn parse_items(text: &str) -> Result<Vec<Item>> {
+fn parse_items(text: &str, allow_db: bool) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
@@ -146,7 +149,7 @@ fn parse_items(text: &str) -> Result<Vec<Item>> {
             Some(i) => (&rest[..i], rest[i..].trim()),
             None => (rest, ""),
         };
-        if mnemonic.eq_ignore_ascii_case("db") {
+        if allow_db && mnemonic.eq_ignore_ascii_case("db") {
             items.push(Item::Db(parse_db(operands)?));
         } else {
             items.push(Item::Insn(rest.to_string()));
@@ -225,9 +228,30 @@ pub fn assemble(arch: &str, bits: u32, text: &str) -> Result<Vec<u8>> {
 }
 
 pub fn assemble_endian(arch: &str, bits: u32, text: &str, endian: Endian) -> Result<Vec<u8>> {
+    assemble_cpu_syntax(arch, bits, text, endian, None, None)
+}
+
+/// Assemble with an explicit cpu/syntax (reference `asm.cpu` /
+/// `asm.syntax`, rasm2 `-c`/`-S`); the external-assembler plugins
+/// (any.as, any.vasm, x86.nasm) select their tool from these. The
+/// reference rasm2 defaults asm.cpu to x86.
+pub fn assemble_cpu_syntax(
+    arch: &str,
+    bits: u32,
+    text: &str,
+    endian: Endian,
+    cpu: Option<&str>,
+    syntax: Option<&str>,
+) -> Result<Vec<u8>> {
     let arch = target_arch(arch, bits)?;
-    let asm = Assembler::with_bits_endian(arch, bits, endian).map_err(arch_error)?;
-    let items = parse_items(text)?;
+    let cpu = match (cpu, arch) {
+        (None, Arch::AnyAs | Arch::AnyVasm) => Some("x86".to_string()),
+        (c, _) => c.map(str::to_string),
+    };
+    let asm = Assembler::with_cpu_syntax(arch, bits, endian, cpu, syntax.map(str::to_string))
+        .map_err(arch_error)?;
+    let external = matches!(arch, Arch::AnyAs | Arch::AnyVasm | Arch::X86Nasm);
+    let items = parse_items(text, !external)?;
     // First size estimate: branches at their long form, other
     // instructions assembled once with label operands set to zero.
     let mut sizes: Vec<usize> = Vec::with_capacity(items.len());

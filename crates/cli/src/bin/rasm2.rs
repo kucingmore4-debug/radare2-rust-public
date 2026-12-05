@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use r2cli::read_input;
-use r2core::{Disassembler, assemble_endian};
+use r2core::{Disassembler, assemble_cpu_syntax};
 use r2util::Endian;
 
 /// rasm2: assemble and disassemble.
@@ -39,6 +39,14 @@ struct Args {
     /// JSON output (disassembly only).
     #[arg(short, long)]
     json: bool,
+
+    /// Select specific CPU (reference -c, asm.cpu).
+    #[arg(short = 'c', long)]
+    cpu: Option<String>,
+
+    /// Select syntax: intel or att (reference -S, asm.syntax).
+    #[arg(short = 'S', long)]
+    syntax: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -112,7 +120,14 @@ fn main() -> Result<()> {
     } else {
         Endian::Little
     };
-    let bytes = assemble_endian(&args.arch, args.bits, &text, endian)?;
+    let bytes = assemble_cpu_syntax(
+        &args.arch,
+        args.bits,
+        &text,
+        endian,
+        args.cpu.as_deref(),
+        args.syntax.as_deref(),
+    )?;
     println!("{}", r2util::hex::encode(&bytes));
     Ok(())
 }

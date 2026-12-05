@@ -7,7 +7,7 @@ use crate::{Arch, InsnType, Instruction};
 
 pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
     match arch {
-        Arch::X86_64 => decode_x86_64(bytes, base),
+        Arch::X86_64 | Arch::X86Nasm => decode_x86_64(bytes, base),
         Arch::Aarch64 => decode_aarch64(bytes, base),
         Arch::M6502 => decode_m6502(bytes, base),
         Arch::Chip8 => decode_chip8(bytes, base),
@@ -64,7 +64,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
-        Arch::Null => {
+        // Encode-only plugins with no decode callback for their
+        // "any" arch: every byte is a one-byte invalid.
+        Arch::Null | Arch::AnyAs | Arch::AnyVasm => {
             get(bytes, 0)?;
             Ok(Instruction::new(base, bytes[..1].to_vec(), "invalid", ""))
         }
@@ -256,8 +258,14 @@ impl X86 {
             // RIP-relative.
             let d = get_u32(&self.bytes, self.pos)? as i32 as i64;
             self.take(4)?;
-            let target = (self.base + self.pos as u64).wrapping_add(d as u64);
-            return Ok((reg, format!("[rip + {:#x}]", target), 8));
+            // Capstone prints the raw displacement: `[rip]`,
+            // `[rip + 0x10]`, `[rip - 0x10]`.
+            let text = match d.cmp(&0) {
+                std::cmp::Ordering::Equal => "[rip]".to_string(),
+                std::cmp::Ordering::Greater => format!("[rip + {d:#x}]"),
+                std::cmp::Ordering::Less => format!("[rip - {:#x}]", -d),
+            };
+            return Ok((reg, text, 8));
         }
         match mode {
             1 => {
@@ -469,6 +477,13 @@ fn decode_x86_64_opcode(d: &mut X86, op: u8) -> Result<Instruction> {
         }
         0x63 => {
             let (reg, rm, _) = d.modrm(size)?;
+            // Reference prints the memory size: `movsxd esp,
+            // dword [rsi]` (register form has no size word).
+            let rm = if rm.contains('[') && !rm.contains("dword") {
+                format!("dword {rm}")
+            } else {
+                rm
+            };
             Ok(d.finish(
                 "movsxd",
                 format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),

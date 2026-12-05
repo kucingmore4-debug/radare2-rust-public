@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-298 / 558 done.
+301 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 73 / 90 done
+- Architectures: 76 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -78,8 +78,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] 8051 (round 40; 8051_ops.h table decoder incl. addr11/bit/offset forms, truncated as one-byte invalid; diff_probe.py 98251/98251 with pic/rsp)
 - [x] alpha (round 44; alpha-opc table decoder, NOPAL isa mask so EV4/5/6 PALcode never matches, invalid/truncated one-byte advance; diff_probe.py 420234/420234 with hppa/ppc_nz)
 - [x] amd29k (round 38; 207-entry table, default cpu 29000, gr/lr regs; diff_probe.py 154492/154492 with ebc/cr16)
-- [ ] any_as
-- [ ] any_vasm
+- [x] any_as (round 45; any.as external GNU/LLVM assembler port incl. cpu x86/arm/ppc/gas/generic, syntax, endian, RASM2_AS/R2_*_AS env, BEGINMARK extraction; decode one-byte invalid; diff_probe.py 39161/39161 with any_vasm/x86_nasm)
+- [x] any_vasm (round 45; any.vasm r2pm vasm<cpu>_std delegation, cpu validated as plain name; decode one-byte invalid; diff_probe.py 39161/39161)
 - [ ] arc
 - [x] arm
 - [x] avr (round 42; instruction-set table decoder incl. ghost-register simplified forms, long jmp/call/lds/sts, .word/truncated invalid; diff_probe.py 404422/404422 with bpf)
@@ -157,7 +157,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
 - [x] ws (round 30; wsdis.c port incl. push-prints-size and flow overrun; diff_probe.py 22/22 with uxn)
 - [x] x86
-- [ ] x86_nasm
+- [x] x86_nasm (round 45; x86.nasm external nasm port, intel-only, xmmword/ymmword/zmmword strip, 512-byte cap; decode via x86 capstone at 32/64 bits, 16-bit x86 decode remains the pre-existing gap; diff_probe.py 39161/39161)
 - [ ] x86_nz
 - [x] xap
 - [x] xcore_cs
