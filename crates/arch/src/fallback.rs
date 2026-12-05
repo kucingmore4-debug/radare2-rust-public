@@ -50,6 +50,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::I8051 => decode_8051(bytes, base),
         Arch::Pic => decode_pic(bytes, base),
         Arch::Rsp => decode_rsp(bytes, base),
+        Arch::Dalvik => decode_dalvik(bytes, base),
+        Arch::Stm8 => decode_stm8(bytes, base),
+        Arch::H8300 => decode_h8300(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -13338,6 +13341,1962 @@ fn decode_rsp(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(insn)
 }
 
+// ---- dalvik/stm8/h8300 (round 41) ----
+const DALVIK_OPS: [(&str, u8, u8); 256] = [
+    ("nop", 2, 1),
+    ("move", 2, 2),
+    ("move/from16", 4, 8),
+    ("move/16", 6, 19),
+    ("move-wide", 2, 2),
+    ("move-wide/from16", 4, 8),
+    ("move-wide/16", 6, 19),
+    ("move-object", 2, 2),
+    ("move-object/from16", 4, 8),
+    ("move-object/16", 6, 19),
+    ("move-result", 2, 4),
+    ("move-result-wide", 2, 4),
+    ("move-result-object", 2, 4),
+    ("move-exception", 2, 4),
+    ("return-void", 2, 1),
+    ("return", 2, 4),
+    ("return-wide", 2, 4),
+    ("return-object", 2, 4),
+    ("const/4", 2, 3),
+    ("const/16", 4, 10),
+    ("const", 6, 22),
+    ("const/high16", 4, 11),
+    ("const-wide/16", 4, 10),
+    ("const-wide/32", 6, 22),
+    ("const-wide", 10, 32),
+    ("const-wide/high16", 4, 11),
+    ("const-string", 4, 12),
+    ("const-string/jumbo", 6, 23),
+    ("const-class", 4, 12),
+    ("monitor-enter", 2, 4),
+    ("monitor-exit", 2, 4),
+    ("check-cast", 4, 12),
+    ("instance-of", 4, 17),
+    ("array-length", 2, 2),
+    ("new-instance", 4, 12),
+    ("new-array", 4, 17),
+    ("filled-new-array", 6, 24),
+    ("filled-new-array/range", 6, 27),
+    ("fill-array-data", 6, 21),
+    ("throw", 2, 4),
+    ("goto", 2, 5),
+    ("goto/16", 4, 7),
+    ("goto/32", 6, 20),
+    ("packed-switch", 6, 21),
+    ("sparse-switch", 6, 21),
+    ("cmpl-float", 4, 13),
+    ("cmpg-float", 4, 13),
+    ("cmpl-double", 4, 13),
+    ("cmpg-double", 4, 13),
+    ("cmp-long", 4, 13),
+    ("if-eq", 4, 15),
+    ("if-ne", 4, 15),
+    ("if-lt", 4, 15),
+    ("if-ge", 4, 15),
+    ("if-gt", 4, 15),
+    ("if-le", 4, 15),
+    ("if-eqz", 4, 9),
+    ("if-nez", 4, 9),
+    ("if-ltz", 4, 9),
+    ("if-gez", 4, 9),
+    ("if-gtz", 4, 9),
+    ("if-lez", 4, 9),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("aget", 4, 13),
+    ("aget-wide", 4, 13),
+    ("aget-object", 4, 13),
+    ("aget-boolean", 4, 13),
+    ("aget-byte", 4, 13),
+    ("aget-char", 4, 13),
+    ("aget-short", 4, 13),
+    ("aput", 4, 13),
+    ("aput-wide", 4, 13),
+    ("aput-object", 4, 13),
+    ("aput-boolean", 4, 13),
+    ("aput-byte", 4, 13),
+    ("aput-char", 4, 13),
+    ("aput-short", 4, 13),
+    ("iget", 4, 17),
+    ("iget-wide", 4, 17),
+    ("iget-object", 4, 17),
+    ("iget-boolean", 4, 17),
+    ("iget-byte", 4, 17),
+    ("iget-char", 4, 17),
+    ("iget-short", 4, 17),
+    ("iput", 4, 17),
+    ("iput-wide", 4, 17),
+    ("iput-object", 4, 17),
+    ("iput-boolean", 4, 17),
+    ("iput-byte", 4, 17),
+    ("iput-char", 4, 17),
+    ("iput-short", 4, 17),
+    ("sget", 4, 12),
+    ("sget-wide", 4, 12),
+    ("sget-object", 4, 12),
+    ("sget-boolean", 4, 12),
+    ("sget-byte", 4, 12),
+    ("sget-char", 4, 12),
+    ("sget-short", 4, 12),
+    ("sput", 4, 12),
+    ("sput-wide", 4, 12),
+    ("sput-object", 4, 12),
+    ("sput-boolean", 4, 12),
+    ("sput-byte", 4, 12),
+    ("sput-char", 4, 12),
+    ("sput-short", 4, 12),
+    ("invoke-virtual", 6, 24),
+    ("invoke-super", 6, 24),
+    ("invoke-direct", 6, 24),
+    ("invoke-static", 6, 24),
+    ("invoke-interface", 6, 24),
+    ("UNUSED", 2, 0),
+    ("invoke-virtual/range", 6, 27),
+    ("invoke-super/range", 6, 27),
+    ("invoke-direct/range", 6, 27),
+    ("invoke-static/range", 6, 27),
+    ("invoke-interface/range", 6, 27),
+    ("UNUSED", 2, 0),
+    ("UNUSED", 2, 0),
+    ("neg-int", 2, 2),
+    ("not-int", 2, 2),
+    ("neg-long", 2, 2),
+    ("not-long", 2, 2),
+    ("neg-float", 2, 2),
+    ("neg-double", 2, 2),
+    ("int-to-long", 2, 2),
+    ("int-to-float", 2, 2),
+    ("int-to-double", 2, 2),
+    ("long-to-int", 2, 2),
+    ("long-to-float", 2, 2),
+    ("long-to-double", 2, 2),
+    ("float-to-int", 2, 2),
+    ("float-to-long", 2, 2),
+    ("float-to-double", 2, 2),
+    ("double-to-int", 2, 2),
+    ("double-to-long", 2, 2),
+    ("double-to-float", 2, 2),
+    ("int-to-byte", 2, 2),
+    ("int-to-char", 2, 2),
+    ("int-to-short", 2, 2),
+    ("add-int", 4, 13),
+    ("sub-int", 4, 13),
+    ("mul-int", 4, 13),
+    ("div-int", 4, 13),
+    ("rem-int", 4, 13),
+    ("and-int", 4, 13),
+    ("or-int", 4, 13),
+    ("xor-int", 4, 13),
+    ("shl-int", 4, 13),
+    ("shr-int", 4, 13),
+    ("ushr-int", 4, 13),
+    ("add-long", 4, 13),
+    ("sub-long", 4, 13),
+    ("mul-long", 4, 13),
+    ("div-long", 4, 13),
+    ("rem-long", 4, 13),
+    ("and-long", 4, 13),
+    ("or-long", 4, 13),
+    ("xor-long", 4, 13),
+    ("shl-long", 4, 13),
+    ("shr-long", 4, 13),
+    ("ushr-long", 4, 13),
+    ("add-float", 4, 13),
+    ("sub-float", 4, 13),
+    ("mul-float", 4, 13),
+    ("div-float", 4, 13),
+    ("rem-float", 4, 13),
+    ("add-double", 4, 13),
+    ("sub-double", 4, 13),
+    ("mul-double", 4, 13),
+    ("div-double", 4, 13),
+    ("rem-double", 4, 13),
+    ("add-int/2addr", 2, 2),
+    ("sub-int/2addr", 2, 2),
+    ("mul-int/2addr", 2, 2),
+    ("div-int/2addr", 2, 2),
+    ("rem-int/2addr", 2, 2),
+    ("and-int/2addr", 2, 2),
+    ("or-int/2addr", 2, 2),
+    ("xor-int/2addr", 2, 2),
+    ("shl-int/2addr", 2, 2),
+    ("shr-int/2addr", 2, 2),
+    ("ushr-int/2addr", 2, 2),
+    ("add-long/2addr", 2, 2),
+    ("sub-long/2addr", 2, 2),
+    ("mul-long/2addr", 2, 2),
+    ("div-long/2addr", 2, 2),
+    ("rem-long/2addr", 2, 2),
+    ("and-long/2addr", 2, 2),
+    ("or-long/2addr", 2, 2),
+    ("xor-long/2addr", 2, 2),
+    ("shl-long/2addr", 2, 2),
+    ("shr-long/2addr", 2, 2),
+    ("ushr-long/2addr", 2, 2),
+    ("add-float/2addr", 2, 2),
+    ("sub-float/2addr", 2, 2),
+    ("mul-float/2addr", 2, 2),
+    ("div-float/2addr", 2, 2),
+    ("rem-float/2addr", 2, 2),
+    ("add-double/2addr", 2, 2),
+    ("sub-double/2addr", 2, 2),
+    ("mul-double/2addr", 2, 2),
+    ("div-double/2addr", 2, 2),
+    ("rem-double/2addr", 2, 2),
+    ("add-int/lit16", 4, 16),
+    ("rsub-int", 4, 16),
+    ("mul-int/lit16", 4, 16),
+    ("div-int/lit16", 4, 16),
+    ("rem-int/lit16", 4, 16),
+    ("and-int/lit16", 4, 16),
+    ("or-int/lit16", 4, 16),
+    ("xor-int/lit16", 4, 16),
+    ("add-int/lit8", 4, 14),
+    ("rsub-int/lit8", 4, 14),
+    ("mul-int/lit8", 4, 14),
+    ("div-int/lit8", 4, 14),
+    ("rem-int/lit8", 4, 14),
+    ("and-int/lit8", 4, 14),
+    ("or-int/lit8", 4, 14),
+    ("xor-int/lit8", 4, 14),
+    ("shl-int/lit8", 4, 14),
+    ("shr-int/lit8", 4, 14),
+    ("ushr-int/lit8", 4, 14),
+    ("+iget-volatile", 4, 17),
+    ("+iput-volatile", 4, 17),
+    ("+sget-volatile", 4, 17),
+    ("+sput-volatile", 4, 17),
+    ("+iget-object-volatile", 4, 17),
+    ("+iget-wide-volatile", 4, 17),
+    ("+iput-wide-volatile", 4, 17),
+    ("+sget-wide-volatile", 4, 17),
+    ("+sput-wide-volatile", 4, 17),
+    ("^breakpoint", 4, 17),
+    ("^throw-verification-error", 4, 6),
+    ("+execute-inline", 6, 30),
+    ("+execute-inline/range", 6, 31),
+    ("+invoke-object-init-range", 6, 24),
+    ("return-void-barrier", 2, 1),
+    ("+iget-quick", 4, 18),
+    ("+iget-wide-quick", 4, 18),
+    ("+iget-object-quick", 4, 18),
+    ("+iput-quick", 4, 18),
+    ("+iput-wide-quick", 4, 18),
+    ("+iput-object-quick", 4, 18),
+    ("+invoke-virtual-quick", 6, 25),
+    ("+invoke-virtual-quick/range", 6, 28),
+    ("invoke-polymorphic", 8, 33),
+    ("invoke-polymorphic/range", 8, 34),
+    ("invoke-custom", 6, 24),
+    ("invoke-custom/range", 6, 27),
+    ("+sput-object-volatile", 4, 12),
+    ("invalid", 2, 1),
+];
+const STM8_TABLE: [(&str, u16, u16, u8); 256] = [
+    ("neg", 24, 0, 2),
+    ("rrwa", 7, 0, 1),
+    ("rlwa", 7, 0, 1),
+    ("cpl", 24, 0, 2),
+    ("srl", 24, 0, 2),
+    ("void", 0, 0, 0),
+    ("rrc", 24, 0, 2),
+    ("sra", 24, 0, 2),
+    ("sll", 24, 0, 2),
+    ("rlc", 24, 0, 2),
+    ("dec", 24, 0, 2),
+    ("void", 0, 0, 0),
+    ("inc", 24, 0, 2),
+    ("tnz", 24, 0, 2),
+    ("swap", 24, 0, 2),
+    ("clr", 24, 0, 2),
+    ("sub", 1, 24, 2),
+    ("cp", 1, 24, 2),
+    ("sbc", 1, 24, 2),
+    ("cpw", 7, 24, 2),
+    ("and", 1, 24, 2),
+    ("bcp", 1, 24, 2),
+    ("ldw", 8, 24, 2),
+    ("ldw", 24, 8, 2),
+    ("xor", 1, 24, 2),
+    ("adc", 1, 24, 2),
+    ("or", 1, 24, 2),
+    ("add", 1, 24, 2),
+    ("addw", 7, 13, 3),
+    ("subw", 7, 13, 3),
+    ("ldw", 7, 24, 2),
+    ("ldw", 24, 7, 2),
+    ("jra", 32788, 0, 2),
+    ("jrf", 32788, 0, 2),
+    ("jrugt", 32788, 0, 2),
+    ("jrule", 32788, 0, 2),
+    ("jrnc", 32788, 0, 2),
+    ("jrc", 32788, 0, 2),
+    ("jrne", 32788, 0, 2),
+    ("jreq", 32788, 0, 2),
+    ("jrnv", 32788, 0, 2),
+    ("jrv", 32788, 0, 2),
+    ("jrpl", 32788, 0, 2),
+    ("jrmi", 32788, 0, 2),
+    ("jrsgt", 32788, 0, 2),
+    ("jrsle", 32788, 0, 2),
+    ("jrsge", 32788, 0, 2),
+    ("jrslt", 32788, 0, 2),
+    ("neg", 14, 0, 2),
+    ("exg", 1, 16, 3),
+    ("pop", 16, 0, 3),
+    ("cpl", 14, 0, 2),
+    ("srl", 14, 0, 2),
+    ("mov", 17, 12, 4),
+    ("rrc", 14, 0, 2),
+    ("sra", 14, 0, 2),
+    ("sll", 14, 0, 2),
+    ("rlc", 14, 0, 2),
+    ("dec", 14, 0, 2),
+    ("push", 16, 0, 3),
+    ("inc", 14, 0, 2),
+    ("tnz", 14, 0, 2),
+    ("swap", 14, 0, 2),
+    ("clr", 14, 0, 2),
+    ("neg", 1, 0, 1),
+    ("exg", 1, 2, 1),
+    ("mul", 7, 1, 1),
+    ("cpl", 1, 0, 1),
+    ("srl", 1, 0, 1),
+    ("mov", 15, 14, 3),
+    ("rrc", 1, 0, 1),
+    ("sra", 1, 0, 1),
+    ("sll", 1, 0, 1),
+    ("rlc", 1, 0, 1),
+    ("dec", 1, 0, 1),
+    ("push", 12, 0, 2),
+    ("inc", 1, 0, 1),
+    ("tnz", 1, 0, 1),
+    ("swap", 1, 0, 1),
+    ("clr", 1, 0, 1),
+    ("negw", 7, 0, 1),
+    ("exgw", 7, 8, 1),
+    ("sub", 9, 12, 2),
+    ("cplw", 7, 0, 1),
+    ("srlw", 7, 0, 1),
+    ("mov", 18, 16, 5),
+    ("rrcw", 7, 0, 1),
+    ("sraw", 7, 0, 1),
+    ("sllw", 7, 0, 1),
+    ("rlcw", 7, 0, 1),
+    ("decw", 7, 0, 1),
+    ("add", 9, 12, 2),
+    ("incw", 7, 0, 1),
+    ("tnzw", 7, 0, 1),
+    ("swapw", 7, 0, 1),
+    ("clrw", 7, 0, 1),
+    ("neg", 22, 0, 2),
+    ("exg", 1, 3, 1),
+    ("div", 7, 1, 1),
+    ("cpl", 22, 0, 2),
+    ("srl", 22, 0, 2),
+    ("divw", 7, 8, 1),
+    ("rrc", 22, 0, 2),
+    ("sra", 22, 0, 2),
+    ("sll", 22, 0, 2),
+    ("rlc", 22, 0, 2),
+    ("dec", 22, 0, 2),
+    ("ld", 24, 1, 2),
+    ("inc", 22, 0, 2),
+    ("tnz", 22, 0, 2),
+    ("swap", 22, 0, 2),
+    ("clr", 22, 0, 2),
+    ("neg", 10, 0, 1),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 10, 0, 1),
+    ("srl", 10, 0, 1),
+    ("void", 0, 0, 0),
+    ("rrc", 10, 0, 1),
+    ("sra", 10, 0, 1),
+    ("sll", 10, 0, 1),
+    ("rlc", 10, 0, 1),
+    ("dec", 10, 0, 1),
+    ("ld", 1, 24, 2),
+    ("inc", 10, 0, 1),
+    ("tnz", 10, 0, 1),
+    ("swap", 10, 0, 1),
+    ("clr", 10, 0, 1),
+    ("iret", 0, 0, 1),
+    ("ret", 0, 0, 1),
+    ("int", 19, 0, 4),
+    ("trap", 0, 0, 1),
+    ("pop", 1, 0, 1),
+    ("popw", 7, 0, 1),
+    ("pop", 6, 0, 1),
+    ("retf", 0, 0, 1),
+    ("push", 1, 0, 1),
+    ("pushw", 7, 0, 1),
+    ("push", 6, 0, 1),
+    ("break", 0, 0, 1),
+    ("ccf", 0, 0, 1),
+    ("callf", 32787, 0, 4),
+    ("halt", 0, 0, 1),
+    ("wfi", 0, 0, 1),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 7, 8, 1),
+    ("ldw", 9, 7, 1),
+    ("ld", 4, 1, 1),
+    ("ldw", 7, 9, 1),
+    ("ld", 2, 1, 1),
+    ("rcf", 0, 0, 1),
+    ("scf", 0, 0, 1),
+    ("rim", 0, 0, 1),
+    ("sim", 0, 0, 1),
+    ("rvf", 0, 0, 1),
+    ("nop", 0, 0, 1),
+    ("ld", 1, 4, 1),
+    ("ld", 1, 2, 1),
+    ("sub", 1, 12, 2),
+    ("cp", 1, 12, 2),
+    ("sbc", 1, 12, 2),
+    ("cpw", 7, 13, 3),
+    ("and", 1, 12, 2),
+    ("bcp", 1, 12, 2),
+    ("ld", 1, 12, 2),
+    ("ldf", 27, 1, 4),
+    ("xor", 1, 12, 2),
+    ("adc", 1, 12, 2),
+    ("or", 1, 12, 2),
+    ("add", 1, 12, 2),
+    ("jpf", 19, 0, 4),
+    ("callr", 32788, 0, 2),
+    ("ldw", 7, 13, 3),
+    ("ldf", 1, 27, 4),
+    ("sub", 1, 14, 2),
+    ("cp", 1, 14, 2),
+    ("sbc", 1, 14, 2),
+    ("cpw", 7, 14, 2),
+    ("and", 1, 14, 2),
+    ("bcp", 1, 14, 2),
+    ("ld", 1, 14, 2),
+    ("ld", 14, 1, 2),
+    ("xor", 1, 14, 2),
+    ("adc", 1, 14, 2),
+    ("or", 1, 14, 2),
+    ("add", 1, 14, 2),
+    ("ldf", 1, 19, 4),
+    ("ldf", 19, 1, 4),
+    ("ldw", 7, 14, 2),
+    ("ldw", 14, 7, 2),
+    ("sub", 1, 16, 3),
+    ("cp", 1, 16, 3),
+    ("sbc", 1, 16, 3),
+    ("cpw", 7, 16, 3),
+    ("and", 1, 16, 3),
+    ("bcp", 1, 16, 3),
+    ("ld", 1, 16, 3),
+    ("ld", 16, 1, 3),
+    ("xor", 1, 16, 3),
+    ("adc", 1, 16, 3),
+    ("or", 1, 16, 3),
+    ("add", 1, 16, 3),
+    ("jp", 32784, 0, 3),
+    ("call", 32784, 0, 3),
+    ("ldw", 7, 16, 3),
+    ("ldw", 16, 7, 3),
+    ("sub", 1, 25, 3),
+    ("cp", 1, 25, 3),
+    ("sbc", 1, 25, 3),
+    ("cpw", 8, 25, 3),
+    ("and", 1, 25, 3),
+    ("bcp", 1, 25, 3),
+    ("ld", 1, 25, 3),
+    ("ld", 25, 1, 3),
+    ("xor", 1, 25, 3),
+    ("adc", 1, 25, 3),
+    ("or", 1, 25, 3),
+    ("add", 1, 25, 3),
+    ("jp", 25, 0, 3),
+    ("call", 32793, 0, 3),
+    ("ldw", 7, 25, 3),
+    ("ldw", 25, 8, 3),
+    ("sub", 1, 22, 2),
+    ("cp", 1, 22, 2),
+    ("sbc", 1, 22, 2),
+    ("cpw", 8, 22, 2),
+    ("and", 1, 22, 2),
+    ("bcp", 1, 22, 2),
+    ("ld", 1, 22, 2),
+    ("ld", 22, 1, 2),
+    ("xor", 1, 22, 2),
+    ("adc", 1, 22, 2),
+    ("or", 1, 22, 2),
+    ("add", 1, 22, 2),
+    ("jp", 22, 0, 2),
+    ("call", 32790, 0, 2),
+    ("ldw", 7, 22, 2),
+    ("ldw", 22, 8, 2),
+    ("sub", 1, 10, 1),
+    ("cp", 1, 10, 1),
+    ("sbc", 1, 10, 1),
+    ("cpw", 8, 10, 1),
+    ("and", 1, 10, 1),
+    ("bcp", 1, 10, 1),
+    ("ld", 1, 10, 1),
+    ("ld", 10, 1, 1),
+    ("xor", 1, 10, 1),
+    ("adc", 1, 10, 1),
+    ("or", 1, 10, 1),
+    ("add", 1, 10, 1),
+    ("jp", 10, 0, 1),
+    ("call", 32778, 0, 1),
+    ("ldw", 7, 10, 1),
+    ("ldw", 10, 8, 1),
+];
+const STM8_TABLE_72: [(&str, u16, u16, u8); 256] = [
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("btjt", 35, 21, 5),
+    ("btjf", 35, 21, 5),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("bset", 35, 0, 4),
+    ("bres", 35, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("neg", 30, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 30, 0, 4),
+    ("srl", 30, 0, 4),
+    ("void", 0, 0, 0),
+    ("rrc", 30, 0, 4),
+    ("sra", 30, 0, 4),
+    ("sll", 30, 0, 4),
+    ("rlc", 30, 0, 4),
+    ("dec", 30, 0, 4),
+    ("void", 0, 0, 0),
+    ("inc", 30, 0, 4),
+    ("tnz", 30, 0, 4),
+    ("swap", 30, 0, 4),
+    ("clr", 30, 0, 4),
+    ("neg", 25, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 25, 0, 4),
+    ("srl", 25, 0, 4),
+    ("void", 0, 0, 0),
+    ("rrc", 25, 0, 4),
+    ("sra", 25, 0, 4),
+    ("sll", 25, 0, 4),
+    ("rlc", 25, 0, 4),
+    ("dec", 25, 0, 4),
+    ("void", 0, 0, 0),
+    ("inc", 25, 0, 4),
+    ("tnz", 25, 0, 4),
+    ("swap", 25, 0, 4),
+    ("clr", 25, 0, 4),
+    ("neg", 16, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 16, 0, 4),
+    ("srl", 16, 0, 4),
+    ("void", 0, 0, 0),
+    ("rrc", 16, 0, 4),
+    ("sra", 16, 0, 4),
+    ("sll", 16, 0, 4),
+    ("rlc", 16, 0, 4),
+    ("dec", 16, 0, 4),
+    ("void", 0, 0, 0),
+    ("inc", 16, 0, 4),
+    ("tnz", 16, 0, 4),
+    ("swap", 16, 0, 4),
+    ("clr", 16, 0, 4),
+    ("neg", 33, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 33, 0, 4),
+    ("srl", 33, 0, 4),
+    ("void", 0, 0, 0),
+    ("rrc", 33, 0, 4),
+    ("sra", 33, 0, 4),
+    ("sll", 33, 0, 4),
+    ("rlc", 33, 0, 4),
+    ("dec", 33, 0, 4),
+    ("void", 0, 0, 0),
+    ("inc", 33, 0, 4),
+    ("tnz", 33, 0, 4),
+    ("swap", 33, 0, 4),
+    ("clr", 33, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("wfe", 0, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("subw", 8, 13, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("addw", 8, 13, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("subw", 7, 16, 4),
+    ("void", 0, 0, 0),
+    ("subw", 8, 16, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("addw", 8, 16, 4),
+    ("void", 0, 0, 0),
+    ("addw", 7, 16, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("sub", 1, 30, 4),
+    ("cp", 1, 30, 4),
+    ("sbc", 1, 30, 4),
+    ("cpw", 7, 30, 4),
+    ("and", 1, 30, 4),
+    ("bcp", 1, 30, 4),
+    ("ld", 1, 30, 4),
+    ("ld", 30, 1, 4),
+    ("xor", 1, 30, 4),
+    ("adc", 1, 30, 4),
+    ("or", 1, 30, 4),
+    ("add", 1, 30, 4),
+    ("jp", 32798, 0, 4),
+    ("call", 32798, 0, 4),
+    ("ldw", 7, 30, 4),
+    ("ldw", 30, 7, 4),
+    ("sub", 1, 33, 4),
+    ("cp", 1, 33, 4),
+    ("sbc", 1, 33, 4),
+    ("cpw", 8, 33, 4),
+    ("and", 1, 33, 4),
+    ("bcp", 1, 33, 4),
+    ("ld", 1, 33, 4),
+    ("ld", 33, 1, 4),
+    ("xor", 1, 33, 4),
+    ("adc", 1, 33, 4),
+    ("or", 1, 33, 4),
+    ("add", 1, 33, 4),
+    ("jp", 32801, 0, 4),
+    ("call", 32801, 0, 4),
+    ("ldw", 7, 33, 4),
+    ("ldw", 33, 8, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("subw", 7, 24, 3),
+    ("subw", 8, 24, 3),
+    ("addw", 8, 24, 3),
+    ("addw", 7, 24, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("subw", 7, 24, 3),
+    ("void", 0, 0, 0),
+    ("subw", 8, 24, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("addw", 8, 24, 3),
+    ("void", 0, 0, 0),
+    ("addw", 7, 24, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+];
+const STM8_TABLE_90: [(&str, u16, u16, u8); 256] = [
+    ("void", 0, 0, 0),
+    ("rrwa", 8, 0, 2),
+    ("rlwa", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("bcpl", 35, 0, 4),
+    ("bccm", 35, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("jrnh", 20, 0, 3),
+    ("jrh", 20, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("jrnm", 20, 0, 3),
+    ("jrm", 20, 0, 3),
+    ("jril", 20, 0, 3),
+    ("jrih", 20, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("neg", 26, 0, 4),
+    ("void", 0, 0, 0),
+    ("mul", 8, 1, 2),
+    ("cpl", 26, 0, 4),
+    ("srl", 26, 0, 4),
+    ("void", 0, 0, 0),
+    ("rrc", 26, 0, 4),
+    ("sra", 26, 0, 4),
+    ("sll", 26, 0, 4),
+    ("rlc", 26, 0, 4),
+    ("dec", 26, 0, 4),
+    ("void", 0, 0, 0),
+    ("inc", 26, 0, 4),
+    ("tnz", 26, 0, 4),
+    ("swap", 26, 0, 4),
+    ("clr", 26, 0, 4),
+    ("negw", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cplw", 8, 0, 2),
+    ("srlw", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("rrcw", 8, 0, 2),
+    ("sraw", 8, 0, 2),
+    ("sllw", 8, 0, 2),
+    ("rlcw", 8, 0, 2),
+    ("decw", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("incw", 8, 0, 2),
+    ("tnzw", 8, 0, 2),
+    ("swapw", 8, 0, 2),
+    ("clrw", 8, 0, 2),
+    ("neg", 23, 0, 3),
+    ("void", 0, 0, 0),
+    ("div", 8, 1, 2),
+    ("cpl", 23, 0, 3),
+    ("srl", 23, 0, 3),
+    ("void", 0, 0, 0),
+    ("rrc", 23, 0, 3),
+    ("sra", 23, 0, 3),
+    ("sll", 23, 0, 3),
+    ("rlc", 23, 0, 3),
+    ("dec", 23, 0, 3),
+    ("void", 0, 0, 0),
+    ("inc", 23, 0, 3),
+    ("tnz", 23, 0, 3),
+    ("swap", 23, 0, 3),
+    ("clr", 23, 0, 3),
+    ("neg", 11, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 11, 0, 2),
+    ("srl", 11, 0, 2),
+    ("void", 0, 0, 0),
+    ("rrc", 11, 0, 2),
+    ("sra", 11, 0, 2),
+    ("sll", 11, 0, 2),
+    ("rlc", 11, 0, 2),
+    ("dec", 11, 0, 2),
+    ("void", 0, 0, 0),
+    ("inc", 11, 0, 2),
+    ("tnz", 11, 0, 2),
+    ("swap", 11, 0, 2),
+    ("clr", 11, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("popw", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("pushw", 8, 0, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 8, 7, 2),
+    ("ldw", 9, 8, 2),
+    ("ld", 5, 1, 2),
+    ("ldw", 8, 9, 2),
+    ("ld", 3, 1, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ld", 1, 5, 2),
+    ("ld", 1, 3, 2),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpw", 8, 13, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 28, 1, 5),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 8, 13, 4),
+    ("ldf", 1, 28, 5),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpw", 8, 14, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 8, 14, 3),
+    ("ldw", 14, 8, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpw", 8, 16, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 8, 16, 4),
+    ("ldw", 16, 8, 4),
+    ("sub", 1, 26, 4),
+    ("cp", 1, 26, 4),
+    ("sbc", 1, 26, 4),
+    ("cpw", 7, 26, 4),
+    ("and", 1, 26, 4),
+    ("bcp", 1, 26, 4),
+    ("ld", 1, 26, 4),
+    ("ld", 26, 1, 4),
+    ("xor", 1, 26, 4),
+    ("adc", 1, 26, 4),
+    ("or", 1, 26, 4),
+    ("add", 1, 26, 4),
+    ("jp", 32794, 0, 4),
+    ("call", 32794, 0, 4),
+    ("ldw", 8, 26, 4),
+    ("ldw", 26, 7, 4),
+    ("sub", 1, 23, 3),
+    ("cp", 1, 23, 3),
+    ("sbc", 1, 23, 3),
+    ("cpw", 7, 23, 3),
+    ("and", 1, 23, 3),
+    ("bcp", 1, 23, 3),
+    ("ld", 1, 23, 3),
+    ("ld", 23, 1, 3),
+    ("xor", 1, 23, 3),
+    ("adc", 1, 23, 3),
+    ("or", 1, 23, 3),
+    ("add", 1, 23, 3),
+    ("jp", 32791, 0, 3),
+    ("call", 32791, 0, 3),
+    ("ldw", 8, 23, 3),
+    ("ldw", 23, 7, 3),
+    ("sub", 1, 11, 2),
+    ("cp", 1, 11, 2),
+    ("sbc", 1, 11, 2),
+    ("cpw", 7, 11, 2),
+    ("and", 1, 11, 2),
+    ("bcp", 1, 11, 2),
+    ("ld", 1, 11, 2),
+    ("ld", 11, 1, 2),
+    ("xor", 1, 11, 2),
+    ("adc", 1, 11, 2),
+    ("or", 1, 11, 2),
+    ("add", 1, 11, 2),
+    ("jp", 11, 0, 2),
+    ("call", 32779, 0, 2),
+    ("ldw", 8, 11, 2),
+    ("ldw", 11, 7, 2),
+];
+const STM8_TABLE_91: [(&str, u16, u16, u8); 128] = [
+    ("neg", 32, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 32, 0, 3),
+    ("srl", 32, 0, 3),
+    ("void", 0, 0, 0),
+    ("rrc", 32, 0, 3),
+    ("sra", 32, 0, 3),
+    ("sll", 32, 0, 3),
+    ("rlc", 32, 0, 3),
+    ("dec", 32, 0, 3),
+    ("void", 0, 0, 0),
+    ("inc", 32, 0, 3),
+    ("tnz", 32, 0, 3),
+    ("swap", 32, 0, 3),
+    ("clr", 32, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 34, 1, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 1, 34, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpw", 8, 29, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldw", 8, 29, 3),
+    ("ldw", 29, 8, 3),
+    ("sub", 1, 32, 3),
+    ("cp", 1, 32, 3),
+    ("sbc", 1, 32, 3),
+    ("cpw", 7, 32, 3),
+    ("and", 1, 32, 3),
+    ("bcp", 1, 32, 3),
+    ("ld", 1, 32, 3),
+    ("ld", 32, 1, 3),
+    ("xor", 1, 32, 3),
+    ("adc", 1, 32, 3),
+    ("or", 1, 32, 3),
+    ("add", 1, 32, 3),
+    ("jp", 32800, 0, 3),
+    ("call", 32, 0, 3),
+    ("ldw", 8, 32, 3),
+    ("ldw", 32, 7, 3),
+];
+const STM8_TABLE_92: [(&str, u16, u16, u8); 176] = [
+    ("neg", 29, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 29, 0, 3),
+    ("srl", 29, 0, 3),
+    ("void", 0, 0, 0),
+    ("rrc", 29, 0, 3),
+    ("sra", 29, 0, 3),
+    ("sll", 29, 0, 3),
+    ("rlc", 29, 0, 3),
+    ("dec", 29, 0, 3),
+    ("void", 0, 0, 0),
+    ("inc", 29, 0, 3),
+    ("tnz", 29, 0, 3),
+    ("swap", 29, 0, 3),
+    ("clr", 29, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("neg", 31, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("cpl", 31, 0, 3),
+    ("srl", 31, 0, 3),
+    ("void", 0, 0, 0),
+    ("rrc", 31, 0, 3),
+    ("sra", 31, 0, 3),
+    ("sll", 31, 0, 3),
+    ("rlc", 31, 0, 3),
+    ("dec", 31, 0, 3),
+    ("void", 0, 0, 0),
+    ("inc", 31, 0, 3),
+    ("tnz", 31, 0, 3),
+    ("swap", 31, 0, 3),
+    ("clr", 31, 0, 3),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("callf", 32798, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 33, 1, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("jpf", 32798, 0, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 1, 33, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("ldf", 1, 30, 4),
+    ("ldf", 30, 1, 4),
+    ("void", 0, 0, 0),
+    ("void", 0, 0, 0),
+    ("sub", 1, 29, 3),
+    ("cp", 1, 29, 3),
+    ("sbc", 1, 29, 3),
+    ("cpw", 7, 29, 3),
+    ("and", 1, 29, 3),
+    ("bcp", 1, 29, 3),
+    ("ld", 1, 29, 3),
+    ("ld", 29, 1, 3),
+    ("xor", 1, 29, 3),
+    ("adc", 1, 29, 3),
+    ("or", 1, 29, 3),
+    ("add", 1, 29, 3),
+    ("jp", 29, 0, 3),
+    ("call", 32797, 0, 3),
+    ("ldw", 7, 29, 3),
+    ("ldw", 29, 7, 3),
+    ("sub", 1, 31, 3),
+    ("cp", 1, 31, 3),
+    ("sbc", 1, 31, 3),
+    ("cpw", 8, 31, 3),
+    ("and", 1, 31, 3),
+    ("bcp", 1, 31, 3),
+    ("ld", 1, 31, 3),
+    ("ld", 31, 1, 3),
+    ("xor", 1, 31, 3),
+    ("adc", 1, 31, 3),
+    ("or", 1, 31, 3),
+    ("add", 1, 31, 3),
+    ("jp", 31, 0, 3),
+    ("call", 32799, 0, 3),
+    ("ldw", 7, 31, 3),
+    ("ldw", 31, 8, 3),
+];
+
+fn decode_dalvik(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let op = bytes[0];
+    let (name, len, fmt) = DALVIK_OPS[op as usize];
+    let len = len as usize;
+    if len > bytes.len() {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    // Payload pseudo-ops (00 01/02/03): a complete payload header
+    // makes the reference set op size 0 (len is zeroed before the
+    // size computation), so rasm2 prints a one-byte invalid; a
+    // truncated header leaves the two-byte invalid.
+    if op == 0 && matches!(bytes[1], 1..=3) {
+        let complete = if bytes[1] == 2 {
+            bytes.len() > 3
+        } else {
+            bytes.len() > 7
+        };
+        return Ok(invalid_insn(base, bytes, if complete { 1 } else { 2 }));
+    }
+    let b = |i: usize| bytes[i];
+    let le16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let le32 = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let addr = |off: i64| format!("0x{:08x}", base.wrapping_add(off as u64));
+    let hashx = |v: i32| {
+        if v == 0 {
+            "0".to_string()
+        } else {
+            format!("0x{:x}", v as u32)
+        }
+    };
+    let regs = |count: u8, max: u8, first: &[u8]| -> String {
+        // {vC, vD, vE, vF, vG} nibble list shared by the invoke forms.
+        let all = [
+            first[0] & 0x0f,
+            first[0] >> 4,
+            first[1] & 0x0f,
+            first[1] >> 4,
+            b(1) & 0x0f,
+        ];
+        match count {
+            1..=5 if count <= max => format!(
+                "{{{}}}",
+                all[..count as usize]
+                    .iter()
+                    .map(|r| format!("v{r}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => "{}".to_string(),
+        }
+    };
+    let text = match fmt {
+        1 => name.to_string(),
+        2 => format!("{name} v{}, v{}", b(1) & 0x0f, b(1) >> 4),
+        3 => format!("{name} v{}, {}", b(1) & 0x0f, (b(1) as i8) >> 4),
+        4 => format!("{name} v{}", b(1)),
+        5 => format!("{name} {}", addr((b(1) as i8 as i64) * 2)),
+        6 => format!("{name} v{}, thing+{}", b(1), le16(2)),
+        7 => format!("{name} {}", addr((le16(2) as i16 as i64) * 2)),
+        8 => format!("{name} v{}, v{}", b(1), le16(2)),
+        9 => format!("{name} v{}, {}", b(1), addr((le16(2) as i16 as i64) * 2)),
+        10 => {
+            let v = le16(2);
+            if v == 0 {
+                format!("{name} v{}, 0000", b(1))
+            } else {
+                format!("{name} v{}, 0x{v:02x}", b(1))
+            }
+        }
+        11 => {
+            let v = (b(2) as u32) << 16 | (b(3) as u32) << 24;
+            if op == 0x19 {
+                format!("{name} v{}:v{}, 0x{v:08x}", b(1), b(1) as u16 + 1)
+            } else {
+                format!("{name} v{}, 0x{v:08x}", b(1))
+            }
+        }
+        12 => {
+            let kind = match op {
+                0x1a => "string",
+                0x1c | 0x1f | 0x22 => "class",
+                _ => "field",
+            };
+            format!("{name} v{}, {kind}+{}", b(1), le16(2))
+        }
+        13 => format!("{name} v{}, v{}, v{}", b(1), b(2), b(3)),
+        14 => format!("{name} v{}, v{}, {}", b(1), b(2), hashx(b(3) as i8 as i32)),
+        15 => format!(
+            "{name} v{}, v{}, {}",
+            b(1) & 0x0f,
+            b(1) >> 4,
+            addr((le16(2) as i16 as i64) * 2)
+        ),
+        16 => format!(
+            "{name} v{}, v{}, {}",
+            b(1) & 0x0f,
+            b(1) >> 4,
+            hashx(le16(2) as i16 as i32)
+        ),
+        17 => {
+            let kind = if matches!(op, 0x20 | 0x23) {
+                "class"
+            } else {
+                "field"
+            };
+            format!(
+                "{name} v{}, v{}, {kind}+{}",
+                b(1) & 0x0f,
+                b(1) >> 4,
+                le16(2)
+            )
+        }
+        18 => format!(
+            "{name} v{}, v{}, [obj+{:04x}]",
+            b(1) & 0x0f,
+            b(1) >> 4,
+            le16(2)
+        ),
+        19 => format!("{name} v{}, v{}", le16(2), le16(4)),
+        20 => format!("{name} {}", addr((le32(2) as i32).wrapping_mul(2) as i64)),
+        21 => format!(
+            "{name} v{}, {}",
+            b(1),
+            addr(((le32(2) as i32).wrapping_mul(2).wrapping_add(8)) as i64)
+        ),
+        22 => {
+            if op == 0x17 {
+                format!("{name} v{}:v{}, 0x{:08x}", b(1), b(1) as u16 + 1, le32(2))
+            } else {
+                format!("{name} v{}, 0x{:08x}", b(1), le32(2))
+            }
+        }
+        23 => format!("{name} v{}, string+{}", b(1), le32(2) as i32),
+        24 => {
+            let kind = match op {
+                0x24 => "class",
+                0xfc => "call_site",
+                _ => "method",
+            };
+            format!(
+                "{name} {}, {kind}+{}",
+                regs(b(1) >> 4, 5, &bytes[4..6]),
+                le16(2)
+            )
+        }
+        25 => format!(
+            "{name} {}, [{:04x}]",
+            regs(b(1) >> 4, 4, &bytes[4..6]),
+            le16(2)
+        ),
+        27 => {
+            let kind = match op {
+                0x25 => "class",
+                0xfd => "call_site",
+                _ => "method",
+            };
+            format!(
+                "{name} {{v{}..v{}}}, {kind}+{}",
+                le16(4),
+                le16(4) as i32 + b(1) as i32 - 1,
+                le16(2)
+            )
+        }
+        28 | 31 => format!(
+            "{name} {{v{}..v{}}}, [{:04x}]",
+            le16(4),
+            le16(4) as i32 + b(1) as i32 - 1,
+            le16(2)
+        ),
+        30 => format!(
+            "{name} {}, [{:04x}]",
+            regs(b(1) & 0x0f, 4, &bytes[4..6]),
+            le16(2)
+        ),
+        32 => {
+            let v = u64::from_le_bytes([b(2), b(3), b(4), b(5), b(6), b(7), b(8), b(9)]);
+            format!("{name} v{}:v{}, 0x{v:x}", b(1), b(1) as u16 + 1)
+        }
+        33 => {
+            let count = b(1) >> 4;
+            let list = if (1..=5).contains(&count) {
+                regs(count, 5, &bytes[4..6])
+            } else {
+                format!("{}", b(4) & 0x0f)
+            };
+            format!("{name} {list}, method+{}, proto+{}", le16(2), le16(6))
+        }
+        34 => format!(
+            "{name} {{v{}..v{}}}, method+{}, proto+{}",
+            le16(4),
+            le16(4) as i32 + b(1) as i32 - 1,
+            le16(2),
+            le16(6)
+        ),
+        // fmt00 and the unused opt formats print invalid, size 2.
+        _ => return Ok(invalid_insn(base, bytes, 2)),
+    };
+    Ok(split_insn(base, bytes, len, text))
+}
+
+fn decode_stm8(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    // The reference reads operand bytes past the end of a truncated
+    // instruction from a zero-padded buffer.
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let (ins, oc): ((&str, u16, u16, u8), [u8; 6]) = match bytes[0] {
+        0x72 => (
+            STM8_TABLE_72[b(1) as usize],
+            [0x72, b(1), b(2), b(3), b(4), b(5)],
+        ),
+        0x90 => (
+            STM8_TABLE_90[b(1) as usize],
+            [0x90, b(1), b(2), b(3), b(4), b(5)],
+        ),
+        0x91 if (0x60..=0xdf).contains(&b(1)) => (
+            STM8_TABLE_91[(b(1) - 0x60) as usize],
+            [0x91, b(1), b(2), b(3), b(4), b(5)],
+        ),
+        0x92 if (0x30..=0xdf).contains(&b(1)) => (
+            STM8_TABLE_92[(b(1) - 0x30) as usize],
+            [0x92, b(1), b(2), b(3), b(4), b(5)],
+        ),
+        0x91 | 0x92 => return Ok(invalid_insn(base, bytes, 1)),
+        op => (STM8_TABLE[op as usize], [0, op, b(1), b(2), b(3), b(4)]),
+    };
+    let (name, des, src, size) = ins;
+    if size == 0 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    let noderef = des & 0x8000 != 0;
+    let operand = |code: u16, first: bool| -> String {
+        let sep = if first { " " } else { ", " };
+        let mem = |s: String, plain: bool| {
+            if plain {
+                format!("{sep}{s}")
+            } else {
+                format!("{sep}[{s}]")
+            }
+        };
+        let rel = |at: usize| {
+            format!(
+                "0x{:08x}",
+                (base as u32)
+                    .wrapping_add(size as u32)
+                    .wrapping_add(oc[at] as i8 as i32 as u32)
+            )
+        };
+        match code & 0xff {
+            0 => String::new(),
+            1 => format!("{sep}a"),
+            2 => format!("{sep}xl"),
+            3 => format!("{sep}yl"),
+            4 => format!("{sep}xh"),
+            5 => format!("{sep}yh"),
+            6 => format!("{sep}cc"),
+            7 => format!("{sep}x"),
+            8 => format!("{sep}y"),
+            9 => format!("{sep}sp"),
+            10 => format!("{sep}[x]"),
+            11 => format!("{sep}[y]"),
+            12 => format!("{sep}0x{:02x}", oc[2]),
+            13 => format!("{sep}0x{:02x}{:02x}", oc[2], oc[3]),
+            14 => mem(format!("0x{:02x}", oc[2]), first && noderef),
+            15 => mem(format!("0x{:02x}", oc[3]), first && noderef),
+            16 => mem(format!("0x{:02x}{:02x}", oc[2], oc[3]), first && noderef),
+            17 => mem(format!("0x{:02x}{:02x}", oc[3], oc[4]), first && noderef),
+            18 => mem(format!("0x{:02x}{:02x}", oc[4], oc[5]), first && noderef),
+            19 => format!("{sep}[0x{:02x}{:02x}{:02x}]", oc[2], oc[3], oc[4]),
+            20 => mem(rel(2), !first || noderef),
+            21 => mem(rel(4), !first),
+            22 => format!("{sep}[x + 0x{:02x}]", oc[2]),
+            23 => format!("{sep}[y + 0x{:02x}]", oc[2]),
+            24 => format!("{sep}[sp + 0x{:02x}]", oc[2]),
+            25 => format!("{sep}[x + 0x{:02x}{:02x}]", oc[2], oc[3]),
+            26 => format!("{sep}[y + 0x{:02x}{:02x}]", oc[2], oc[3]),
+            27 => format!("{sep}[x + 0x{:02x}{:02x}{:02x}]", oc[2], oc[3], oc[4]),
+            28 => format!("{sep}[y + 0x{:02x}{:02x}{:02x}]", oc[2], oc[3], oc[4]),
+            29 => mem(format!("0x{:02x}", oc[2]), first && noderef),
+            30 => mem(format!("0x{:02x}{:02x}", oc[2], oc[3]), !first && noderef),
+            31 => format!("{sep}[(0x{:02x}) + x]", oc[2]),
+            32 => format!("{sep}[(0x{:02x}) + y]", oc[2]),
+            33 => format!("{sep}[(0x{:02x}{:02x}) + x]", oc[2], oc[3]),
+            34 => format!("{sep}[(0x{:02x}{:02x}) + y]", oc[2], oc[3]),
+            35 => {
+                let bit = (oc[1] & 0x0f) >> 1;
+                if first {
+                    format!("{sep}[0x{:02x}{:02x}], {bit}", oc[2], oc[3])
+                } else {
+                    format!("{sep}0x{:02x}{:02x}, {bit}", oc[2], oc[3])
+                }
+            }
+            _ => String::new(),
+        }
+    };
+    let text = format!("{name}{}{}", operand(des, true), operand(src, false));
+    Ok(split_insn(base, bytes, size as usize, text))
+}
+
+fn decode_h8300(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(invalid_insn(base, bytes, 1));
+    }
+    // Operand bytes past a truncated instruction read as zero.
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let (op, x) = (bytes[0], bytes[1]);
+    let be16 = ((b(2) as u16) << 8) | b(3) as u16;
+    let r8 = |v: u8| format!("r{}{}", v & 7, if v & 8 != 0 { 'l' } else { 'h' });
+    let hi8 = |v: u8| format!("r{}{}", (v >> 4) & 7, if v & 0x80 != 0 { 'l' } else { 'h' });
+    // commands[] from h8300_disas.c, by opcode byte.
+    let cmd: Option<&str> = match op {
+        0x00 => Some("nop"),
+        0x01 => Some("sleep"),
+        0x02 => Some("stc"),
+        0x03 | 0x07 => Some("ldc"),
+        0x04 => Some("orc"),
+        0x05 => Some("xorc"),
+        0x06 => Some("andc"),
+        0x08 => Some("add.b"),
+        0x09 => Some("add.w"),
+        0x0a => Some("inc"),
+        0x0b => Some("adds"),
+        0x0c => Some("mov.b"),
+        0x0d => Some("mov.w"),
+        0x0e => Some("addx"),
+        0x0f => Some("daa"),
+        0x10 => Some("shal"),
+        0x11 => Some("shar"),
+        0x12 => Some("rotl"),
+        0x13 => Some("rotr"),
+        0x14 => Some("or"),
+        0x15 => Some("xor"),
+        0x16 => Some("and"),
+        0x17 => Some("neg"),
+        0x18 => Some("sub.b"),
+        0x19 => Some("sub.w"),
+        0x1a => Some("dec"),
+        0x1b => Some("subs"),
+        0x1c => Some("cmp.b"),
+        0x1d => Some("cmp.w"),
+        0x1e => Some("subx"),
+        0x1f => Some("das"),
+        0x40..=0x4f => Some(
+            [
+                "bra", "brn", "bhi", "bls", "bcc", "bcs", "bne", "beq", "bvc", "bvs", "bpl", "bmi",
+                "bge", "blt", "bgt", "ble",
+            ][(op - 0x40) as usize],
+        ),
+        0x50 => Some("mulxu"),
+        0x51 => Some("divxu"),
+        0x54 => Some("rts"),
+        0x55 => Some("bsr"),
+        0x56 => Some("rte"),
+        0x59..=0x5b => Some("jmp"),
+        0x5d..=0x5f => Some("jsr"),
+        0x60 | 0x70 => Some("bset"),
+        0x61 | 0x71 => Some("bnot"),
+        0x62 | 0x72 => Some("bclr"),
+        0x63 | 0x73 => Some("btst"),
+        0x67 => Some(if x & 0x80 != 0 { "bist" } else { "bst" }),
+        0x68 | 0x6a | 0x6c | 0x6e => Some("mov.b"),
+        0x69 | 0x6b | 0x6d | 0x6f | 0x79 => Some("mov.w"),
+        0x74 => Some(if x & 0x80 != 0 { "bior" } else { "bor" }),
+        0x75 => Some(if x & 0x80 != 0 { "bixor" } else { "bxor" }),
+        0x76 => Some(if x & 0x80 != 0 { "biand" } else { "band" }),
+        0x77 => Some(if x & 0x80 != 0 { "bild" } else { "bld" }),
+        0x7b => Some("eepmov"),
+        0x7c..=0x7f => Some("biand"),
+        _ => None,
+    };
+    // 4-bit opcode forms first.
+    let four = match op >> 4 {
+        0x2 => Some(format!("mov.b @0x{x:x}:8,{}", r8(op))),
+        0x3 => Some(format!("mov.b {},@0x{x:x}:8", r8(op))),
+        0x8 => Some(format!("add.b #0x{x:x}:8,{}", r8(op))),
+        0x9 => Some(format!("addx #0x{x:x}:8,{}", r8(op))),
+        0xa => Some(format!("cmp.b #0x{x:x}:8,{}", r8(op))),
+        0xb => Some(format!("subx #0x{x:x}:8,{}", r8(op))),
+        0xc => Some(format!("or #0x{x:x}:8,{}", r8(op))),
+        0xd => Some(format!("xor #0x{x:x}:8,{}", r8(op))),
+        0xe => Some(format!("and #0x{x:x}:8,{}", r8(op))),
+        0xf => Some(format!("mov.b #0x{x:x}:8,{}", r8(op))),
+        _ => None,
+    };
+    if let Some(text) = four {
+        return Ok(split_insn(base, bytes, 2, text));
+    }
+    let Some(name) = cmd else {
+        return Ok(invalid_insn(base, bytes, 1));
+    };
+    let (text, size): (String, usize) = match op {
+        0x06 => (format!("{name} #0x{x:x}:8,ccr"), 2),
+        0x0b | 0x1b => (
+            format!("{name} #{},r{}", if x & 0x80 != 0 { 2 } else { 1 }, x & 7),
+            2,
+        ),
+        0x09 | 0x1d | 0x0d | 0x19 => (format!("{name} r{},r{}", x >> 4, x & 7), 2),
+        0x67 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x70 | 0x71 => {
+            (format!("{name} #0x{:x}:3,{}", (x >> 4) & 7, r8(x)), 2)
+        }
+        0x16 | 0x08 | 0x62 | 0x18 | 0x1e | 0x0e | 0x15 | 0x61 | 0x60 | 0x1c | 0x0c | 0x63
+        | 0x14 => (format!("{name} {},{}", hi8(x), r8(x)), 2),
+        0x7d | 0x7f => {
+            // Bit forms: register forms (third byte 0x60-0x62) and
+            // immediate forms (0x67/0x70-0x72, plus 0x75 for 0x7d).
+            let name = match b(2) {
+                0x60 | 0x70 => "bset",
+                0x61 | 0x71 => "bnot",
+                0x62 | 0x72 => "bclr",
+                0x67 => {
+                    if b(3) & 0x80 != 0 {
+                        "bist"
+                    } else {
+                        "bst"
+                    }
+                }
+                0x75 if op == 0x7d => {
+                    if b(3) & 0x80 != 0 {
+                        "bixor"
+                    } else {
+                        "bxor"
+                    }
+                }
+                _ => return Ok(invalid_insn(base, bytes, 1)),
+            };
+            let src = if matches!(b(2), 0x60..=0x62) {
+                hi8(b(3))
+            } else {
+                format!("#0x{:x}:3", (b(3) >> 4) & 7)
+            };
+            if op == 0x7d {
+                (format!("{name} {src},@r{}", x >> 4), 4)
+            } else {
+                (format!("{name} {src},@0x{x:x}:8"), 4)
+            }
+        }
+        0x7c | 0x7e => {
+            // decode_opcode renames from the third byte.
+            let name = match b(2) {
+                0x74 => {
+                    if b(3) & 0x80 != 0 {
+                        "bior"
+                    } else {
+                        "bor"
+                    }
+                }
+                0x76 => {
+                    if b(3) & 0x80 != 0 {
+                        "biand"
+                    } else {
+                        "band"
+                    }
+                }
+                0x77 => {
+                    if b(3) & 0x80 != 0 {
+                        "bild"
+                    } else {
+                        "bld"
+                    }
+                }
+                0x67 => {
+                    if b(3) & 0x80 != 0 {
+                        "bist"
+                    } else {
+                        "bst"
+                    }
+                }
+                0x75 => {
+                    if b(3) & 0x80 != 0 {
+                        "bixor"
+                    } else {
+                        "bxor"
+                    }
+                }
+                0x60 | 0x70 => "bset",
+                0x61 | 0x71 => "bnot",
+                _ => name,
+            };
+            if op == 0x7c {
+                (format!("{name} #0x{:x}:3,@r{}", (b(3) >> 4) & 7, x >> 4), 4)
+            } else {
+                (format!("{name} #0x{:x}:3,@0x{x:x}:8", (b(3) >> 4) & 7), 4)
+            }
+        }
+        0x55 => (format!("{name} .{}", x as i8), 2),
+        0x00 => (format!("{name} "), 2),
+        0x0f | 0x1f | 0x1a | 0x0a | 0x17 | 0x12 | 0x13 | 0x10 | 0x11 => {
+            let name = if x >> 4 == 0 {
+                match op {
+                    0x17 => "not",
+                    0x12 => "rotxl",
+                    0x13 => "rotxr",
+                    0x10 => "shll",
+                    0x11 => "shlr",
+                    _ => name,
+                }
+            } else {
+                name
+            };
+            (format!("{name} {}", r8(x)), 2)
+        }
+        0x51 | 0x50 => (format!("{name} {},r{}", hi8(x), x & 7), 2),
+        0x7b => (format!("{name} "), 4),
+        0x54 | 0x56 => (format!("{name} "), 2),
+        // sleep goes through decode_eepmov, which returns 4.
+        0x01 => (format!("{name} "), 4),
+        0x59 | 0x5d => (format!("{name} @r{}", (x >> 4) & 7), 2),
+        0x5a | 0x5e => (format!("{name} @0x{be16:x}:16"), 4),
+        0x5b | 0x5f | 0x40..=0x4f => (format!("{name} @@0x{x:x}:8"), 2),
+        0x04 | 0x03 | 0x07 | 0x02 | 0x05 => {
+            let ops = if matches!(op, 0x07 | 0x05 | 0x04) {
+                format!("#0x{x:x}:8,ccr")
+            } else if op == 0x03 {
+                format!("{},ccr", r8(x))
+            } else {
+                format!("ccr,{}", r8(x))
+            };
+            (format!("{name} {ops}"), 2)
+        }
+        0x79 => (format!("{name} #0x{be16:x}:16,r{}", x & 7), 4),
+        0x69 => {
+            if x & 0x80 != 0 {
+                (format!("{name} r{},@r{}", x & 7, (x >> 4) & 7), 2)
+            } else {
+                (format!("{name} @r{},r{}", (x >> 4) & 7, x & 7), 2)
+            }
+        }
+        0x6f => {
+            if x & 0x80 != 0 {
+                (
+                    format!("{name} r{},@(0x{be16:x}:16,r{})", x & 7, (x >> 4) & 7),
+                    4,
+                )
+            } else {
+                (
+                    format!("{name} @(0x{be16:x}:16,r{}),r{}", (x >> 4) & 7, x & 7),
+                    4,
+                )
+            }
+        }
+        0x6d => {
+            if matches!(x >> 4, 7 | 0xf) {
+                (
+                    format!("{} r{}", if x >> 4 == 7 { "pop" } else { "push" }, x & 7),
+                    2,
+                )
+            } else if x & 0x80 != 0 {
+                (format!("{name} r{},@-r{}", x & 7, (x >> 4) & 7), 2)
+            } else {
+                (format!("{name} @r{}+,r{}", (x >> 4) & 7, x & 7), 2)
+            }
+        }
+        0x6b => {
+            if x & 0x80 != 0 {
+                (format!("{name} r{},@0x{be16:x}:16", x & 7), 4)
+            } else {
+                (format!("{name} @0x{be16:x}:16,r{}", x & 7), 4)
+            }
+        }
+        0x68 => {
+            if x & 0x80 != 0 {
+                (format!("{name} {},@r{}", r8(x), (x >> 4) & 7), 2)
+            } else {
+                (format!("{name} @r{},{}", (x >> 4) & 7, r8(x)), 2)
+            }
+        }
+        0x6e => {
+            if x & 0x80 != 0 {
+                (
+                    format!("{name} {},@(0x{be16:x}:16,r{})", r8(x), (x >> 4) & 7),
+                    4,
+                )
+            } else {
+                (
+                    format!("{name} @(0x{be16:x}:16,r{}),{}", (x >> 4) & 7, r8(x)),
+                    4,
+                )
+            }
+        }
+        0x6c => {
+            if x & 0x80 != 0 {
+                (format!("{name} {},@-r{}", r8(x), (x >> 4) & 7), 2)
+            } else {
+                (format!("{name} @r{}+,{}", (x >> 4) & 7, r8(x)), 2)
+            }
+        }
+        0x6a => {
+            let name = match x >> 4 {
+                4 => "movfpe",
+                0xc => "movtpe",
+                _ => name,
+            };
+            if x & 0x80 != 0 {
+                (format!("{name} {},@0x{be16:x}:16", r8(x)), 4)
+            } else {
+                (format!("{name} @0x{be16:x}:16,{}", r8(x)), 4)
+            }
+        }
+        _ => return Ok(invalid_insn(base, bytes, 2)),
+    };
+    // Operand-less forms keep the reference's trailing space
+    // ("nop "): split_insn would drop it, so build directly.
+    if text.ends_with(' ') {
+        return Ok(Instruction::new(
+            base,
+            bytes[..size.min(bytes.len())].to_vec(),
+            text,
+            String::new(),
+        ));
+    }
+    Ok(split_insn(base, bytes, size, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14412,6 +16371,35 @@ mod tests {
             (Arch::Rsp, &[0, 0, 0, 0], "nop", 4),
             (Arch::Rsp, &[0xff, 0xff, 0xff, 0xff], "invalid", 4),
             (Arch::Rsp, &[0x00], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn dalvik_stm8_h8300_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Dalvik, &[0x00, 0x00], "nop", 2),
+            (Arch::Dalvik, &[0x00], "invalid", 1),
+            (Arch::Dalvik, &[0x72, 0x00], "invalid", 1),
+            (Arch::Dalvik, &[0x73, 0x00], "invalid", 2),
+            (
+                Arch::Dalvik,
+                &[0x13, 0x00, 0x00, 0x00],
+                "const/16 v0, 0000",
+                4,
+            ),
+            (Arch::Dalvik, &[0x00, 0x01, 0, 0, 0, 0, 0, 0], "invalid", 1),
+            (Arch::Stm8, &[0x00, 0x00], "neg [sp + 0x00]", 2),
+            (Arch::Stm8, &[0x72], "btjt [0x0000], 0, 0x00000005", 1),
+            (Arch::Stm8, &[0x05, 0x00], "invalid", 1),
+            (Arch::Stm8, &[0x91, 0x00], "invalid", 1),
+            (Arch::H8300, &[0x00, 0x00], "nop ", 2),
+            (Arch::H8300, &[0x00], "invalid", 1),
+            (Arch::H8300, &[0x7d, 0x60, 0, 0], "invalid", 1),
+            (Arch::H8300, &[0xff, 0xff], "mov.b #0xff:8,r7l", 2),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

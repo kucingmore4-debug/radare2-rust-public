@@ -70,6 +70,9 @@ pub enum Arch {
     I8051,
     Pic,
     Rsp,
+    Dalvik,
+    Stm8,
+    H8300,
 }
 
 impl Arch {
@@ -144,6 +147,9 @@ impl Arch {
             Arch::I8051 => "8051",
             Arch::Pic => "pic",
             Arch::Rsp => "rsp",
+            Arch::Dalvik => "dalvik",
+            Arch::Stm8 => "stm8",
+            Arch::H8300 => "h8300",
         }
     }
 
@@ -223,6 +229,9 @@ impl Arch {
             "8051" => Arch::I8051,
             "pic" => Arch::Pic,
             "rsp" => Arch::Rsp,
+            "dalvik" => Arch::Dalvik,
+            "stm8" => Arch::Stm8,
+            "h8300" => Arch::H8300,
             _ => return None,
         })
     }
@@ -236,6 +245,8 @@ impl Arch {
             | Arch::Pickle
             | Arch::S1c88
             | Arch::I8051
+            | Arch::Stm8
+            | Arch::H8300
             | Arch::Pic => 8,
             Arch::I8080
             | Arch::Gb
@@ -285,6 +296,7 @@ impl Arch {
             | Arch::Ebc
             | Arch::Amd29k
             | Arch::Lua
+            | Arch::Dalvik
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -318,6 +330,7 @@ impl Arch {
             | Arch::Mcore
             | Arch::Lm32
             | Arch::Dis
+            | Arch::H8300
             | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
@@ -378,6 +391,9 @@ impl Arch {
                 | Arch::I8051
                 | Arch::Pic
                 | Arch::Rsp
+                | Arch::Dalvik
+                | Arch::Stm8
+                | Arch::H8300
         )
     }
 
@@ -430,6 +446,9 @@ impl Arch {
                 | Arch::I8051
                 | Arch::Pic
                 | Arch::Rsp
+                | Arch::Dalvik
+                | Arch::Stm8
+                | Arch::H8300
         )
     }
 
@@ -500,6 +519,9 @@ impl Arch {
             Arch::I8051,
             Arch::Pic,
             Arch::Rsp,
+            Arch::Dalvik,
+            Arch::Stm8,
+            Arch::H8300,
         ]
     }
 }

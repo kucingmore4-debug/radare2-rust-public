@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-286 / 558 done.
+289 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 61 / 90 done
+- Architectures: 64 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -91,7 +91,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] cosmac
 - [x] cr16 (round 38; full cr16_disas.c port incl. ld/st, biti, bcond/br forms; diff_probe.py 154492/154492, every 16-bit word)
 - [ ] cris
-- [ ] dalvik
+- [x] dalvik (round 41; 256-entry opcode/format table incl. payload size-0 invalid and truncated one-byte invalid; diff_probe.py 63466/63466 with stm8/h8300)
 - [ ] dalvik_ns
 - [x] dis (round 37; Inferno Dis VM operand encoding incl. ut8 truncation quirks; diff_probe.py 22983/22983 with cil/pickle)
 - [x] e0c62
@@ -99,7 +99,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] evm
 - [x] fslsp
 - [x] gb
-- [ ] h8300
+- [x] h8300 (round 41; h8300_disas.c port incl. 4/9-bit forms, third-byte bit-op renames, sleep size 4, trailing-space operand-less forms; diff_probe.py 63466/63466)
 - [ ] hppa
 - [x] i4004
 - [x] i8080
@@ -146,7 +146,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] snes
 - [x] sparc
 - [x] sparc_cs
-- [ ] stm8
+- [x] stm8 (round 41; gmtdisas table decoder incl. 72/90/91/92 prefix tables and zero-padded truncated operands; diff_probe.py 63466/63466)
 - [x] tms320
 - [ ] tricore
 - [x] tricore_cs

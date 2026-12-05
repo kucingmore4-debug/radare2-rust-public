@@ -1267,3 +1267,15 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   forces size 2 even for invalid words; rsp IMEM-masked
   targets, one-byte `invalid` on truncated input) rather
   than "fixing" them.
+
+## Round 41 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 40, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- dalvik/stm8/h8300 arch ports preserve reference behavior
+  (dalvik payload size-0 one-byte `invalid`, truncated
+  one-byte `invalid`, `const/16` zero as `0000`, `goto/32`
+  32-bit wrap; stm8 zero-padded truncated operands; h8300
+  third-byte bit-op renames, `sleep` size 4, trailing-space
+  operand-less forms) rather than "fixing" them.
