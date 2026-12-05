@@ -941,6 +941,57 @@ impl IoBackend for CyclicBackend {
     }
 }
 
+/// Treebuf backend (the `treebuf` IO plugin): a sparse buffer with
+/// no size restriction. Unwritten bytes read as 0xff (the
+/// reference's `io->Oxff` fill), reads always return the full
+/// count, and seek-to-end lands at `u64::MAX - 1`, so `size` is
+/// effectively unbounded. The only URI is exactly `treebuf://`.
+#[derive(Debug)]
+pub struct TreebufBackend {
+    sparse: SparseBackend,
+}
+
+impl Default for TreebufBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TreebufBackend {
+    pub fn new() -> Self {
+        Self {
+            sparse: SparseBackend::with_fill(0xff),
+        }
+    }
+
+    /// The plugin's `reset` system command: drop every chunk.
+    pub fn reset(&mut self) {
+        self.sparse = SparseBackend::with_fill(0xff);
+    }
+}
+
+impl IoBackend for TreebufBackend {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        buf.fill(0xff);
+        // Overlay written chunks; SparseBackend clamps to its own
+        // size, which is exactly the written extent.
+        let _ = self.sparse.read_at(offset, buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.sparse.write_at(offset, data)
+    }
+
+    fn size(&self) -> u64 {
+        u64::MAX - 1
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
 /// Open a URI: `gzip://`, `xalz://`, `ihex://`, `srec://` or `cyclic://`
 /// followed by a path, `ar://` or `lib://` followed by
 /// `<archive>//<member>`, or `bits://<bits>[le|be]/<path>`.
@@ -958,6 +1009,8 @@ pub fn open_uri(uri: &str) -> Result<Box<dyn IoBackend>> {
         Ok(Box::new(ArBackend::open(uri)?))
     } else if let Some(size) = uri.strip_prefix("cyclic://") {
         Ok(Box::new(CyclicBackend::new(parse_cyclic_size(size)?)?))
+    } else if uri == "treebuf://" {
+        Ok(Box::new(TreebufBackend::new()))
     } else if uri.starts_with("bits://") {
         Ok(Box::new(crate::bits::BitsBackend::open(uri)?))
     } else {
@@ -1223,6 +1276,16 @@ mod tests {
         assert_eq!(b.size(), 32);
         assert!(open_uri("cyclic://0").is_err());
         assert!(open_uri("cyclic://abc").is_err());
+        let mut b = open_uri("treebuf://").unwrap();
+        assert_eq!(b.size(), u64::MAX - 1);
+        let mut buf = [0u8; 4];
+        assert_eq!(b.read_at(0x1000, &mut buf).unwrap(), 4);
+        assert_eq!(buf, [0xff; 4]);
+        assert_eq!(b.write_at(2, b"AB").unwrap(), 2);
+        let mut buf = [0u8; 6];
+        assert_eq!(b.read_at(0, &mut buf).unwrap(), 6);
+        assert_eq!(buf, [0xff, 0xff, b'A', b'B', 0xff, 0xff]);
+        assert!(open_uri("treebuf://x").is_err());
         assert!(open_uri("plain-file.bin").is_err());
         assert!(open_uri("http://example.com/x").is_err());
         std::fs::remove_file(path).unwrap();

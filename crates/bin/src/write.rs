@@ -1524,6 +1524,1217 @@ pub fn write_elf64_checksum(data: &mut [u8], fix: bool) -> Option<(i32, String)>
     elf_checksum(data, 64, fix)
 }
 
+// --- write_mach0 / write_mach064 (bin_write_mach0.c, the 64-bit
+// plugin is the same source with R_BIN_MACH064) ---
+
+const LC_SEGMENT: u32 = 0x1;
+const LC_SYMTAB: u32 = 0x2;
+const LC_DYSYMTAB: u32 = 0xb;
+const LC_LOAD_DYLIB: u32 = 0xc;
+const LC_TWOLEVEL_HINTS: u32 = 0x16;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_SEGMENT_SPLIT_INFO: u32 = 0x1e;
+const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
+const LC_LAZY_LOAD_DYLIB: u32 = 0x20;
+const LC_ENCRYPTION_INFO: u32 = 0x21;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023;
+const LC_FUNCTION_STARTS: u32 = 0x26;
+const LC_MAIN: u32 = 0x8000_0028;
+const LC_DATA_IN_CODE: u32 = 0x29;
+const LC_DYLIB_CODE_SIGN_DRS: u32 = 0x2b;
+const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
+const LC_LINKER_OPTIMIZATION_HINT: u32 = 0x2e;
+const LC_NOTE: u32 = 0x31;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+#[derive(Clone, Default)]
+struct MachSeg {
+    name: [u8; 16],
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MachSect {
+    size: u64,
+    offset: u32,
+    flags: u32,
+}
+
+struct MachLayout {
+    be: bool,
+    ncmds: u32,
+    sizeofcmds: u32,
+    cmds_off: usize,
+    segs: Vec<MachSeg>,
+    sects: Vec<MachSect>,
+    cs: Option<(u64, u64)>,
+}
+
+fn mach_rd32(data: &[u8], off: usize, be: bool) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(if be {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    })
+}
+
+fn mach_rd64(data: &[u8], off: usize, be: bool) -> Option<u64> {
+    let b = data.get(off..off + 8)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Some(if be {
+        u64::from_be_bytes(a)
+    } else {
+        u64::from_le_bytes(a)
+    })
+}
+
+fn mach_rd16(data: &[u8], off: usize, be: bool) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(if be {
+        u16::from_be_bytes([b[0], b[1]])
+    } else {
+        u16::from_le_bytes([b[0], b[1]])
+    })
+}
+
+fn mach_wr32(data: &mut [u8], off: usize, be: bool, v: u32) -> bool {
+    match data.get_mut(off..off + 4) {
+        Some(s) => {
+            s.copy_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+            true
+        }
+        None => false,
+    }
+}
+
+fn mach_wr16(data: &mut [u8], off: usize, be: bool, v: u16) -> bool {
+    match data.get_mut(off..off + 2) {
+        Some(s) => {
+            s.copy_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+            true
+        }
+        None => false,
+    }
+}
+
+/// Thin Mach-O header at offset 0 (fat slices are extracted by the
+/// caller in the reference). `bits` gates the plugin like the
+/// reference's separate mach0/mach064 write plugins.
+fn mach_layout(data: &[u8], bits: u32) -> Option<MachLayout> {
+    let magic = data.get(0..4)?;
+    let be = match (bits, magic) {
+        (32, [0xfe, 0xed, 0xfa, 0xce]) | (64, [0xfe, 0xed, 0xfa, 0xcf]) => true,
+        (32, [0xce, 0xfa, 0xed, 0xfe]) | (64, [0xcf, 0xfa, 0xed, 0xfe]) => false,
+        _ => return None,
+    };
+    let hdr_size = if bits == 64 { 32 } else { 28 };
+    if data.len() < hdr_size {
+        return None;
+    }
+    let ncmds = mach_rd32(data, 16, be)?;
+    let sizeofcmds = mach_rd32(data, 20, be)?;
+    let mut layout = MachLayout {
+        be,
+        ncmds,
+        sizeofcmds,
+        cmds_off: hdr_size,
+        segs: Vec::new(),
+        sects: Vec::new(),
+        cs: None,
+    };
+    let seg_size = if bits == 64 { 72 } else { 56 };
+    let sect_size = if bits == 64 { 80 } else { 68 };
+    let mut off = hdr_size;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (mach_rd32(data, off, be), mach_rd32(data, off + 4, be))
+        else {
+            break;
+        };
+        if cmdsize < 8 || off + cmdsize as usize > data.len() {
+            break;
+        }
+        let cmdsize = cmdsize as usize;
+        match cmd {
+            LC_SEGMENT | LC_SEGMENT_64 => {
+                if cmdsize >= seg_size {
+                    let mut name = [0u8; 16];
+                    if let Some(s) = data.get(off + 8..off + 24) {
+                        name.copy_from_slice(s);
+                    }
+                    let (fileoff, filesize, maxprot, nsects) = if bits == 64 {
+                        (
+                            mach_rd64(data, off + 40, be).unwrap_or(0),
+                            mach_rd64(data, off + 48, be).unwrap_or(0),
+                            mach_rd32(data, off + 56, be).unwrap_or(0),
+                            mach_rd32(data, off + 64, be).unwrap_or(0),
+                        )
+                    } else {
+                        (
+                            mach_rd32(data, off + 32, be).unwrap_or(0) as u64,
+                            mach_rd32(data, off + 36, be).unwrap_or(0) as u64,
+                            mach_rd32(data, off + 40, be).unwrap_or(0),
+                            mach_rd32(data, off + 48, be).unwrap_or(0),
+                        )
+                    };
+                    layout.segs.push(MachSeg {
+                        name,
+                        fileoff,
+                        filesize,
+                        maxprot,
+                    });
+                    let fits = (cmdsize - seg_size) / sect_size;
+                    for j in 0..(nsects as usize).min(fits) {
+                        let s = off + seg_size + j * sect_size;
+                        let sect = if bits == 64 {
+                            MachSect {
+                                size: mach_rd64(data, s + 40, be).unwrap_or(0),
+                                offset: mach_rd32(data, s + 48, be).unwrap_or(0),
+                                flags: mach_rd32(data, s + 64, be).unwrap_or(0),
+                            }
+                        } else {
+                            MachSect {
+                                size: mach_rd32(data, s + 36, be).unwrap_or(0) as u64,
+                                offset: mach_rd32(data, s + 40, be).unwrap_or(0),
+                                flags: mach_rd32(data, s + 64, be).unwrap_or(0),
+                            }
+                        };
+                        layout.sects.push(sect);
+                    }
+                }
+            }
+            LC_CODE_SIGNATURE if cmdsize >= 16 => {
+                let dataoff = mach_rd32(data, off + 8, be).unwrap_or(0) as u64;
+                let datasize = mach_rd32(data, off + 12, be).unwrap_or(0) as u64;
+                // parse_signature: cs_present only when the super
+                // blob header fits and its length is sane. The
+                // super blob fields are big-endian (mach0_endian).
+                if datasize >= 12
+                    && dataoff <= data.len() as u64
+                    && datasize <= data.len() as u64 - dataoff
+                {
+                    let super_len = mach_rd32(data, dataoff as usize + 4, true).unwrap_or(0) as u64;
+                    if super_len >= 12 && super_len <= datasize {
+                        layout.cs = Some((dataoff, datasize));
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+    Some(layout)
+}
+
+/// `addlib`: append an LC_LOAD_DYLIB into zero header padding after
+/// the load commands. Ok/Err carry the reference log line, if any.
+fn mach_addlib(data: &mut [u8], bits: u32, lib: &str) -> Result<Option<String>, Option<String>> {
+    let Some(l) = mach_layout(data, bits) else {
+        return Err(None);
+    };
+    if lib.is_empty() {
+        return Err(None);
+    }
+    let size = data.len() as u64;
+    let off0 = l.cmds_off as u64;
+    if off0 > size || l.sizeofcmds as u64 > size - off0 || l.ncmds == u32::MAX {
+        return Err(None);
+    }
+    let end = off0 + l.sizeofcmds as u64;
+    let mut limit = size;
+    let alignment: u32 = if bits == 64 { 8 } else { 4 };
+    let namelen = lib.len() + 1;
+    if namelen > (u32::MAX - 24 - alignment) as usize {
+        return Err(None);
+    }
+    let cmdsize = (24 + namelen as u32 + alignment - 1) & !(alignment - 1);
+    if cmdsize > u32::MAX - l.sizeofcmds {
+        return Err(None);
+    }
+    let mut duplicate = false;
+    let mut signed_file = false;
+    let mut sections: u32 = 0;
+    let mut off = off0;
+    for _ in 0..l.ncmds {
+        if off > end || end - off < 8 {
+            return Err(None);
+        }
+        let (Some(cmd), Some(len)) = (
+            mach_rd32(data, off as usize, l.be),
+            mach_rd32(data, off as usize + 4, l.be),
+        ) else {
+            return Err(None);
+        };
+        if len < 8 || len as u64 > end - off || len % alignment != 0 {
+            return Err(None);
+        }
+        if matches!(
+            cmd,
+            LC_LOAD_DYLIB
+                | LC_LOAD_WEAK_DYLIB
+                | LC_REEXPORT_DYLIB
+                | LC_LOAD_UPWARD_DYLIB
+                | LC_LAZY_LOAD_DYLIB
+        ) {
+            if len < 24 {
+                return Err(None);
+            }
+            let Some(nameoff) = mach_rd32(data, off as usize + 8, l.be) else {
+                return Err(None);
+            };
+            if nameoff < 24 || nameoff >= len {
+                return Err(None);
+            }
+            if namelen <= (len - nameoff) as usize
+                && data
+                    .get((off + nameoff as u64) as usize..(off + nameoff as u64) as usize + namelen)
+                    == Some(
+                        lib.as_bytes()
+                            .iter()
+                            .chain([0].iter())
+                            .copied()
+                            .collect::<Vec<u8>>()
+                            .as_slice(),
+                    )
+            {
+                duplicate = true;
+            }
+        }
+        match cmd {
+            LC_SEGMENT | LC_SEGMENT_64 => {
+                let segsize: u32 = if cmd == LC_SEGMENT { 56 } else { 72 };
+                let secsize: u32 = if cmd == LC_SEGMENT { 68 } else { 80 };
+                if len < segsize {
+                    return Err(None);
+                }
+                let Some(count) = mach_rd32(data, (off + segsize as u64 - 8) as usize, l.be) else {
+                    return Err(None);
+                };
+                if count > (len - segsize) / secsize || count > u32::MAX - sections {
+                    return Err(None);
+                }
+                sections += count;
+            }
+            LC_NOTE | LC_MAIN => {
+                let field: u64 = if cmd == LC_NOTE { 24 } else { 8 };
+                if (len as u64) < field + 16 {
+                    return Err(None);
+                }
+                let Some(dataoff) = mach_rd64(data, (off + field) as usize, l.be) else {
+                    return Err(None);
+                };
+                if dataoff != 0 {
+                    limit = limit.min(dataoff);
+                }
+            }
+            LC_CODE_SIGNATURE
+            | LC_SEGMENT_SPLIT_INFO
+            | LC_FUNCTION_STARTS
+            | LC_DATA_IN_CODE
+            | LC_DYLIB_CODE_SIGN_DRS
+            | LC_LINKER_OPTIMIZATION_HINT
+            | LC_DYLD_EXPORTS_TRIE
+            | LC_DYLD_CHAINED_FIXUPS
+            | LC_ENCRYPTION_INFO
+            | LC_ENCRYPTION_INFO_64
+            | LC_TWOLEVEL_HINTS => {
+                if cmd == LC_CODE_SIGNATURE {
+                    signed_file = true;
+                }
+                if len < 16 {
+                    return Err(None);
+                }
+                let Some(dataoff) = mach_rd32(data, off as usize + 8, l.be) else {
+                    return Err(None);
+                };
+                if dataoff != 0 {
+                    limit = limit.min(dataoff as u64);
+                }
+            }
+            LC_SYMTAB | LC_DYSYMTAB | LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                let count: u64 = match cmd {
+                    LC_SYMTAB => 2,
+                    LC_DYSYMTAB => 6,
+                    _ => 5,
+                };
+                let start: u64 = if cmd == LC_DYSYMTAB { 32 } else { 8 };
+                if (len as u64) < start + count * 8 {
+                    return Err(None);
+                }
+                for j in 0..count {
+                    let Some(dataoff) = mach_rd32(data, (off + start + j * 8) as usize, l.be)
+                    else {
+                        return Err(None);
+                    };
+                    if dataoff != 0 {
+                        limit = limit.min(dataoff as u64);
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += len as u64;
+    }
+    if off != end {
+        return Err(None);
+    }
+    if duplicate {
+        return Ok(None);
+    }
+    if l.sects.is_empty() || l.segs.is_empty() || sections as usize != l.sects.len() {
+        return Err(None);
+    }
+    for sect in &l.sects {
+        let typ = sect.flags & 0xff;
+        // S_ZEROFILL / S_GB_ZEROFILL / S_THREAD_LOCAL_ZEROFILL
+        if sect.size != 0 && typ != 0x1 && typ != 0xc && typ != 0x12 {
+            limit = limit.min(sect.offset as u64);
+        }
+    }
+    for seg in &l.segs {
+        if seg.fileoff != 0 && seg.filesize != 0 {
+            limit = limit.min(seg.fileoff);
+        }
+    }
+    if l.sects.is_empty()
+        || end > limit
+        || cmdsize as u64 > limit - end
+        || data
+            .get(end as usize..end as usize + cmdsize as usize)
+            .is_none()
+    {
+        return Err(Some(
+            "ERROR: Not enough Mach-O header padding for library load command".to_string(),
+        ));
+    }
+    if data[end as usize..end as usize + cmdsize as usize]
+        .iter()
+        .any(|&b| b != 0)
+    {
+        return Err(Some(
+            "ERROR: Mach-O header padding is not empty".to_string(),
+        ));
+    }
+    let mut command = vec![0u8; cmdsize as usize];
+    mach_wr32(&mut command, 0, l.be, LC_LOAD_DYLIB);
+    mach_wr32(&mut command, 4, l.be, cmdsize);
+    mach_wr32(&mut command, 8, l.be, 24);
+    command[24..24 + namelen - 1].copy_from_slice(lib.as_bytes());
+    data[end as usize..end as usize + cmdsize as usize].copy_from_slice(&command);
+    mach_wr32(data, 16, l.be, l.ncmds + 1);
+    mach_wr32(data, 20, l.be, l.sizeofcmds + cmdsize);
+    Ok(signed_file.then(|| "WARN: Mach-O changed; code signature must be regenerated".to_string()))
+}
+
+pub fn write_mach0_addlib(data: &mut [u8], lib: &str) -> Result<Option<String>, Option<String>> {
+    mach_addlib(data, 32, lib)
+}
+
+pub fn write_mach064_addlib(data: &mut [u8], lib: &str) -> Result<Option<String>, Option<String>> {
+    mach_addlib(data, 64, lib)
+}
+
+/// `lib_weak`: flip LC_LOAD_DYLIB <-> LC_LOAD_WEAK_DYLIB for the
+/// unique matching library load command.
+fn mach_lib_weak(data: &mut [u8], bits: u32, lib: &str, weak: bool) -> Result<(), Option<String>> {
+    let Some(l) = mach_layout(data, bits) else {
+        return Err(None);
+    };
+    if lib.is_empty() {
+        return Err(None);
+    }
+    let size = data.len() as u64;
+    let mut off = l.cmds_off as u64;
+    if off > size || l.sizeofcmds as u64 > size - off {
+        return Err(None);
+    }
+    let end = off + l.sizeofcmds as u64;
+    let mut found: Option<(u64, u32)> = None;
+    for _ in 0..l.ncmds {
+        if off > end || end - off < 8 {
+            return Err(None);
+        }
+        let (Some(cmd), Some(cmdsize)) = (
+            mach_rd32(data, off as usize, l.be),
+            mach_rd32(data, off as usize + 4, l.be),
+        ) else {
+            return Err(None);
+        };
+        if cmdsize < 8 || cmdsize as u64 > end - off {
+            return Err(None);
+        }
+        if cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB {
+            if cmdsize < 24 {
+                return Err(None);
+            }
+            let Some(nameoff) = mach_rd32(data, off as usize + 8, l.be) else {
+                return Err(None);
+            };
+            if nameoff < 24 || nameoff >= cmdsize {
+                return Err(None);
+            }
+            if lib.len() < (cmdsize - nameoff) as usize {
+                let at = (off + nameoff as u64) as usize;
+                let mut want = lib.as_bytes().to_vec();
+                want.push(0);
+                if data.get(at..at + want.len()) == Some(want.as_slice()) {
+                    if found.is_some() {
+                        return Err(Some(format!(
+                            "ERROR: More than one Mach-O library load command matches {lib}"
+                        )));
+                    }
+                    found = Some((off, cmd));
+                }
+            }
+        }
+        off += cmdsize as u64;
+    }
+    let Some((found_at, found_cmd)) = found else {
+        return Err(Some(format!(
+            "ERROR: Mach-O library load command not found: {lib}"
+        )));
+    };
+    let new_cmd = if weak {
+        LC_LOAD_WEAK_DYLIB
+    } else {
+        LC_LOAD_DYLIB
+    };
+    if found_cmd == new_cmd {
+        return Ok(());
+    }
+    if mach_wr32(data, found_at as usize, l.be, new_cmd) {
+        Ok(())
+    } else {
+        Err(None)
+    }
+}
+
+pub fn write_mach0_lib_weak(data: &mut [u8], lib: &str, weak: bool) -> Result<(), Option<String>> {
+    mach_lib_weak(data, 32, lib, weak)
+}
+
+pub fn write_mach064_lib_weak(
+    data: &mut [u8],
+    lib: &str,
+    weak: bool,
+) -> Result<(), Option<String>> {
+    mach_lib_weak(data, 64, lib, weak)
+}
+
+#[derive(Default)]
+struct MachWeakEdit {
+    sym_at: Option<usize>,
+    sym_desc: u16,
+    target_ordinal: u32,
+    have_ordinal: bool,
+    chain_at: Option<usize>,
+    chain_value: u64,
+    chain_width: usize,
+    bind_at: Option<usize>,
+    bind_value: u8,
+    lazy_at: Option<usize>,
+    lazy_value: u8,
+}
+
+fn mach_name_matches(data: &[u8], off: usize, available: usize, name: &str) -> bool {
+    let namelen = name.len();
+    let mut want = name.as_bytes().to_vec();
+    want.push(0);
+    if namelen < available && data.get(off..off + namelen + 1) == Some(want.as_slice()) {
+        return true;
+    }
+    let mut want2 = vec![b'_'];
+    want2.extend_from_slice(&want);
+    namelen + 1 < available && data.get(off..off + namelen + 2) == Some(want2.as_slice())
+}
+
+fn mach_weak_skip_leb(data: &[u8], off: &mut usize, end: usize) -> bool {
+    for _ in 0..10 {
+        if *off >= end {
+            return false;
+        }
+        let byte = match data.get(*off) {
+            Some(&b) => b,
+            None => return false,
+        };
+        *off += 1;
+        if byte & 0x80 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn mach_weak_read_uleb(data: &[u8], off: &mut usize, end: usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    for i in 0..10 {
+        if *off >= end {
+            return None;
+        }
+        let byte = *data.get(*off)?;
+        *off += 1;
+        if i == 9 && byte > 1 {
+            return None;
+        }
+        value |= ((byte & 0x7f) as u64) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn mach_weak_bind_stream(
+    data: &[u8],
+    off: usize,
+    length: usize,
+    name: &str,
+    edit: &mut MachWeakEdit,
+    found: &mut Option<(usize, u8)>,
+) -> Result<(), Option<String>> {
+    if off > data.len() || length > data.len() - off {
+        return Err(None);
+    }
+    let end = off + length;
+    let mut off = off;
+    let mut ordinal: u32 = 0;
+    while off < end {
+        let opcode_at = off;
+        let Some(&byte) = data.get(off) else {
+            return Err(None);
+        };
+        off += 1;
+        let op = byte & 0xf0;
+        let imm = byte & 0x0f;
+        match op {
+            0x00 | 0x50 | 0x90 | 0xb0 => {} // DONE/SET_TYPE/DO_BIND/ADD_ADDR_IMM
+            0x10 => ordinal = imm as u32,
+            0x30 => ordinal = if imm != 0 { 0xf0 | imm as u32 } else { 0 },
+            0x20 => {
+                let Some(value) = mach_weak_read_uleb(data, &mut off, end) else {
+                    return Err(None);
+                };
+                if value > u16::MAX as u64 {
+                    return Err(None);
+                }
+                ordinal = value as u32;
+            }
+            0x40 => {
+                let str_at = off;
+                loop {
+                    if off == end {
+                        return Err(None);
+                    }
+                    let Some(&ch) = data.get(off) else {
+                        return Err(None);
+                    };
+                    off += 1;
+                    if ch == 0 {
+                        break;
+                    }
+                }
+                if mach_name_matches(data, str_at, off - str_at, name) {
+                    if found.is_some() || (edit.have_ordinal && edit.target_ordinal != ordinal) {
+                        return Err(Some(format!("ERROR: Ambiguous Mach-O bind import: {name}")));
+                    }
+                    *found = Some((opcode_at, byte));
+                    edit.target_ordinal = ordinal;
+                    edit.have_ordinal = true;
+                }
+            }
+            0x60 | 0x70 | 0x80 | 0xa0 => {
+                if !mach_weak_skip_leb(data, &mut off, end) {
+                    return Err(None);
+                }
+            }
+            0xc0 => {
+                if !mach_weak_skip_leb(data, &mut off, end)
+                    || !mach_weak_skip_leb(data, &mut off, end)
+                {
+                    return Err(None);
+                }
+            }
+            0xd0 => {
+                if imm == 0 {
+                    if !mach_weak_skip_leb(data, &mut off, end) {
+                        return Err(None);
+                    }
+                } else if imm != 1 {
+                    return Err(None);
+                }
+            }
+            _ => return Err(None),
+        }
+    }
+    Ok(())
+}
+
+/// `symbol_weak`: toggle the weak-import bit everywhere the import
+/// is recorded: nlist N_WEAK_REF, chained-fixup import, and the
+/// dyld bind/lazy opcode streams.
+fn mach_symbol_weak(
+    data: &mut [u8],
+    bits: u32,
+    symbol: &str,
+    weak: bool,
+) -> Result<(), Option<String>> {
+    let Some(l) = mach_layout(data, bits) else {
+        return Err(None);
+    };
+    if symbol.is_empty() {
+        return Err(None);
+    }
+    // Locate the (unique) symtab / chained-fixups / dyld-info cmds.
+    let size = data.len() as u64;
+    let mut off = l.cmds_off as u64;
+    if off > size || l.sizeofcmds as u64 > size - off {
+        return Err(None);
+    }
+    let end = off + l.sizeofcmds as u64;
+    let (mut symtab, mut fixups, mut dyldinfo) = (None, None, None);
+    for _ in 0..l.ncmds {
+        if off > end || end - off < 8 {
+            return Err(None);
+        }
+        let (Some(cmd), Some(cmdsize)) = (
+            mach_rd32(data, off as usize, l.be),
+            mach_rd32(data, off as usize + 4, l.be),
+        ) else {
+            return Err(None);
+        };
+        if cmdsize < 8 || cmdsize as u64 > end - off {
+            return Err(None);
+        }
+        let slot = match cmd {
+            LC_SYMTAB => Some((&mut symtab, 24u32)),
+            LC_DYLD_CHAINED_FIXUPS => Some((&mut fixups, 16)),
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => Some((&mut dyldinfo, 48)),
+            _ => None,
+        };
+        if let Some((slot, minimum)) = slot {
+            if slot.is_some() || cmdsize < minimum {
+                return Err(None);
+            }
+            *slot = Some(off as usize);
+        }
+        off += cmdsize as u64;
+    }
+    let mut edit = MachWeakEdit::default();
+    // Symtab.
+    if let Some(cmd) = symtab {
+        let fields = |i: usize| mach_rd32(data, cmd + 8 + i * 4, l.be);
+        let (Some(symoff), Some(nsyms), Some(stroff), Some(strsize)) =
+            (fields(0), fields(1), fields(2), fields(3))
+        else {
+            return Err(None);
+        };
+        let (symoff, nsyms, stroff, strsize) =
+            (symoff as u64, nsyms as u64, stroff as u64, strsize as u64);
+        let entry_size: u64 = if bits == 64 { 16 } else { 12 };
+        if symoff > size
+            || nsyms > (size - symoff) / entry_size
+            || stroff > size
+            || strsize > size - stroff
+        {
+            return Err(None);
+        }
+        for i in 0..nsyms {
+            let at = (symoff + i * entry_size) as usize;
+            let Some(strx) = mach_rd32(data, at, l.be) else {
+                return Err(None);
+            };
+            let Some(&typ) = data.get(at + 4) else {
+                return Err(None);
+            };
+            if typ & 0xe0 != 0 || typ & 0x0e != 0 || strx as u64 >= strsize {
+                continue;
+            }
+            if !mach_name_matches(
+                data,
+                (stroff + strx as u64) as usize,
+                (strsize - strx as u64) as usize,
+                symbol,
+            ) {
+                continue;
+            }
+            if edit.sym_at.is_some() {
+                return Err(Some(format!(
+                    "ERROR: More than one Mach-O undefined symbol matches {symbol}"
+                )));
+            }
+            edit.sym_at = Some(at + 6);
+            edit.sym_desc = mach_rd16(data, at + 6, l.be).unwrap_or(0);
+            edit.target_ordinal = (edit.sym_desc >> 8) as u32;
+            edit.have_ordinal = true;
+        }
+    }
+    // Chained fixups imports (little-endian regardless of header).
+    if let Some(cmd) = fixups {
+        let (Some(dataoff), Some(datasize)) = (
+            mach_rd32(data, cmd + 8, l.be),
+            mach_rd32(data, cmd + 12, l.be),
+        ) else {
+            return Err(None);
+        };
+        let (dataoff, datasize) = (dataoff as u64, datasize as u64);
+        if dataoff > size || datasize > size - dataoff || datasize < 28 {
+            return Err(None);
+        }
+        let hdr = dataoff as usize;
+        let rd = |i: usize| mach_rd32(data, hdr + i, false).unwrap_or(0) as u64;
+        let (imports_off, symbols_off, count) = (rd(8), rd(12), rd(16));
+        let format = rd(20);
+        let symbols_format = rd(24);
+        let width: u64 = match format {
+            3 => 16, // DYLD_CHAINED_IMPORT_ADDEND64
+            2 => 8,  // DYLD_CHAINED_IMPORT_ADDEND
+            1 => 4,  // DYLD_CHAINED_IMPORT
+            _ => 0,
+        };
+        if width == 0
+            || symbols_format != 0
+            || imports_off > datasize
+            || symbols_off > datasize
+            || count > (datasize - imports_off) / width
+        {
+            return Err(None);
+        }
+        for i in 0..count {
+            let at = (dataoff + imports_off + i * width) as usize;
+            let headsize = if width == 16 { 8 } else { 4 };
+            let value = if width == 16 {
+                match mach_rd64(data, at, false) {
+                    Some(v) => v,
+                    None => return Err(None),
+                }
+            } else {
+                match mach_rd32(data, at, false) {
+                    Some(v) => v as u64,
+                    None => return Err(None),
+                }
+            };
+            let ordinal = if width == 16 {
+                (value & 0xffff) as u32
+            } else {
+                (value & 0xff) as u32
+            };
+            let nameoff = if width == 16 { value >> 32 } else { value >> 9 };
+            if nameoff >= datasize - symbols_off {
+                return Err(None);
+            }
+            if !mach_name_matches(
+                data,
+                (dataoff + symbols_off + nameoff) as usize,
+                (datasize - symbols_off - nameoff) as usize,
+                symbol,
+            ) {
+                continue;
+            }
+            if edit.chain_at.is_some() || (edit.have_ordinal && ordinal != edit.target_ordinal) {
+                return Err(Some(format!(
+                    "ERROR: Ambiguous Mach-O chained import: {symbol}"
+                )));
+            }
+            edit.chain_at = Some(at);
+            edit.chain_value = value;
+            edit.chain_width = headsize;
+            edit.target_ordinal = ordinal;
+            edit.have_ordinal = true;
+        }
+    }
+    // Dyld bind/lazy streams.
+    if let Some(cmd) = dyldinfo {
+        let f = |i: usize| mach_rd32(data, cmd + 8 + i * 4, l.be).unwrap_or(0) as usize;
+        let (bind_off, bind_size, lazy_off, lazy_size) = (f(2), f(3), f(6), f(7));
+        let mut bind_found = None;
+        if bind_size != 0 {
+            mach_weak_bind_stream(
+                data,
+                bind_off,
+                bind_size,
+                symbol,
+                &mut edit,
+                &mut bind_found,
+            )?;
+        }
+        if let Some((at, v)) = bind_found {
+            edit.bind_at = Some(at);
+            edit.bind_value = v;
+        }
+        let mut lazy_found = None;
+        if lazy_size != 0 {
+            mach_weak_bind_stream(
+                data,
+                lazy_off,
+                lazy_size,
+                symbol,
+                &mut edit,
+                &mut lazy_found,
+            )?;
+        }
+        if let Some((at, v)) = lazy_found {
+            edit.lazy_at = Some(at);
+            edit.lazy_value = v;
+        }
+    }
+    if edit.sym_at.is_none()
+        && edit.chain_at.is_none()
+        && edit.bind_at.is_none()
+        && edit.lazy_at.is_none()
+    {
+        return Err(Some(format!("ERROR: Mach-O import not found: {symbol}")));
+    }
+    if let Some(at) = edit.sym_at {
+        let desc = if weak {
+            edit.sym_desc | 0x0040 // N_WEAK_REF
+        } else {
+            edit.sym_desc & !0x0040
+        };
+        if !mach_wr16(data, at, l.be, desc) {
+            return Err(None);
+        }
+    }
+    if let Some(at) = edit.chain_at {
+        let mask: u64 = if edit.chain_width == 8 {
+            1 << 16
+        } else {
+            1 << 8
+        };
+        let value = if weak {
+            edit.chain_value | mask
+        } else {
+            edit.chain_value & !mask
+        };
+        let ok = if edit.chain_width == 8 {
+            match data.get_mut(at..at + 8) {
+                Some(s) => {
+                    s.copy_from_slice(&value.to_le_bytes());
+                    true
+                }
+                None => false,
+            }
+        } else {
+            mach_wr32(data, at, false, value as u32)
+        };
+        if !ok {
+            return Err(None);
+        }
+    }
+    for (at, value) in [
+        (edit.bind_at, edit.bind_value),
+        (edit.lazy_at, edit.lazy_value),
+    ] {
+        if let Some(at) = at {
+            let v = if weak { value | 1 } else { value & !1 };
+            match data.get_mut(at) {
+                Some(b) => *b = v,
+                None => return Err(None),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn write_mach0_symbol_weak(
+    data: &mut [u8],
+    symbol: &str,
+    weak: bool,
+) -> Result<(), Option<String>> {
+    mach_symbol_weak(data, 32, symbol, weak)
+}
+
+pub fn write_mach064_symbol_weak(
+    data: &mut [u8],
+    symbol: &str,
+    weak: bool,
+) -> Result<(), Option<String>> {
+    mach_symbol_weak(data, 64, symbol, weak)
+}
+
+/// `seg_perms`: patch initprot (and widen maxprot) of the named
+/// segment. The reference stores `perms & 7` verbatim.
+fn mach_seg_perms(
+    data: &mut [u8],
+    bits: u32,
+    name: &str,
+    perms: i32,
+) -> Result<(u32, usize), Option<String>> {
+    let Some(l) = mach_layout(data, bits) else {
+        return Err(None);
+    };
+    if l.segs.is_empty() {
+        return Err(None);
+    }
+    let seg_lc = if bits == 64 {
+        LC_SEGMENT_64
+    } else {
+        LC_SEGMENT
+    };
+    let mut off = l.cmds_off;
+    let mut seg_idx = 0usize;
+    for _ in 0..l.ncmds {
+        let (Some(cmd), Some(cmdsize)) =
+            (mach_rd32(data, off, l.be), mach_rd32(data, off + 4, l.be))
+        else {
+            return Err(None);
+        };
+        if cmdsize == 0 {
+            return Err(None);
+        }
+        if cmd == seg_lc {
+            if seg_idx >= l.segs.len() {
+                return Err(None);
+            }
+            let segname = &l.segs[seg_idx].name;
+            let matches = name.len() <= 16
+                && segname[..name.len()] == *name.as_bytes()
+                && (name.len() == 16 || segname[name.len()] == 0);
+            if matches {
+                let new_initprot = perms as u32 & 7;
+                let new_maxprot = l.segs[seg_idx].maxprot | new_initprot;
+                let (maxprot_off, initprot_off) = if bits == 64 {
+                    (off + 56, off + 60)
+                } else {
+                    (off + 40, off + 44)
+                };
+                mach_wr32(data, maxprot_off, l.be, new_maxprot);
+                mach_wr32(data, initprot_off, l.be, new_initprot);
+                return Ok((new_initprot, initprot_off));
+            }
+            seg_idx += 1;
+        }
+        off += cmdsize as usize;
+    }
+    Err(None)
+}
+
+pub fn write_mach0_seg_perms(
+    data: &mut [u8],
+    name: &str,
+    perms: i32,
+) -> Result<(u32, usize), Option<String>> {
+    mach_seg_perms(data, 32, name, perms)
+}
+
+pub fn write_mach064_seg_perms(
+    data: &mut [u8],
+    name: &str,
+    perms: i32,
+) -> Result<(u32, usize), Option<String>> {
+    mach_seg_perms(data, 64, name, perms)
+}
+
+fn mach_hash(name: &str, data: &[u8]) -> Vec<u8> {
+    let kind = match name {
+        "sha256" => r2hash::HashKind::Sha256,
+        "sha384" => r2hash::HashKind::Sha384,
+        "sha512" => r2hash::HashKind::Sha512,
+        _ => r2hash::HashKind::Sha1,
+    };
+    r2hash::hash_bytes(kind, data)
+}
+
+fn hex_str(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// One CodeDirectory blob: verify (and with `fix`, rewrite) every
+/// code-slot page hash. Returns mismatches, or -1 when the blob is
+/// not a usable CodeDirectory.
+fn mach_code_directory_checksum(
+    data: &mut [u8],
+    report: &mut String,
+    log: &mut String,
+    paddr: usize,
+    blob_size: u32,
+    fix: bool,
+) -> i32 {
+    if blob_size < 44 {
+        return -1;
+    }
+    let Some(header) = data.get(paddr..paddr + (blob_size as usize).min(88)) else {
+        return -1;
+    };
+    if header.len() < 44 {
+        return -1;
+    }
+    let be32 = |i: usize| mach_rd32(header, i, true).unwrap_or(0);
+    let length = be32(4);
+    let version = be32(8);
+    let flags = be32(12);
+    let hash_offset = be32(16);
+    let ident_offset = be32(20);
+    let code_slots = be32(28);
+    let code_limit = be32(32);
+    let hash_size = header[36] as usize;
+    let hash_type = header[37];
+    let page_shift = header[39];
+    let page_size: u64 = if page_shift != 0 {
+        1u64 << page_shift.min(63)
+    } else {
+        code_limit as u64
+    };
+    let valid = be32(0) == 0xfade_0c02
+        && length <= blob_size
+        && hash_size > 0
+        && hash_size <= length as usize
+        && (hash_offset as u64) <= length as u64 - hash_size as u64
+        && page_shift < 32
+        && page_size > 0
+        && page_size <= data.len() as u64;
+    if !valid {
+        return -1;
+    }
+    let hash_name = match hash_type {
+        2 | 3 => "sha256",
+        4 => "sha384",
+        5 => "sha512",
+        _ => "sha1",
+    };
+    let ident = if ident_offset < length {
+        let at = paddr + ident_offset as usize;
+        let raw: Vec<u8> = data
+            .get(at..)
+            .map(|s| s.iter().take_while(|&&b| b != 0).copied().collect())
+            .unwrap_or_default();
+        // r_str_filter: non-printable bytes become '.'-ish; keep the
+        // printable ASCII the reference would print.
+        raw.iter()
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect::<String>()
+    } else {
+        String::new()
+    };
+    report.push_str(&format!(
+        "codedirectory 0x{paddr:08x} version=0x{version:x} flags=0x{flags:x} ident={ident} hash={hash_name} pagesize={page_size} codelimit=0x{code_limit:x}\n"
+    ));
+    let mut mismatches = 0i32;
+    for slot in 0..code_slots {
+        let page_offset = slot as u64 * page_size;
+        let hash_at = hash_offset as u64 + slot as u64 * hash_size as u64;
+        if hash_at > length as u64 - hash_size as u64 || page_offset >= code_limit as u64 {
+            log.push_str(&format!("WARN: Code slot {slot} is out of bounds\n"));
+            mismatches += 1;
+            break;
+        }
+        let page_length = page_size.min(code_limit as u64 - page_offset) as usize;
+        let Some(page) = data.get(page_offset as usize..page_offset as usize + page_length) else {
+            mismatches += 1;
+            break;
+        };
+        let digest = mach_hash(hash_name, page);
+        if digest.len() < hash_size {
+            mismatches += 1;
+            break;
+        }
+        let computed = &digest[..hash_size];
+        let at = paddr + hash_at as usize;
+        let Some(stored) = data.get(at..at + hash_size).map(|s| s.to_vec()) else {
+            mismatches += 1;
+            break;
+        };
+        if stored == computed {
+            report.push_str(&format!("{hash_name} 0x{at:08x} {} ok\n", hex_str(&stored)));
+        } else if fix {
+            data[at..at + hash_size].copy_from_slice(computed);
+            report.push_str(&format!(
+                "{hash_name} 0x{at:08x} {} fixed\n",
+                hex_str(computed)
+            ));
+            mismatches += 1;
+        } else {
+            report.push_str(&format!(
+                "{hash_name} 0x{at:08x} {} bad {}\n",
+                hex_str(&stored),
+                hex_str(computed)
+            ));
+            mismatches += 1;
+        }
+    }
+    if let Some(blob) = data.get(paddr..paddr + length as usize) {
+        let digest = mach_hash(hash_name, blob);
+        if !digest.is_empty() {
+            report.push_str(&format!("cdhash 0x{paddr:08x} {}\n", hex_str(&digest)));
+        }
+    }
+    mismatches
+}
+
+/// `checksum`: walk the embedded-signature super blob's
+/// CodeDirectory slots. `None` is the reference's -1 (no usable
+/// LC_CODE_SIGNATURE). Returns (mismatches, report, log).
+fn mach_checksum(data: &mut [u8], bits: u32, fix: bool) -> Option<(i32, String, String)> {
+    let l = mach_layout(data, bits)?;
+    let (base, cs_size) = l.cs?;
+    let base = base as usize;
+    if cs_size < 12 {
+        return None;
+    }
+    let super_magic = mach_rd32(data, base, true)?;
+    let super_length = mach_rd32(data, base + 4, true)?;
+    let super_count = mach_rd32(data, base + 8, true)?;
+    if super_magic != 0xfade_0cc0 || super_length < 12 || super_length as u64 > cs_size {
+        return None;
+    }
+    let max_blobs = (super_length - 12) / 8;
+    let blobs = super_count.min(max_blobs);
+    let mut report = String::new();
+    let mut log = String::new();
+    let mut mismatches = -1i32;
+    for i in 0..blobs {
+        let index_at = base + 12 + i as usize * 8;
+        let (Some(slot_type), Some(blob_offset)) = (
+            mach_rd32(data, index_at, true),
+            mach_rd32(data, index_at + 4, true),
+        ) else {
+            break;
+        };
+        let is_cd = slot_type == 0 || (0x1000..0x1005).contains(&slot_type);
+        if !is_cd || blob_offset >= super_length {
+            continue;
+        }
+        let bad = mach_code_directory_checksum(
+            data,
+            &mut report,
+            &mut log,
+            base + blob_offset as usize,
+            super_length - blob_offset,
+            fix,
+        );
+        if bad >= 0 {
+            mismatches = mismatches.max(0) + bad;
+        }
+    }
+    if mismatches < 0 {
+        // Reference returns -1 but keeps whatever report accumulated;
+        // the CLI prints it before the error. Surface both.
+        return Some((-1, report, log));
+    }
+    Some((mismatches, report, log))
+}
+
+pub fn write_mach0_checksum(data: &mut [u8], fix: bool) -> Option<(i32, String, String)> {
+    mach_checksum(data, 32, fix)
+}
+
+pub fn write_mach064_checksum(data: &mut [u8], fix: bool) -> Option<(i32, String, String)> {
+    mach_checksum(data, 64, fix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,5 +3005,163 @@ mod tests {
         assert!(write_elf_addlib(&mut v, "libnew.so"));
         let (delta, _) = write_elf_scn_resize(&mut elf(32), ".text", 0x80);
         assert_eq!(delta, Some(0x40));
+    }
+    fn macho(bits: u32) -> Vec<u8> {
+        // Minimal thin Mach-O: __TEXT segment + __text section,
+        // one LC_LOAD_DYLIB, symtab with undefined _foo, dyld bind
+        // stream for _foo, zero padding up to the section at 0x400.
+        let mut d = vec![0u8; 0x800];
+        let hdr = if bits == 64 { 32 } else { 28 };
+        d[0..4].copy_from_slice(if bits == 64 {
+            b"\xcf\xfa\xed\xfe"
+        } else {
+            b"\xce\xfa\xed\xfe"
+        });
+        let put = |d: &mut Vec<u8>, off: usize, v: u32| {
+            d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut d, 4, if bits == 64 { 0x0100_000c } else { 12 });
+        put(&mut d, 12, 2);
+        let mut cmds: Vec<u8> = Vec::new();
+        if bits == 64 {
+            let mut seg = vec![0u8; 72 + 80];
+            seg[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+            seg[4..8].copy_from_slice(&(152u32).to_le_bytes());
+            seg[8..14].copy_from_slice(b"__TEXT");
+            seg[40..48].copy_from_slice(&0u64.to_le_bytes());
+            seg[48..56].copy_from_slice(&0x400u64.to_le_bytes());
+            seg[56..60].copy_from_slice(&5u32.to_le_bytes());
+            seg[60..64].copy_from_slice(&5u32.to_le_bytes());
+            seg[64..68].copy_from_slice(&1u32.to_le_bytes());
+            seg[72..78].copy_from_slice(b"__text");
+            seg[88..94].copy_from_slice(b"__TEXT");
+            seg[112..120].copy_from_slice(&0x40u64.to_le_bytes());
+            seg[120..124].copy_from_slice(&0x400u32.to_le_bytes());
+            cmds.extend_from_slice(&seg);
+        } else {
+            let mut seg = vec![0u8; 56 + 68];
+            seg[0..4].copy_from_slice(&1u32.to_le_bytes());
+            seg[4..8].copy_from_slice(&(124u32).to_le_bytes());
+            seg[8..14].copy_from_slice(b"__TEXT");
+            seg[36..40].copy_from_slice(&0x400u32.to_le_bytes());
+            seg[40..44].copy_from_slice(&5u32.to_le_bytes());
+            seg[44..48].copy_from_slice(&5u32.to_le_bytes());
+            seg[48..52].copy_from_slice(&1u32.to_le_bytes());
+            seg[56..62].copy_from_slice(b"__text");
+            seg[72..78].copy_from_slice(b"__TEXT");
+            seg[92..96].copy_from_slice(&0x40u32.to_le_bytes());
+            seg[96..100].copy_from_slice(&0x400u32.to_le_bytes());
+            cmds.extend_from_slice(&seg);
+        }
+        let lib = b"/usr/lib/libfoo.dylib\0";
+        let a = if bits == 64 { 8 } else { 4 };
+        let dylib_size = (24 + lib.len() + a - 1) & !(a - 1);
+        let mut dy = vec![0u8; dylib_size];
+        dy[0..4].copy_from_slice(&0xcu32.to_le_bytes());
+        dy[4..8].copy_from_slice(&(dylib_size as u32).to_le_bytes());
+        dy[8..12].copy_from_slice(&24u32.to_le_bytes());
+        dy[24..24 + lib.len()].copy_from_slice(lib);
+        cmds.extend_from_slice(&dy);
+        // LC_SYMTAB: one undefined _foo at 0x600, strings at 0x640.
+        let mut sym = vec![0u8; 24];
+        for (i, v) in [0x2u32, 24, 0x600, 1, 0x640, 6].iter().enumerate() {
+            sym[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        cmds.extend_from_slice(&sym);
+        // LC_DYLD_INFO_ONLY: bind stream at 0x680.
+        let bind: &[u8] = b"\x11\x40_foo\0\x90\x00";
+        d[0x680..0x680 + bind.len()].copy_from_slice(bind);
+        let mut info = vec![0u8; 48];
+        for (i, v) in [
+            0x8000_0022u32,
+            48,
+            0,
+            0,
+            0x680,
+            bind.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            info[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        cmds.extend_from_slice(&info);
+        put(&mut d, 16, 4);
+        put(&mut d, 20, cmds.len() as u32);
+        d[hdr..hdr + cmds.len()].copy_from_slice(&cmds);
+        // nlist: strx=1, type=N_EXT|N_UNDF, desc=ordinal 1.
+        put(&mut d, 0x600, 1);
+        d[0x604] = 0x01;
+        d[0x606..0x608].copy_from_slice(&0x0100u16.to_le_bytes());
+        d[0x640..0x646].copy_from_slice(b"\0_foo\0");
+        d
+    }
+
+    #[test]
+    fn mach064_write_ops() {
+        let mut d = macho(64);
+        // The 32-bit plugin does not claim a Mach-O 64.
+        assert!(write_mach0_addlib(&mut d.clone(), "/usr/lib/libx.dylib").is_err());
+        let log = write_mach064_addlib(&mut d, "/usr/lib/libnew.dylib").unwrap();
+        assert_eq!(log, None);
+        assert!(d.windows(8).any(|w| w == b"libnew.d"));
+        // Duplicate add is a no-op success.
+        assert!(write_mach064_addlib(&mut d, "/usr/lib/libfoo.dylib").is_ok());
+        // Lib weak/strong.
+        assert_eq!(
+            write_mach064_lib_weak(&mut d, "/usr/lib/libfoo.dylib", true),
+            Ok(())
+        );
+        assert_eq!(
+            write_mach064_lib_weak(&mut d, "/usr/lib/libfoo.dylib", false),
+            Ok(())
+        );
+        assert!(
+            write_mach064_lib_weak(&mut d, "/usr/lib/libnope.dylib", true)
+                .unwrap_err()
+                .unwrap()
+                .contains("not found")
+        );
+        // Symbol weak flips nlist desc and the bind opcode flag.
+        assert_eq!(write_mach064_symbol_weak(&mut d, "foo", true), Ok(()));
+        assert_eq!(mach_rd16(&d, 0x606, false), Some(0x0140));
+        assert_eq!(d[0x681], 0x41);
+        assert_eq!(write_mach064_symbol_weak(&mut d, "foo", false), Ok(()));
+        assert_eq!(mach_rd16(&d, 0x606, false), Some(0x0100));
+        assert_eq!(d[0x681], 0x40);
+        assert!(
+            write_mach064_symbol_weak(&mut d, "nope", true)
+                .unwrap_err()
+                .unwrap()
+                .contains("not found")
+        );
+        // Seg perms stores perms & 7 verbatim (reference quirk).
+        let (initprot, _) =
+            write_mach064_seg_perms(&mut d, "__TEXT", PERM_R | PERM_W | PERM_X).unwrap();
+        assert_eq!(initprot, 7);
+        assert_eq!(write_mach064_seg_perms(&mut d, "__NOPE", PERM_R), Err(None));
+        // No code signature: checksum is the reference's -1.
+        assert_eq!(write_mach064_checksum(&mut d, false), None);
+    }
+
+    #[test]
+    fn mach0_write_ops() {
+        let mut d = macho(32);
+        assert!(write_mach064_addlib(&mut d.clone(), "/usr/lib/libx.dylib").is_err());
+        assert!(write_mach0_addlib(&mut d, "/usr/lib/libnew.dylib").is_ok());
+        assert_eq!(
+            write_mach0_lib_weak(&mut d, "/usr/lib/libfoo.dylib", true),
+            Ok(())
+        );
+        assert_eq!(write_mach0_symbol_weak(&mut d, "foo", true), Ok(()));
+        assert_eq!(mach_rd16(&d, 0x606, false), Some(0x0140));
+        assert!(write_mach0_seg_perms(&mut d, "__TEXT", PERM_R).is_ok());
+        assert_eq!(write_mach0_checksum(&mut d, false), None);
     }
 }

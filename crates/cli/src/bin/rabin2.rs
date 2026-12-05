@@ -217,16 +217,38 @@ fn run_operation(args: &Args, op: &str) -> Result<i32> {
         "a" => match (ptr, ptr2) {
             (Some("l"), Some(lib)) if !lib.is_empty() => {
                 let mut vec = data.clone();
-                if r2bin::write::write_elf_addlib(&mut vec, lib)
-                    || r2bin::write::write_elf64_addlib(&mut vec, lib)
-                {
-                    std::fs::write(output, &vec)?;
-                    0
+                let elf_ok = r2bin::write::write_elf_addlib(&mut vec, lib)
+                    || r2bin::write::write_elf64_addlib(&mut vec, lib);
+                let mach = if elf_ok {
+                    Ok(None)
                 } else {
-                    eprintln!(
-                        "ERROR: Cannot add library (unsupported format or layout, or invalid name)"
-                    );
-                    1
+                    vec = data.clone();
+                    match r2bin::write::write_mach0_addlib(&mut vec, lib) {
+                        Ok(log) => Ok(log),
+                        Err(e1) => {
+                            vec = data.clone();
+                            r2bin::write::write_mach064_addlib(&mut vec, lib)
+                                .map_err(|e2| e2.or(e1))
+                        }
+                    }
+                };
+                match mach {
+                    Ok(log) => {
+                        if let Some(log) = log {
+                            eprintln!("{log}");
+                        }
+                        std::fs::write(output, &vec)?;
+                        0
+                    }
+                    Err(log) => {
+                        if let Some(log) = log {
+                            eprintln!("{log}");
+                        }
+                        eprintln!(
+                            "ERROR: Cannot add library (unsupported format or layout, or invalid name)"
+                        );
+                        1
+                    }
                 }
             }
             (Some("l"), _) => {
@@ -239,13 +261,29 @@ fn run_operation(args: &Args, op: &str) -> Result<i32> {
         },
         "w" => match (ptr, ptr2) {
             (Some(kind), Some(name)) if !name.is_empty() => {
-                let weak = match kind {
-                    "symweak" => Some(true),
-                    "symstrong" => Some(false),
-                    _ => None,
-                };
-                let result = match weak {
-                    Some(weak) => {
+                let result = match kind {
+                    "weak" | "strong" => {
+                        let weak = kind == "weak";
+                        let mut trial = data.clone();
+                        match r2bin::write::write_mach0_lib_weak(&mut trial, name, weak) {
+                            Ok(()) => {
+                                data = trial;
+                                Ok(())
+                            }
+                            Err(e1) => {
+                                let mut trial = data.clone();
+                                match r2bin::write::write_mach064_lib_weak(&mut trial, name, weak) {
+                                    Ok(()) => {
+                                        data = trial;
+                                        Ok(())
+                                    }
+                                    Err(e2) => Err(e2.or(e1)),
+                                }
+                            }
+                        }
+                    }
+                    "symweak" | "symstrong" => {
+                        let weak = kind == "symweak";
                         let mut trial = data.clone();
                         match r2bin::write::write_elf_symbol_weak(&mut trial, name, weak) {
                             Ok(()) => {
@@ -260,13 +298,36 @@ fn run_operation(args: &Args, op: &str) -> Result<i32> {
                                         data = trial;
                                         Ok(())
                                     }
-                                    Err(e2) => Err(e2.or(e1)),
+                                    Err(e2) => {
+                                        let mut trial = data.clone();
+                                        match r2bin::write::write_mach0_symbol_weak(
+                                            &mut trial, name, weak,
+                                        ) {
+                                            Ok(()) => {
+                                                data = trial;
+                                                Ok(())
+                                            }
+                                            Err(e3) => {
+                                                let mut trial = data.clone();
+                                                match r2bin::write::write_mach064_symbol_weak(
+                                                    &mut trial, name, weak,
+                                                ) {
+                                                    Ok(()) => {
+                                                        data = trial;
+                                                        Ok(())
+                                                    }
+                                                    Err(e4) => Err(e4.or(e3).or(e2).or(e1)),
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    // Mach-O lib weak/strong lands with write_mach0.
-                    _ => Err(None),
+                    _ => {
+                        return Ok(unknown());
+                    }
                 };
                 match result {
                     Ok(()) => {
@@ -295,8 +356,20 @@ fn run_operation(args: &Args, op: &str) -> Result<i32> {
                 } else if arg == "P" {
                     let patched = match r2bin::write::write_elf_seg_perms(&mut data, name, perms) {
                         Ok(v) => Ok(v),
-                        Err(e1) => r2bin::write::write_elf64_seg_perms(&mut data, name, perms)
-                            .map_err(|e2| e2.or(e1)),
+                        Err(e1) => {
+                            match r2bin::write::write_elf64_seg_perms(&mut data, name, perms) {
+                                Ok(v) => Ok(v),
+                                Err(e2) => match r2bin::write::write_mach0_seg_perms(
+                                    &mut data, name, perms,
+                                ) {
+                                    Ok(v) => Ok(v),
+                                    Err(e3) => r2bin::write::write_mach064_seg_perms(
+                                        &mut data, name, perms,
+                                    )
+                                    .map_err(|e4| e4.or(e3).or(e2).or(e1)),
+                                },
+                            }
+                        }
                     };
                     match patched {
                         Ok(_) => {
@@ -359,11 +432,18 @@ fn run_operation(args: &Args, op: &str) -> Result<i32> {
                 let result = r2bin::write::write_pe_checksum(&mut data, fix)
                     .or_else(|| r2bin::write::write_pe64_checksum(&mut data, fix))
                     .or_else(|| r2bin::write::write_elf_checksum(&mut data, fix))
-                    .or_else(|| r2bin::write::write_elf64_checksum(&mut data, fix));
+                    .or_else(|| r2bin::write::write_elf64_checksum(&mut data, fix))
+                    .map(|(n, report)| (n, report, String::new()))
+                    .or_else(|| r2bin::write::write_mach0_checksum(&mut data, fix))
+                    .or_else(|| r2bin::write::write_mach064_checksum(&mut data, fix));
                 match result {
-                    Some((mismatches, report)) => {
+                    Some((mismatches, report, log)) => {
                         print!("{report}");
-                        if fix && mismatches > 0 {
+                        eprint!("{log}");
+                        if mismatches < 0 {
+                            eprintln!("ERROR: No checksums to verify in this file");
+                            1
+                        } else if fix && mismatches > 0 {
                             std::fs::write(output, &data)?;
                             0
                         } else if mismatches > 0 && !fix {

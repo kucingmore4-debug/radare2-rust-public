@@ -1510,3 +1510,20 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   buffer quirk (output unchanged) is kept, and resize/perms
   reject cross-endian while addlib/symbol_weak/checksum are
   endian-aware.
+
+## Round 58 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 56, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 58 instead lands write_mach0 +
+  write_mach064 + io treebuf (332 -> 335/558), completing all
+  write_* bin plugins. Mach-O addlib/lib_weak/symbol_weak/
+  seg_perms/checksum are in `crates/bin/src/write.rs`, wired to
+  `rabin2 -O`; the reference accepts only chained-fixups header
+  version 0 (`Unsupported fixups version: 1` otherwise), and
+  seg_perms stores `perms & 7` verbatim. treebuf is an unbounded
+  0xff-fill sparse backend at the exact `treebuf://` URI.

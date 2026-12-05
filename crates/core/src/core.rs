@@ -87,7 +87,7 @@ impl Core {
     /// opens map the file instead of reading it in: parsing and
     /// scanning then touch only the pages they need, and no copy of
     /// the whole file is ever held. A `gzip://`, `ihex://`, `srec://`,
-    /// `cyclic://`, `bits://`, `ar://` or `lib://` URI opens through
+    /// `cyclic://`, `bits://`, `ar://`, `lib://` or `treebuf://` URI opens through
     /// the matching IO plugin instead.
     pub fn open(path: impl AsRef<Path>, write: bool) -> Result<Self> {
         Self::open_with_bin(path, write, true)
@@ -112,6 +112,7 @@ impl Core {
             || path_str.starts_with("bits://")
             || path_str.starts_with("ar://")
             || path_str.starts_with("lib://")
+            || path_str == "treebuf://"
         {
             r2io::backend::open_uri(&path_str)?
         } else if write {

@@ -4,13 +4,13 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-332 / 558 done.
+335 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 87 / 95 done (includes 9 demanglers and 11 writers/extractors)
-- IO backends: 13 / 53 done
+- Binary formats: 89 / 95 done (includes 9 demanglers and 11 writers/extractors)
+- IO backends: 14 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
 - Debug backends: 0 / 13 done
@@ -246,8 +246,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] wasm (round 21; sections/symbols/imports/exports/entry/strings verified vs reference on synthetic fixtures; diff_probe.py 66/66)
 - [x] write_elf (round 57; scn_resize/scn_perms/seg_perms/rpath_del/entry/addlib/symbol_weak/checksum in crates/bin/src/write.rs, wired to `rabin2 -O e/r/R/a/w/p/P/c`; diff_probe.py 169/169)
 - [x] write_elf64 (round 57; 64-bit twin of write_elf, same ops incl. BE addlib/symbol_weak/checksum and cross-endian resize/perms rejection; diff_probe.py 169/169)
-- [ ] write_mach0
-- [ ] write_mach064
+- [x] write_mach0 (round 58; addlib/lib_weak/symbol_weak/seg_perms/checksum in crates/bin/src/write.rs, wired to `rabin2 -O a/l/...`, `w/weak|strong|symweak|symstrong/...`, `P/...`, `c[/fix]`; diff_probe.py 146/146 with write_mach064 + treebuf)
+- [x] write_mach064 (round 58; 64-bit twin of write_mach0, same ops incl. BE64; diff_probe.py 146/146)
 - [x] write_pe (round 56; scn_perms + checksum in crates/bin/src/write.rs, wired to `rabin2 -O p/...`/`-O c[/fix]`; diff_probe.py 22/22 with write_pe64/xtr_dyldcache)
 - [x] write_pe64 (round 56; PE32+ magic-gated twin of write_pe, same scn_perms/checksum; diff_probe.py 22/22)
 - [x] xbe (round 53; retail/debug/Chihiro XOR entry + kernel thunk symbols, sections; diff_probe.py 55/55; libs have no BinFile field)
@@ -305,7 +305,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] sysgdb
 - [ ] tap
 - [ ] tcpslurp
-- [ ] treebuf
+- [x] treebuf (round 58; unbounded sparse backend, 0xff fill, exact `treebuf://` URI, `reset` system command in crates/io/src/backend.rs; diff_probe.py 146/146 with write_mach0/64)
 - [ ] uf2
 - [ ] w32
 - [ ] w32dbg

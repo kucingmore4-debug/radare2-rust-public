@@ -11,7 +11,7 @@ pub mod map;
 pub use backend::FdBackend;
 pub use backend::{
     ArBackend, CyclicBackend, FileBackend, GzipBackend, IoBackend, MemoryBackend, MmapBackend,
-    NullBackend, SparseBackend,
+    NullBackend, SparseBackend, TreebufBackend,
 };
 pub use bits::BitsBackend;
 pub use error::{Error, Result};
