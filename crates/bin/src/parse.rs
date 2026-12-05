@@ -91,6 +91,8 @@ pub fn parse_forced(data: &[u8], name: &str) -> Result<BinFile> {
         }
         "dis" => from_dis(data).ok_or_else(|| Error::Unsupported("not a dis file".into()))?,
         "pcap" => from_pcap(data).ok_or_else(|| Error::Unsupported("not a pcap file".into()))?,
+        "som" => from_som(data).ok_or_else(|| Error::Unsupported("not a som file".into()))?,
+        "vsf" => from_vsf(data).ok_or_else(|| Error::Unsupported("not a vsf file".into()))?,
         _ => return parse_light(data),
     };
     fill_entries(&mut bin);
@@ -982,6 +984,447 @@ pub fn pcap_command(
     }
 }
 
+/// HP PA-RISC SOM (`libr/bin/p/bin_som.c` + `format/som/som.c`):
+/// big-endian 128-byte header, spaces/subspaces (sections),
+/// symbols, and the `$SHLIB_INFO$` dynamic-loader header carrying
+/// imports. Base address is the reference `SOM_BADDR`.
+fn is_som(data: &[u8]) -> bool {
+    data.len() >= 4
+        && matches!(
+            rd16be0(data, 2),
+            0x0106 | 0x0107 | 0x0108 | 0x0109 | 0x010b | 0x010d | 0x010e
+        )
+}
+
+fn som_name(table: Option<&[u8]>, table_size: u32, off: u32) -> Option<String> {
+    let table = table?;
+    if off >= table_size {
+        return None;
+    }
+    let bytes = table.get(off as usize..)?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+fn som_table(data: &[u8], loc: u32, size: u32) -> Option<&[u8]> {
+    if loc == 0 || size == 0 || size > (1 << 24) {
+        return None;
+    }
+    let (loc, size) = (loc as usize, size as usize);
+    if loc >= data.len() || size > data.len() - loc {
+        return None;
+    }
+    data.get(loc..loc + size)
+}
+
+fn from_som(data: &[u8]) -> Option<BinFile> {
+    if !is_som(data) || data.len() < 128 {
+        return None;
+    }
+    const BADDR: u64 = 0xc000_0000;
+    let be32 = |off: usize| rd32be0(data, off);
+    let system_id = rd16be0(data, 0);
+    let magic = rd16be0(data, 2);
+    let version_id = be32(4);
+    let (entry_space, entry_subspace, entry_offset) = (be32(16), be32(20), be32(24));
+    let space_strings_size = be32(72);
+    let symbol_strings_size = be32(112);
+    let space_strings = som_table(data, be32(68), space_strings_size);
+    let symbol_strings = som_table(data, be32(108), symbol_strings_size);
+
+    // Spaces: only their count matters (entry validation).
+    let mut spaces = 0usize;
+    if be32(48) > 0 && be32(48) < 1024 {
+        for i in 0..be32(48) as usize {
+            if data
+                .get(be32(44) as usize + i * 32..be32(44) as usize + i * 32 + 32)
+                .is_none()
+            {
+                break;
+            }
+            spaces += 1;
+        }
+    }
+    // Subspaces: (flags, file_loc, init_len, start, length, name).
+    let mut subspaces: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::new();
+    if be32(56) > 0 && be32(56) < 4096 {
+        for i in 0..be32(56) as usize {
+            let off = be32(52) as usize + i * 40;
+            if data.get(off..off + 40).is_none() {
+                break;
+            }
+            subspaces.push((
+                be32(off + 4),
+                be32(off + 8),
+                be32(off + 12),
+                be32(off + 16),
+                be32(off + 20),
+                be32(off + 28),
+            ));
+        }
+    }
+
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Som,
+            arch: if system_id == 2 && version_id == 1 {
+                Arch::M68k
+            } else {
+                Arch::Hppa
+            },
+            bits: 32,
+            endian: Endian::Big,
+            entry: 0,
+            is_lib: !matches!(magic, 0x0106 | 0x0107),
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+
+    for &(flags, file_loc, _init_len, start, length, name) in &subspaces {
+        let is_data = flags & (1 << 16) == 0;
+        out.sections.push(Section {
+            name: som_name(space_strings, space_strings_size, name)
+                .unwrap_or_else(|| format!("subspace_{name}")),
+            vaddr: start as u64 + BADDR,
+            paddr: file_loc as u64,
+            size: length as u64,
+            vsize: length as u64,
+            // Reference quirk: data subspaces get RX, code RWX.
+            perm: if is_data { Perm::RX } else { Perm::RWX },
+            flags: 0,
+            is_segment: false,
+            is_data,
+        });
+    }
+
+    if (entry_space as usize) < spaces && (entry_subspace as usize) < subspaces.len() {
+        let paddr = subspaces[entry_subspace as usize].1 as u64 + entry_offset as u64;
+        let vaddr = paddr + BADDR;
+        if let Some(info) = &mut out.info {
+            info.entry = vaddr;
+        }
+        out.entries.push(Entry {
+            baddr: BADDR,
+            ..Entry::program(paddr, vaddr)
+        });
+    }
+
+    // Symbols.
+    if be32(96) > 0 && be32(96) < 65536 {
+        for i in 0..be32(96) as usize {
+            let off = be32(92) as usize + i * 16;
+            let Some(rec) = data.get(off..off + 16) else {
+                break;
+            };
+            // Reference loads unnamed symbols by default (rabin2
+            // shows empty/unknown names, sym_<off> without a table).
+            let name = som_name(symbol_strings, symbol_strings_size, be32(off))
+                .unwrap_or_else(|| format!("sym_{}", be32(off)));
+            out.symbols.push(Symbol {
+                name,
+                addr: be32(off + 8) as u64 + BADDR,
+                size: 0,
+                kind: match rec[12] {
+                    3..=6 => SymbolKind::Func,
+                    2 | 7 => SymbolKind::Object,
+                    _ => SymbolKind::Unknown,
+                },
+                bind: if rec[13] == 1 {
+                    SymbolBind::Local
+                } else {
+                    SymbolBind::Global
+                },
+                is_import: false,
+            });
+        }
+    }
+
+    // Dynamic-loader header in the `$SHLIB_INFO$` subspace: imports.
+    if space_strings.is_some() {
+        let dl = subspaces.iter().find(|s| {
+            som_name(space_strings, space_strings_size, s.5).as_deref() == Some("$SHLIB_INFO$")
+        });
+        if let Some(&(_, dl_base, dl_len, _, _, _)) = dl {
+            let (dl_base, dl_len) = (dl_base as usize, dl_len as usize);
+            if dl_len >= 0x70 && data.get(dl_base..dl_base + 0x70).is_some() {
+                let dl32 = |off: usize| rd32be0(data, dl_base + off);
+                let str_size = dl32(44);
+                let dl_strings = if str_size > 0 && (dl32(40) as usize) < dl_len {
+                    let str_off = dl_base + dl32(40) as usize;
+                    let max_len = (dl_base + dl_len).saturating_sub(str_off);
+                    som_table(data, str_off as u32, str_size.min(max_len as u32))
+                } else {
+                    None
+                };
+                let dl_strings_size = dl_strings.map_or(0, |t| t.len() as u32);
+                let (count, loc) = (dl32(20), dl32(16) as usize);
+                if count > 0 && count < 1024 && loc < dl_len && dl_strings.is_some() {
+                    let list_off = dl_base + loc;
+                    let avail = (dl_base + dl_len).saturating_sub(list_off);
+                    let n = (count as usize).min(avail / 8);
+                    for i in 0..n {
+                        let off = list_off + i * 8;
+                        if data.get(off..off + 8).is_none() {
+                            break;
+                        }
+                        let name_off = rd32be0(data, off);
+                        if name_off == u32::MAX {
+                            continue;
+                        }
+                        out.imports.push(Import {
+                            name: som_name(dl_strings, dl_strings_size, name_off)
+                                .unwrap_or_else(|| format!("import_{name_off}")),
+                            lib: String::new(),
+                            addr: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+const VSF_SYMBOLS: &[(u16, &str)] = &[
+    (0xd000, "VIC_SPR0_X"),
+    (0xd001, "VIC_SPR0_Y"),
+    (0xd002, "VIC_SPR1_X"),
+    (0xd003, "VIC_SPR1_Y"),
+    (0xd004, "VIC_SPR2_X"),
+    (0xd005, "VIC_SPR2_Y"),
+    (0xd006, "VIC_SPR3_X"),
+    (0xd007, "VIC_SPR3_Y"),
+    (0xd008, "VIC_SPR4_X"),
+    (0xd009, "VIC_SPR4_Y"),
+    (0xd00a, "VIC_SPR5_X"),
+    (0xd00b, "VIC_SPR5_Y"),
+    (0xd00c, "VIC_SPR6_X"),
+    (0xd00d, "VIC_SPR6_Y"),
+    (0xd00e, "VIC_SPR7_X"),
+    (0xd00f, "VIC_SPR7_Y"),
+    (0xd010, "VIC_SPR_HI_X"),
+    (0xd015, "VIC_SPR_ENA"),
+    (0xd017, "VIC_SPR_EXP_Y"),
+    (0xd01d, "VIC_SPR_EXP_X"),
+    (0xd01c, "VIC_SPR_MCOLOR"),
+    (0xd01b, "VIC_SPR_BG_PRIO"),
+    (0xd025, "VIC_SPR_MCOLOR0"),
+    (0xd026, "VIC_SPR_MCOLOR1"),
+    (0xd027, "VIC_SPR0_COLOR"),
+    (0xd028, "VIC_SPR1_COLOR"),
+    (0xd029, "VIC_SPR2_COLOR"),
+    (0xd02a, "VIC_SPR3_COLOR"),
+    (0xd02b, "VIC_SPR4_COLOR"),
+    (0xd02c, "VIC_SPR5_COLOR"),
+    (0xd02d, "VIC_SPR6_COLOR"),
+    (0xd02e, "VIC_SPR7_COLOR"),
+    (0xd011, "VIC_CTRL1"),
+    (0xd016, "VIC_CTRL2"),
+    (0xd012, "VIC_HLINE"),
+    (0xd013, "VIC_LPEN_X"),
+    (0xd014, "VIC_LPEN_Y"),
+    (0xd018, "VIC_VIDEO_ADR"),
+    (0xd019, "VIC_IRR"),
+    (0xd01a, "VIC_IMR"),
+    (0xd020, "VIC_BORDERCOLOR"),
+    (0xd021, "VIC_BG_COLOR0"),
+    (0xd022, "VIC_BG_COLOR1"),
+    (0xd023, "VIC_BG_COLOR2"),
+    (0xd024, "VIC_BG_COLOR3"),
+    (0xd02f, "VIC_KBD_128"),
+    (0xd030, "VIC_CLK_128"),
+    (0xd400, "SID_S1Lo"),
+    (0xd401, "SID_S1Hi"),
+    (0xd402, "SID_PB1Lo"),
+    (0xd403, "SID_PB1Hi"),
+    (0xd404, "SID_Ctl1"),
+    (0xd405, "SID_AD1"),
+    (0xd406, "SID_SUR1"),
+    (0xd407, "SID_S2Lo"),
+    (0xd408, "SID_S2Hi"),
+    (0xd409, "SID_PB2Lo"),
+    (0xd40a, "SID_PB2Hi"),
+    (0xd40b, "SID_Ctl2"),
+    (0xd40c, "SID_AD2"),
+    (0xd40d, "SID_SUR2"),
+    (0xd40e, "SID_S3Lo"),
+    (0xd40f, "SID_S3Hi"),
+    (0xd410, "SID_PB3Lo"),
+    (0xd411, "SID_PB3Hi"),
+    (0xd412, "SID_Ctl3"),
+    (0xd413, "SID_AD3"),
+    (0xd414, "SID_SUR3"),
+    (0xd415, "SID_FltLo"),
+    (0xd416, "SID_FltHi"),
+    (0xd417, "SID_FltCtl"),
+    (0xd418, "SID_Amp"),
+    (0xd419, "SID_ADConv1"),
+    (0xd41a, "SID_ADConv2"),
+    (0xd41b, "SID_Noise"),
+    (0xd41c, "SID_Read3"),
+    (0xd600, "VDC_INDEX"),
+    (0xd601, "VDC_DATA"),
+    (0xdc00, "CIA1_PRA"),
+    (0xdc01, "CIA1_PRB"),
+    (0xdc02, "CIA1_DDRA"),
+    (0xdc03, "CIA1_DDRB"),
+    (0xdc08, "CIA1_TOD10"),
+    (0xdc09, "CIA1_TODSEC"),
+    (0xdc0a, "CIA1_TODMIN"),
+    (0xdc0b, "CIA1_TODHR"),
+    (0xdc0d, "CIA1_ICR"),
+    (0xdc0e, "CIA1_CRA"),
+    (0xdc0f, "CIA1_CRB"),
+    (0xdd00, "CIA2_PRA"),
+    (0xdd01, "CIA2_PRB"),
+    (0xdd02, "CIA2_DDRA"),
+    (0xdd03, "CIA2_DDRB"),
+    (0xdd08, "CIA2_TOD10"),
+    (0xdd09, "CIA2_TODSEC"),
+    (0xdd0a, "CIA2_TODMIN"),
+    (0xdd0b, "CIA2_TODHR"),
+    (0xdd0d, "CIA2_ICR"),
+    (0xdd0e, "CIA2_CRA"),
+    (0xdd0f, "CIA2_CRB"),
+];
+
+/// VICE snapshot (`libr/bin/p/bin_vsf.c`): C64/C128 machine header,
+/// then length-prefixed modules; ROM/RAM sections, fixed I/O
+/// symbols, entry from MAINCPU pc.
+fn is_vsf(data: &[u8]) -> bool {
+    data.starts_with(b"VICE Snapshot File\x1a")
+}
+
+fn from_vsf(data: &[u8]) -> Option<BinFile> {
+    if !is_vsf(data) || data.len() < 21 {
+        return None;
+    }
+    let machine = &data[21..data.len().min(41)];
+    let c128 = if machine.starts_with(b"C64") {
+        false
+    } else if machine.starts_with(b"C128") {
+        true
+    } else {
+        return None;
+    };
+    let mut offset = 37usize;
+    if data
+        .get(offset..offset + 14)
+        .is_some_and(|v| &v[..13] == b"VICE Version\x1a")
+    {
+        offset += 21;
+    }
+    let (mut mem, mut rom, mut pc) = (0u64, 0u64, None);
+    while offset < data.len() {
+        let hdr = data.get(offset..offset + 22)?;
+        let name = &hdr[..16];
+        let (major, length) = (hdr[16], rd32le0(hdr, 18) as usize);
+        if length == 0 {
+            break;
+        }
+        let body = (offset + 22) as u64;
+        if major == 0 {
+            if (name.starts_with(b"C64MEM") && !name.starts_with(b"C64MEMHACKS"))
+                || name.starts_with(b"C128MEM")
+            {
+                mem = body;
+            } else if name.starts_with(b"C64ROM") || name.starts_with(b"C128ROM") {
+                rom = body;
+            }
+        } else if major == 1 && name.starts_with(b"MAINCPU") {
+            pc = data
+                .get(offset + 22..offset + 22 + 19)
+                .map(|cpu| rd16le0(cpu, 8) as u64);
+        }
+        offset += length;
+    }
+    let mem_off: u64 = if c128 { 12 } else { 4 };
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Vsf,
+            arch: Arch::M6502,
+            bits: 8,
+            endian: Endian::Little,
+            entry: pc.unwrap_or(0),
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+    let add = |out: &mut BinFile, name: &str, paddr: u64, size: u64, vaddr: u64, perm: Perm| {
+        out.sections.push(Section {
+            name: name.to_string(),
+            vaddr,
+            paddr,
+            size,
+            vsize: size,
+            perm,
+            flags: 0,
+            is_segment: false,
+            is_data: false,
+        });
+    };
+    if rom != 0 {
+        if !c128 {
+            add(&mut out, "BASIC", rom + 8192, 8192, 0xa000, Perm::RX);
+            add(&mut out, "KERNAL", rom, 8192, 0xe000, Perm::RX);
+        } else {
+            add(&mut out, "BASIC", rom + 8192, 28 * 1024, 0x4000, Perm::RX);
+            add(
+                &mut out,
+                "MONITOR",
+                rom + 8192 + 28 * 1024,
+                4096,
+                0xb000,
+                Perm::RX,
+            );
+            add(&mut out, "EDITOR", rom + 40960, 4096, 0xc000, Perm::RX);
+            add(&mut out, "KERNAL", rom, 8192, 0xe000, Perm::RX);
+        }
+    }
+    if mem != 0 {
+        if !c128 {
+            add(&mut out, "RAM", mem + mem_off, 64 * 1024, 0, Perm::RWX);
+        } else {
+            add(
+                &mut out,
+                "RAM BANK 0",
+                mem + mem_off,
+                64 * 1024,
+                0,
+                Perm::RWX,
+            );
+            add(
+                &mut out,
+                "RAM BANK 1",
+                mem + mem_off + 64 * 1024,
+                64 * 1024,
+                0,
+                Perm::RWX,
+            );
+        }
+    }
+    for &(addr, name) in VSF_SYMBOLS {
+        out.symbols.push(Symbol {
+            name: name.to_string(),
+            addr: addr as u64,
+            size: 2,
+            kind: SymbolKind::Unknown,
+            bind: SymbolBind::Unknown,
+            is_import: false,
+        });
+        let _ = mem + mem_off + addr as u64; // reference paddr
+    }
+    out.entries
+        .push(Entry::program(mem + mem_off, pc.unwrap_or(0)));
+    Some(out)
+}
+
 /// Virtual address to file offset through the section table, or
 /// `None` when no section holds the address.
 fn v2p(sections: &[Section], vaddr: u64) -> Option<u64> {
@@ -1066,6 +1509,9 @@ fn fill_entries(bin: &mut BinFile) {
             // out of range); PCAP has no entries callback.
             | BinFormat::Dis
             | BinFormat::Pcap
+            // SOM entries are explicit (empty without spaces).
+            | BinFormat::Som
+            | BinFormat::Vsf
     ) {
         return;
     }
@@ -1126,6 +1572,17 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // Packet capture: pcap magic (either endian, usec/nsec).
     if is_pcap(data)
         && let Some(f) = from_pcap(data)
+    {
+        return Ok(vec![f]);
+    }
+    // HP SOM: magic at +2; VICE snapshot magic string.
+    if is_som(data)
+        && let Some(f) = from_som(data)
+    {
+        return Ok(vec![f]);
+    }
+    if is_vsf(data)
+        && let Some(f) = from_vsf(data)
     {
         return Ok(vec![f]);
     }
@@ -14258,6 +14715,88 @@ mod tests {
         assert_eq!(bin.info.as_ref().unwrap().endian, Endian::Big);
         assert_eq!(bin.symbols.len(), 1);
         assert!(bin.symbols[0].name.contains("raw IP"));
+    }
+
+    #[test]
+    fn som_and_vsf() {
+        // Minimal SOM: header + 1 space + 1 code subspace + strings.
+        let mut som = vec![0u8; 512];
+        som[2..4].copy_from_slice(&0x0107u16.to_be_bytes());
+        let be32 =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        be32(&mut som, 4, 2); // version
+        be32(&mut som, 24, 0x10); // entry offset
+        be32(&mut som, 44, 128);
+        be32(&mut som, 48, 1); // spaces
+        be32(&mut som, 52, 160);
+        be32(&mut som, 56, 1); // subspaces
+        be32(&mut som, 68, 200);
+        be32(&mut som, 72, 7); // "$TEXT$\0"
+        be32(&mut som, 92, 220);
+        be32(&mut som, 96, 1); // symbols
+        be32(&mut som, 108, 240);
+        be32(&mut som, 112, 5); // "main\0"
+        // subspace: code-only+loadable, file 0x100, start 0, len 0x40
+        be32(&mut som, 164, (1 << 16) | (1 << 21));
+        be32(&mut som, 168, 0x100);
+        be32(&mut som, 172, 0x40);
+        be32(&mut som, 180, 0x40);
+        som[200..207].copy_from_slice(b"$TEXT$\0");
+        be32(&mut som, 228, 0x10); // symbol value
+        som[232] = 3; // ST_CODE
+        som[240..245].copy_from_slice(b"main\0");
+        let bin = parse(&som).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Som));
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!(
+            (info.arch, info.bits, info.endian),
+            (Arch::Hppa, 32, Endian::Big)
+        );
+        assert_eq!(bin.sections[0].name, "$TEXT$");
+        assert_eq!(bin.sections[0].vaddr, 0xc000_0000);
+        assert_eq!(bin.entries[0].paddr, 0x110);
+        assert_eq!(bin.entries[0].vaddr, 0xc000_0110);
+        assert_eq!(bin.symbols[0].name, "main");
+        assert_eq!(bin.symbols[0].kind, SymbolKind::Func);
+        // Short SOM is not claimed.
+        assert_ne!(
+            parse(&som[..64]).ok().and_then(|b| b.format()),
+            Some(BinFormat::Som)
+        );
+
+        // Minimal C64 VSF: MAINCPU + C64MEM + C64ROM modules.
+        fn module(name: &[u8], major: u8, body: &[u8]) -> Vec<u8> {
+            let mut m = name.to_vec();
+            m.resize(16, 0);
+            m.push(major);
+            m.push(0);
+            m.extend_from_slice(&((22 + body.len()) as u32).to_le_bytes());
+            m.extend_from_slice(body);
+            m
+        }
+        let mut vsf = b"VICE Snapshot File\x1a\x02\x00C64".to_vec();
+        vsf.resize(37, 0);
+        let mut cpu = vec![0u8; 19];
+        cpu[8..10].copy_from_slice(&0x0801u16.to_le_bytes());
+        vsf.extend(module(b"MAINCPU", 1, &cpu));
+        vsf.extend(module(b"C64MEM", 0, &vec![0u8; 4 + 65536]));
+        vsf.extend(module(b"C64ROM", 0, &vec![0u8; 20480]));
+        let bin = parse(&vsf).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Vsf));
+        let info = bin.info.as_ref().unwrap();
+        assert_eq!((info.arch, info.bits), (Arch::M6502, 8));
+        let secs: Vec<_> = bin.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(secs, ["BASIC", "KERNAL", "RAM"]);
+        assert_eq!(bin.entries[0].vaddr, 0x0801);
+        assert_eq!(bin.symbols.len(), 100);
+        assert_eq!(bin.symbols[0].name, "VIC_SPR0_X");
+        // Unsupported machine is not claimed.
+        let mut pet = vsf.clone();
+        pet[21..24].copy_from_slice(b"PET");
+        assert_ne!(
+            parse(&pet).ok().and_then(|b| b.format()),
+            Some(BinFormat::Vsf)
+        );
     }
 
     fn elf64_minimal() -> Vec<u8> {

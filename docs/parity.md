@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-316 / 558 done.
+318 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 71 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 73 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -236,12 +236,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] sfc
 - [x] smd
 - [x] sms
-- [ ] som
+- [x] som
 - [ ] symbols
 - [x] te
 - [x] tic
 - [x] uf2
-- [ ] vsf
+- [x] vsf
 - [x] wad
 - [x] wasm (round 21; sections/symbols/imports/exports/entry/strings verified vs reference on synthetic fixtures; diff_probe.py 66/66)
 - [ ] write_elf

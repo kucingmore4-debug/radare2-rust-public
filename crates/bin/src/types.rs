@@ -67,6 +67,8 @@ pub enum BinFormat {
     Prj,
     Dis,
     Pcap,
+    Som,
+    Vsf,
     Null,
 }
 
@@ -136,6 +138,8 @@ impl BinFormat {
             BinFormat::Prj => "prj",
             BinFormat::Dis => "dis",
             BinFormat::Pcap => "pcap",
+            BinFormat::Som => "som",
+            BinFormat::Vsf => "vsf",
             BinFormat::Null => "null",
         }
     }
@@ -148,6 +152,8 @@ impl BinFormat {
             BinFormat::Avr => 8,
             BinFormat::Prg => 8,
             BinFormat::Dis => 32,
+            BinFormat::Som => 32,
+            BinFormat::Vsf => 8,
             BinFormat::Bios => 16,
             BinFormat::Sfc => 16,
             BinFormat::Tic => 16,
@@ -224,6 +230,7 @@ pub enum Arch {
     Dalvik,
     Java,
     Dis,
+    Hppa,
     Any,
     Unknown(u32),
 }
@@ -259,6 +266,7 @@ impl Arch {
             Arch::Dalvik => "dalvik".into(),
             Arch::Java => "java".into(),
             Arch::Dis => "dis".into(),
+            Arch::Hppa => "hppa".into(),
             Arch::Any => "any".into(),
             Arch::Unknown(v) => format!("unknown({v:#x})"),
         }
