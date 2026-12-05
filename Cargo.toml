@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+exclude = ["fuzz"]
+members = [
+  "crates/util", "crates/core", "crates/io", "crates/bin",
+  "crates/arch", "crates/anal", "crates/esil", "crates/debug",
+  "crates/search", "crates/hash", "crates/crypto", "crates/shell",
+  "crates/ghidra", "crates/symbolic", "crates/ffi", "crates/cli",
+]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+[workspace.dependencies]
+r2util = { path = "crates/util" }
+r2core = { path = "crates/core" }
+r2io = { path = "crates/io" }
+r2bin = { path = "crates/bin" }
+r2arch = { path = "crates/arch" }
+r2anal = { path = "crates/anal" }
+r2search = { path = "crates/search" }
+r2crypto = { path = "crates/crypto" }
+r2hash = { path = "crates/hash" }
+r2shell = { path = "crates/shell" }
+r2ghidra = { path = "crates/ghidra" }
+r2ffi = { path = "crates/ffi" }
+memmap2 = "0.9"
+goblin = "0.10"
+capstone = "0.14"
+rayon = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+# sha2 0.11, only for ed25519-dalek 3's hazmat::raw_sign (digest 0.11)
+sha2-011 = { package = "sha2", version = "0.11" }
+blowfish = "0.9"
+serpent = "0.2"
+ed25519-dalek = { version = "3", features = ["hazmat"] }
+byteorder = "1"
+lz4_flex = "0.11"
+crc32fast = "1.4"
+criterion = "0.5"
+cpp_demangle = "0.6"
+rustc-demangle = "0.1"
+flate2 = "1"
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
+panic = "abort"

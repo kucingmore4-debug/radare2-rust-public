@@ -1,0 +1,63 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 3 runs, 1 warmup, alternating per fixture",
+    "note": "main = HEAD 6ceaa07 capstone 0.14; cs013 = same tree, capstone 0.13, sh/tricore/6502_cs stubbed, disasm_all tolerant-short (no disasm_iter in 0.13)",
+    "loadavg_start": 1.79,
+    "date": "2026-12-03 22:40 UTC",
+    "loadavg_end": 1.03
+  },
+  "fixtures": {
+    "arm64-v8a/libgame.so": {
+      "cs014": {
+        "ms": 1491.4889087599997,
+        "std_ms": 45.80089794640121,
+        "rss_mib": 36.921875
+      },
+      "cs013": {
+        "ms": 1032.1385522933333,
+        "std_ms": 46.886610609217264,
+        "rss_mib": 97.95052083333333
+      },
+      "delta_pct_014_vs_013": 44.504718426225324
+    },
+    "arm64-v8a/libcocos2dcpp.so": {
+      "cs014": {
+        "ms": 7449.78496754,
+        "std_ms": 234.8618260233638,
+        "rss_mib": 158.25390625
+      },
+      "cs013": {
+        "ms": 5578.878087893333,
+        "std_ms": 232.8826542620865,
+        "rss_mib": 217.74739583333334
+      },
+      "delta_pct_014_vs_013": 33.53553976572285
+    },
+    "arm64-v8a/libUE4.so": {
+      "cs014": {
+        "ms": 18834.86234775333,
+        "std_ms": 358.92686795857975,
+        "rss_mib": 386.42578125
+      },
+      "cs013": {
+        "ms": 16897.49800518,
+        "std_ms": 209.70287385774822,
+        "rss_mib": 432.8177083333333
+      },
+      "delta_pct_014_vs_013": 11.465391751958904
+    },
+    "armeabi-v7a/libgame.so": {
+      "cs014": {
+        "ms": 4268.010417426666,
+        "std_ms": 313.7069016430185,
+        "rss_mib": 16.170572916666668
+      },
+      "cs013": {
+        "ms": 2682.3642435133333,
+        "std_ms": 19.204108872072627,
+        "rss_mib": 16.01171875
+      },
+      "delta_pct_014_vs_013": 59.11375301649822
+    }
+  }
+}

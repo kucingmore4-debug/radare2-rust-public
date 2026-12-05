@@ -1,0 +1,36 @@
+[package]
+name = "r2bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Binary format parsing for the radare2 Rust rewrite: ELF, PE, Mach-O, COFF"
+
+[dependencies]
+r2util.workspace = true
+r2io.workspace = true
+r2search.workspace = true
+goblin.workspace = true
+cpp_demangle.workspace = true
+rustc-demangle.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+r2hash.workspace = true
+r2core.workspace = true
+r2anal.workspace = true
+criterion.workspace = true
+lz4_flex.workspace = true
+
+[[bin]]
+name = "r2bininfo"
+path = "src/bin/r2bininfo.rs"
+
+[[test]]
+name = "diff_harness"
+path = "../../tests/diff_harness.rs"
+
+[[bench]]
+harness = false
+name = "parse"
+path = "../../benches/parse.rs"

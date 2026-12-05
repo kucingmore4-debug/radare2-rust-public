@@ -1,0 +1,623 @@
+# Parity checklist
+
+One line per item. `[x]` means implemented and covered by tests in this repo; `[ ]` means not yet done. Counts are from a read of the reference tree (see `docs/status.md` for how they were obtained).
+
+## Summary
+
+249 / 558 done.
+
+- CLI tools: 8 / 19 done
+- Library modules: 14 / 25 done
+- Architectures: 27 / 90 done
+- Binary formats: 66 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- IO backends: 13 / 53 done
+- Assembler plugins: 4 / 42 done
+- Filesystem plugins: 0 / 31 done
+- Debug backends: 0 / 13 done
+- Language plugins: 0 / 17 done
+- Egg plugins: 0 / 6 done
+- Breakpoint plugins: 9 / 9 done
+- Analysis plugins: 0 / 14 done
+- Core plugins: 0 / 5 done
+- ESIL plugins: 3 / 3 done
+- Hash / transform plugins: 51 / 51 done
+- Top-level command letters: 22 / 53 done
+- Config variables: 32 / 32 groups done (756 variables)
+
+## CLI tools (`binr/`)
+- [ ] radare2
+- [x] rabin2
+- [x] radiff2
+- [x] rafind2
+- [ ] rafs2
+- [x] ragg2
+- [x] rahash2
+- [ ] rapatch2
+- [ ] rarun2
+- [ ] rasign2
+- [x] rasm2
+- [ ] ravc2
+- [x] rax2
+- [x] r2agent
+- [ ] r2r
+- [ ] r2pm
+- [ ] r2bb
+- [ ] blob
+- [ ] preload
+
+## Library modules (`libr/`, 25)
+- [ ] anal -> crates/anal
+- [x] arch -> crates/arch
+- [x] asm -> crates/arch
+- [x] bin -> crates/bin
+- [x] bp -> crates/debug
+- [x] config -> crates/core
+- [ ] cons -> crates/core
+- [x] core -> crates/core
+- [x] debug -> crates/debug
+- [ ] egg -> crates/core
+- [x] esil -> crates/esil
+- [x] flag -> crates/core
+- [ ] fs -> crates/io
+- [ ] include -> crates/-
+- [x] io -> crates/io
+- [ ] lang -> crates/shell
+- [ ] magic -> crates/bin
+- [x] main -> crates/cli
+- [x] muta -> crates/crypto
+- [ ] reg -> crates/core
+- [x] search -> crates/search
+- [ ] socket -> crates/io
+- [ ] syscall -> crates/core
+- [x] util -> crates/util
+- [ ] xps -> crates/-
+
+## Architectures (`libr/arch/p/`, 90)
+- [x] 6502
+- [x] 6502_cs
+- [ ] 8051
+- [ ] alpha
+- [ ] amd29k
+- [ ] any_as
+- [ ] any_vasm
+- [ ] arc
+- [x] arm
+- [ ] avr
+- [x] bf
+- [ ] bpf
+- [x] bpf_cs
+- [x] chip8
+- [ ] cil
+- [ ] cosmac
+- [ ] cr16
+- [ ] cris
+- [ ] dalvik
+- [ ] dalvik_ns
+- [ ] dis
+- [ ] e0c62
+- [ ] ebc
+- [x] evm
+- [ ] fslsp
+- [x] gb
+- [ ] h8300
+- [ ] hppa
+- [ ] i4004
+- [x] i8080
+- [x] java (round 25; Arch::Java, 32-bit, regs pc/sp/bp/r0 + l0-l15, fallback decoder over the 256-entry reference opcode table; rasm2 -a java -d battery + pd mnemonic/size exact vs reference, see docs/round25/parity.md)
+- [ ] jdh8
+- [ ] kvx
+- [ ] lanai
+- [ ] lh5801
+- [ ] lm32
+- [ ] loongarch
+- [ ] lua
+- [x] m680x_cs
+- [x] m68k_cs
+- [ ] m68k_gnu
+- [ ] malbolge
+- [ ] mcore
+- [ ] mcs96
+- [x] mips
+- [ ] mips_gnu
+- [ ] msp430
+- [ ] nds32
+- [ ] nios2
+- [ ] null
+- [ ] or1k
+- [ ] pdp11
+- [ ] pic
+- [ ] pickle
+- [x] ppc
+- [x] ppc_cs
+- [ ] ppc_nz
+- [ ] propeller
+- [ ] ptx
+- [ ] pyc
+- [x] riscv
+- [x] riscv_cs
+- [ ] rsp
+- [ ] s1c88
+- [x] s390
+- [ ] s390_gnu
+- [ ] sbpf_cs
+- [ ] sh
+- [x] sh_cs
+- [ ] sm5xx
+- [ ] snes
+- [x] sparc
+- [x] sparc_cs
+- [ ] stm8
+- [x] tms320
+- [ ] tricore
+- [x] tricore_cs
+- [ ] uxn
+- [ ] v810
+- [ ] v850
+- [ ] vax
+- [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
+- [ ] ws
+- [x] x86
+- [ ] x86_nasm
+- [ ] x86_nz
+- [ ] xap
+- [x] xcore_cs
+- [ ] xtensa
+- [x] z80
+
+## Binary formats (`libr/bin/p/bin_*.c`, 95)
+- [x] art (round 15; the reference reports bintype "program", ours "art")
+- [x] avr (round 16; sections/symbols/entry verified vs reference on synthetic fixtures; `-s -j`/`-I` text shapes are the pre-existing workspace-wide gaps)
+- [x] bf
+- [x] bflt
+- [x] bios
+- [x] bootimg (round 16; sections/entry/baddr verified vs reference on a synthetic fixture; the reference reports bintype "image", ours "bootimg")
+- [x] cgc (round 15; the reference reuses its ELF plugin and reports bintype "elf")
+- [x] coff
+- [x] demangle_cxx
+- [x] demangle_dlang
+- [x] demangle_ibmxl
+- [x] demangle_java
+- [x] demangle_msvc
+- [x] demangle_objc
+- [x] demangle_pascal
+- [x] demangle_rust
+- [ ] demangle_swift
+- [x] dex (round 22; header + id tables with reference clamping, class-data walk for field/method symbols, imports for unclaimed methods, onCreate/main entries, table strings; diff_probe.py 42/42 across game/minimal/nocode.dex; reference bintype is "class" (rclass), ours "dex")
+- [ ] dis
+- [x] dmp64
+- [x] dol
+- [x] dyldcache (round 22; subcache header walk, maps, images -> Mach-O sub-binaries with indexed section names, LC_SYMTAB + local symbols, single entry, baddr 0x180000000; diff_probe_dyldcache.py 14/14 vs reference dsc://; reference bintype is "ios" (rclass), ours "dyldcache"; export-trie/function-starts symbols, ObjC classes and -A sub-binary list not ported)
+- [x] elf
+- [x] elf64
+- [ ] fs
+- [x] ftab (round 19; NO live reference plugin — the installed 6.2.7 never registered bin_ftab, see docs/round19/parity.md; verified by repo tests transcribed from bin_ftab.c: sections, entries, arch/bits from GNS1 or ARM hints)
+- [x] gns1 (round 19; bare table + FTAB-wrapped; diff vs reference rabin2 -I/-S/-s/-e: arch arc/16, sections, 2/1 entries; reference bintype is "firmware" (rclass), ours "gns1")
+- [x] hunk
+- [ ] io
+- [x] java (round 25; JVM .class parser: constant pool (incl. double-slot Long/Double), interfaces, fields, methods, class attributes; sections/symbols/imports/entries/strings verified vs reference rabin2 on game/minimal/noattr fixtures; diff_probe.py 89/89)
+- [ ] ldr_linux
+- [x] le (round 20; LX/LE + MZ-wrapped LX, 176-byte header, legal + iterated page sections, resident + non-resident symbols, 6 fixup shapes; diff_probe.py 30/30 across game.le/game2.le/game3.le; reference has no bintype for LE)
+- [ ] lua
+- [x] mach0
+- [x] mach064
+- [x] mbn
+- [x] mclf (round 19; LE + BE fixtures; diff vs reference rabin2 -I/-S/-s/-i/-e/-z: sections, 4/3 symbols, 100 imports, Thumb-cleared entry)
+- [ ] mdmp
+- [ ] mdt
+- [x] menuet (round 15)
+- [x] msx
+- [x] mz
+- [x] ne
+- [x] nes
+- [x] nin3ds (round 15; the reference prints no bintype line)
+- [x] ninds (round 15; the reference prints no bintype line)
+- [x] ningb (round 18; Game Boy ROM: logo check, rombanks, card-type quirk; diff_bin.py 94/94 across all round-18 fixtures)
+- [x] ningba (round 15; the reference prints no bintype line)
+- [x] nro
+- [x] nso (round 16; header/sections/entries verified 5/5 vs reference `r2 -e io.cache=true` — reference rabin2 itself cannot open NSO; MOD0 symbols deferred)
+- [ ] null
+- [x] off
+- [x] omf (round 20; THEADR/LHEADR + LNAMES/SEGDEF/PUBDEF/LEDATA, 16/32-bit, _start entry; diff_probe.py 20/20 across game.omf/game2.omf)
+- [x] p9
+- [ ] pcap
+- [ ] pdb
+- [x] pdp11 (round 18; a.out 0407, two text sections, entry 0x10; diff_bin.py 94/94 across all round-18 fixtures)
+- [x] pe
+- [x] pe64
+- [x] pebble (round 18; Pebble app + resource packs, 256/512-entry tables; diff_bin.py 94/94 across all round-18 fixtures)
+- [x] pef (round 20; "Joy!peff", pwpc, pidata unpacker + reloc bytecode VM, loader imports/exports, main/init/fini entries; diff_probe.py 11/11 on game.pef; reference bintype is "cfm" (rclass), ours "pef")
+- [ ] prg
+- [ ] prj
+- [x] psxexe
+- [x] pyc
+- [ ] qnx
+- [x] rel (round 19; Wii REL v1 + v3; diff vs reference rabin2 -I/-S/-s/-e/-z/-R: sections at vaddr paddr-1, header symbols, ADDR32/REL24/ADDR16 relocs; overlapping imp tables in game2.rel)
+- [x] s390 (round 18; load-module record walk, EBCDIC37 symbols, each symbol reported twice like the reference; diff_bin.py 94/94 across all round-18 fixtures)
+- [x] sfc
+- [x] smd
+- [x] sms
+- [ ] som
+- [ ] symbols
+- [x] te
+- [x] tic
+- [x] uf2
+- [ ] vsf
+- [x] wad
+- [x] wasm (round 21; sections/symbols/imports/exports/entry/strings verified vs reference on synthetic fixtures; diff_probe.py 66/66)
+- [ ] write_elf
+- [ ] write_elf64
+- [ ] write_mach0
+- [ ] write_mach064
+- [ ] write_pe
+- [ ] write_pe64
+- [ ] xbe
+- [x] xcoff64 (round 18; AIX XCOFF64: big-endian headers, section VA placement, aux-symbol skip; diff_bin.py 94/94 across all round-18 fixtures)
+- [x] xnu_kernelcache (round 23; arm64 Mach-O detection MH_FILESET / MH_PIE+prelink, kernel address undecoration, numbered sections, pa2va-gated entry; diff_probe_kc.py 22/22 vs reference rabin2; kexts not ported)
+- [ ] xtac
+- [ ] xtr_dyldcache
+- [ ] xtr_ftab
+- [ ] xtr_pemixed
+- [ ] xtr_xalz
+- [x] z64
+- [x] zimg
+
+## IO backends (`libr/io/p/io_*.c`, 53)
+- [x] ar
+- [ ] bfdbg
+- [x] bits
+- [ ] bochs
+- [ ] content
+- [x] cyclic
+- [ ] debug
+- [x] default
+- [ ] dsc
+- [ ] ebpf
+- [x] fd
+- [ ] gdb
+- [ ] gprobe
+- [x] gzip
+- [ ] haiku
+- [ ] http
+- [x] ihex
+- [ ] isotp
+- [ ] mach
+- [x] malloc
+- [x] mmap
+- [x] null
+- [ ] procpid
+- [ ] ptrace
+- [ ] pvm
+- [ ] qnx
+- [ ] r2k
+- [ ] r2k_linux
+- [ ] r2k_windows
+- [ ] r2pipe
+- [ ] r2web
+- [ ] rap
+- [ ] rbuf
+- [ ] reg
+- [ ] self
+- [ ] serial
+- [ ] shm
+- [ ] socket
+- [x] sparse
+- [x] srec
+- [ ] sysgdb
+- [ ] tap
+- [ ] tcpslurp
+- [ ] treebuf
+- [ ] uf2
+- [ ] w32
+- [ ] w32dbg
+- [ ] windbg
+- [ ] winedbg
+- [ ] winkd
+- [x] xalz (round 16; `xalz://` IO backend via `lz4_flex`, verified 3/3 vs reference `r2` — bytes, size, write round-trip; `xtr_xalz` still open, needs an xtr framework)
+- [ ] xattr
+- [ ] zip
+
+## Assembler plugins (`libr/asm/p/`, 42)
+- [ ] 6502
+- [ ] 8051
+- [ ] arc
+- [x] arm
+- [ ] att2intel
+- [ ] avr
+- [ ] bf
+- [ ] bpf
+- [ ] chip8
+- [ ] cil
+- [ ] cosmac
+- [ ] dalvik
+- [ ] e0c62
+- [ ] evm
+- [ ] gb
+- [ ] h8300
+- [ ] hppa
+- [x] java (round 25; same decoder as arch_java: the reference java asm plugin is the sdb-generated description of the same 256 opcodes; rasm2 -a java -d exact vs reference on the 38-case battery)
+- [ ] lua
+- [ ] m68k
+- [ ] mips
+- [ ] msp430
+- [ ] nds32
+- [ ] null
+- [ ] pickle
+- [ ] ppc
+- [ ] ptx
+- [ ] pyc
+- [ ] riscv
+- [ ] s1c88
+- [ ] s390
+- [ ] sh
+- [ ] sparc
+- [ ] stm8
+- [ ] tms320
+- [ ] tricore
+- [ ] v850
+- [ ] vax
+- [x] wasm (round 27; core mnemonics with immediates + bare thread mnemonics, like reference wasm_asm; diff_probe.py 173/173)
+- [x] x86
+- [ ] xtensa
+- [ ] z80
+
+## Filesystem plugins (`libr/fs/p/`, 31)
+- [ ] apfs
+- [ ] bfs
+- [ ] btrfs
+- [ ] cpio
+- [ ] ext2
+- [ ] fat
+- [ ] fatmacho
+- [ ] fb
+- [ ] fossil
+- [ ] hfs
+- [ ] hfsplus
+- [ ] io
+- [ ] iso9660
+- [ ] jfs
+- [ ] minix
+- [ ] ntfs
+- [ ] p9
+- [ ] posix
+- [ ] r2
+- [ ] reiserfs
+- [ ] sep64
+- [ ] sfs
+- [ ] squashfs
+- [ ] tar
+- [ ] tmp
+- [ ] ubifs
+- [ ] udf
+- [ ] ufs
+- [ ] ufs2
+- [ ] xfs
+- [ ] zip
+
+## Debug backends (`libr/debug/p/`, 13)
+- [ ] bf
+- [ ] bochs
+- [ ] esil
+- [ ] evm
+- [ ] gdb
+- [ ] io
+- [ ] native
+- [ ] null
+- [ ] qnx
+- [ ] rap
+- [ ] rv32ima
+- [ ] windbg
+- [ ] winkd
+
+## Language plugins (`libr/lang/p/`, 17)
+- [ ] asm
+- [ ] c
+- [ ] cpipe
+- [ ] dart
+- [ ] go
+- [ ] lib
+- [ ] nim
+- [ ] pipe
+- [ ] poke
+- [ ] qjs
+- [ ] rust
+- [ ] s
+- [ ] spp
+- [ ] tsc
+- [ ] v
+- [ ] vala
+- [ ] zig
+
+## Egg (shellcode compiler) plugins (`libr/egg/p/`, 6)
+- [ ] egg_bind
+- [ ] egg_cb
+- [ ] egg_exec
+- [ ] egg_nullby
+- [ ] egg_reverse
+- [ ] egg_xor
+
+## Breakpoint plugins (`libr/bp/p/`, 9)
+- [x] bp_arm (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_bf (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_mips (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_null (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_ppc (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_riscv (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_s390x (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_sh (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+- [x] bp_x86 (round 18; breakpoint-bytes table transcribed from libr/bp/p/bp_*.c; source diff 9/9)
+
+## Analysis plugins (`libr/anal/p/`, 14)
+- [ ] anal_a2f
+- [ ] anal_autoname
+- [ ] anal_blaze
+- [ ] anal_callargs
+- [ ] anal_drcov
+- [ ] anal_gopclntab
+- [ ] anal_jmptbl_arm64
+- [ ] anal_jni
+- [ ] anal_null
+- [ ] anal_path
+- [ ] anal_sbpf
+- [ ] anal_six
+- [ ] anal_tcc
+- [ ] anal_thumb
+
+## Core plugins (`libr/core/p/`, 5)
+- [ ] core_agD
+- [ ] core_java
+- [ ] core_prj
+- [ ] core_test
+- [ ] core_writedwarf
+
+## External plugins (not in the reference tree; not counted in the 558)
+- [x] r2ghidra (round 23; external plugin from radareorg/r2ghidra, implemented here as crates/ghidra + `pdg`/`pdgj` in r2shell; small lifter for x86-64/AArch64 straight-line code, if/else, counted loops, calls, returns — no type recovery, alias analysis, or switch reconstruction; stock reference r2 6.2.7 has no pdg plugin installed and prints the r2pm fallback instead; see docs/round23/pdg.md)
+
+## ESIL plugins (`libr/esil/p/`, 3)
+- [x] esil_dummy (round 18; library-level plugin + custom-op dispatch; 10 esil lib tests pass; shell ae/aeL wiring deferred)
+- [x] esil_forth (round 18; library-level plugin, OVER op; 10 esil lib tests pass; shell ae/aeL wiring deferred)
+- [x] esil_null (round 18; library-level plugin; 10 esil lib tests pass; shell ae/aeL wiring deferred)
+
+## Hash / transform plugins (`libr/muta/p/`, 51)
+- [x] muta_add
+- [x] muta_aes
+- [x] muta_aes_cbc
+- [x] muta_aes_wrap
+- [x] muta_base64
+- [x] muta_base91
+- [x] muta_bech32
+- [x] muta_blowfish (round 16; ECB via the `blowfish` crate, `rahash2 -E/-D` verified 38/38 vs reference incl. bad-length zeroes + error text)
+- [x] muta_charset_arabic_iso (round 17; stub: rahash2 -E/-D echo, r2 ps/w via stub update; diff 360/360)
+- [x] muta_charset_arabic_windows (round 17; stub; diff 360/360)
+- [x] muta_charset_ascii (round 17; visible-byte filter, \xNN decode fallback; diff 360/360)
+- [x] muta_charset_ascii_ansi (round 17; stub; diff 360/360)
+- [x] muta_charset_ascii_oem (round 17; stub; diff 360/360)
+- [x] muta_charset_big5 (round 17; stub; diff 360/360)
+- [x] muta_charset_cyrillic_iso (round 17; stub; diff 360/360)
+- [x] muta_charset_cyrillic_windows (round 17; CP1251 table; diff 360/360)
+- [x] muta_charset_ebcdic37 (round 17; 256-byte maps + Unicode table for strict encode; diff 360/360)
+- [x] muta_charset_greek_iso (round 17; stub; diff 360/360)
+- [x] muta_charset_greek_windows (round 17; CP1253 table; diff 360/360)
+- [x] muta_charset_hebrew_iso (round 17; stub; diff 360/360)
+- [x] muta_charset_hebrew_windows (round 17; stub; diff 360/360)
+- [x] muta_charset_hiragana (round 17; stub; diff 360/360)
+- [x] muta_charset_iso8859_1 (round 17; 256-entry table; diff 360/360)
+- [x] muta_charset_iso_646 (round 17; visible-byte filter; diff 360/360)
+- [x] muta_charset_jis7 (round 17; 2-entry table; diff 360/360)
+- [x] muta_charset_katakana (round 17; 12-entry digraph table; diff 360/360)
+- [x] muta_charset_macintosh (round 17; MacRoman table; diff 360/360)
+- [x] muta_charset_pokemon (round 17; 113-entry table; diff 360/360)
+- [x] muta_charset_pokered (round 17; 114-entry table + strict encode; diff 360/360)
+- [x] muta_charset_seven (round 17; 7-bit hex pack/unpack; diff 360/360)
+- [x] muta_cps2 (round 18; faithful port incl. key expansion + S-box optimisation; rahash2 -E/-D diff 48/48 vs reference)
+- [x] muta_crc
+- [x] muta_des
+- [x] muta_ed25519 (round 16; RFC 8032 signing via `ed25519-dalek`, `rahash2 -E` verified vs reference incl. 32-byte seed and 64-byte expanded key)
+- [x] muta_entropy
+- [x] muta_fletcher
+- [x] muta_md4
+- [x] muta_md5
+- [x] muta_null
+- [x] muta_punycode
+- [x] muta_rc
+- [x] muta_rot
+- [x] muta_serpent (round 16; ECB with zero padding via the `serpent` crate, `rahash2 -E/-D` verified vs reference incl. key_length/key_size log lines)
+- [x] muta_sha
+- [x] muta_simplehash
+- [x] muta_sip
+- [x] muta_sm4
+- [x] muta_ssdeep
+- [x] muta_strhash
+- [x] muta_xor
+- [x] muta_xxhash
+
+## Top-level command letters (53)
+- [x] `!`
+- [x] `#`
+- [x] `$`
+- [ ] `%`
+- [x] `*`
+- [x] `+`
+- [x] `-`
+- [x] `.`
+- [x] `/`
+- [ ] `0`
+- [x] `:`
+- [ ] `<`
+- [x] `=`
+- [x] `>`
+- [x] `?`
+- [x] `@`
+- [ ] `A`
+- [ ] `C`
+- [ ] `E`
+- [ ] `H`
+- [ ] `L`
+- [ ] `P`
+- [ ] `R`
+- [ ] `T`
+- [ ] `U`
+- [ ] `V`
+- [ ] `a`
+- [x] `b`
+- [ ] `c`
+- [ ] `d`
+- [x] `e`
+- [x] `f`
+- [ ] `g`
+- [ ] `h`
+- [x] `i`
+- [ ] `j`
+- [ ] `k`
+- [ ] `l`
+- [ ] `m`
+- [x] `o`
+- [x] `p`
+- [x] `q`
+- [ ] `r`
+- [x] `s`
+- [ ] `t`
+- [ ] `u`
+- [ ] `v`
+- [x] `w`
+- [ ] `x`
+- [ ] `y`
+- [ ] `z`
+- [ ] `|`
+- [ ] `~`
+
+## Config variables (`libr/core/cconfig.c`, 756 total)
+
+Grouped by prefix. Individual variables are listed in `docs/config-vars.txt`.
+- [x] `asm` (148 variables)
+- [x] `scr` (91 variables)
+- [x] `anal` (87 variables)
+- [x] `dbg` (49 variables)
+- [x] `bin` (45 variables)
+- [x] `cmd` (38 variables)
+- [x] `graph` (35 variables)
+- [x] `http` (30 variables)
+- [x] `cfg` (26 variables)
+- [x] `esil` (23 variables)
+- [x] `io` (21 variables)
+- [x] `search` (18 variables)
+- [x] `dir` (17 variables)
+- [x] `hex` (17 variables)
+- [x] `zign` (16 variables)
+- [x] `emu` (13 variables)
+- [x] `types` (12 variables)
+- [x] `log` (11 variables)
+- [x] `prj` (11 variables)
+- [x] `gadget` (7 variables)
+- [x] `arch` (6 variables)
+- [x] `file` (5 variables)
+- [x] `pdb` (5 variables)
+- [x] `stack` (5 variables)
+- [x] `zoom` (5 variables)
+- [x] `diff` (4 variables)
+- [x] `lines` (3 variables)
+- [x] `fs` (2 variables)
+- [x] `key` (2 variables)
+- [x] `rap` (2 variables)
+- [x] `time` (2 variables)
+- [x] `hud` (1 variables)
+

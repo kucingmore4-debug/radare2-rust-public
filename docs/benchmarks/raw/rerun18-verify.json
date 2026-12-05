@@ -1,0 +1,1 @@
+{"armeabi-v7a/libcocos2dcpp.so":{"ours":{"ms":11291.1,"rss_mib":132.3}},"armeabi-v7a/libgame.so":{"ours":{"ms":1681.2,"rss_mib":20.9}},"method":"Independent re-measurement of the two arm32 ours-`aaa` legs after the quiet rerun, same binary (bench18 worktree, HEAD 08b6232), hyperfine mean of 3 runs, load 0.97 at start. Confirms the rerun values within 2-3%."}

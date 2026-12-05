@@ -1,0 +1,5122 @@
+//! Hand-written decoders for the most common x86-64 and AArch64 encodings.
+//! Used when the capstone backend is unavailable. Covers the encodings the
+//! assembler in this crate can emit, plus the usual prologue/branch forms.
+
+use crate::error::{Error, Result};
+use crate::{Arch, InsnType, Instruction};
+
+pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
+    match arch {
+        Arch::X86_64 => decode_x86_64(bytes, base),
+        Arch::Aarch64 => decode_aarch64(bytes, base),
+        Arch::M6502 => decode_m6502(bytes, base),
+        Arch::Chip8 => decode_chip8(bytes, base),
+        Arch::Bf => decode_bf(bytes, base),
+        Arch::I8080 => decode_i8080(bytes, base),
+        Arch::Gb => decode_gb(bytes, base),
+        Arch::Z80 => decode_z80(bytes, base),
+        Arch::Bpf => decode_bpf(bytes, base),
+        Arch::Java => decode_java(bytes, base),
+        Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
+        _ => Err(Error::UnsupportedArch(format!(
+            "no fallback decoder for {}",
+            arch.name()
+        ))),
+    }
+}
+
+/// eBPF: capstone 5.0.0 (the bundled version) rejects the `callx`
+/// form (opcode 0x8d); capstone 5.0.9, which the reference uses,
+/// decodes it as `callx r<imm>` — the immediate field printed as a
+/// register. Only that form is handled here; everything else is
+/// left to capstone.
+fn decode_bpf(bytes: &[u8], base: u64) -> Result<Instruction> {
+    if get(bytes, 0)? != 0x8d {
+        return Err(Error::UnsupportedArch(
+            "no fallback decoder for bpf".to_string(),
+        ));
+    }
+    if bytes.len() < 8 {
+        return Err(err_trunc(0));
+    }
+    let imm = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    Ok(Instruction::new(
+        base,
+        bytes[..8].to_vec(),
+        "callx",
+        format!("r{imm}"),
+    ))
+}
+
+fn err_trunc(offset: usize) -> Error {
+    Error::Truncated { offset }
+}
+
+fn get(bytes: &[u8], i: usize) -> Result<u8> {
+    bytes.get(i).copied().ok_or_else(|| err_trunc(i))
+}
+
+fn get_u16(bytes: &[u8], i: usize) -> Result<u16> {
+    let lo = get(bytes, i)? as u16;
+    let hi = get(bytes, i + 1)? as u16;
+    Ok(lo | (hi << 8))
+}
+
+fn get_u32(bytes: &[u8], i: usize) -> Result<u32> {
+    Ok((get(bytes, i)? as u32)
+        | ((get(bytes, i + 1)? as u32) << 8)
+        | ((get(bytes, i + 2)? as u32) << 16)
+        | ((get(bytes, i + 3)? as u32) << 24))
+}
+
+fn get_u64(bytes: &[u8], i: usize) -> Result<u64> {
+    let mut v = 0u64;
+    for k in 0..8 {
+        v |= (get(bytes, i + k)? as u64) << (8 * k);
+    }
+    Ok(v)
+}
+
+fn sign_extend(v: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
+}
+
+fn fmt_signed_hex(v: i64) -> String {
+    if v < 0 {
+        format!("-0x{:x}", (-v) as u64)
+    } else {
+        format!("0x{:x}", v as u64)
+    }
+}
+
+// ---------------------------------------------------------------- x86-64
+
+const REG64: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+const REG32: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d",
+    "r13d", "r14d", "r15d",
+];
+const REG16: [&str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w",
+    "r14w", "r15w",
+];
+const REG8_REX: [&str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
+    "r13b", "r14b", "r15b",
+];
+const REG8: [&str; 16] = [
+    "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b",
+    "r14b", "r15b",
+];
+
+fn reg_name(idx: usize, size: usize, has_rex: bool) -> &'static str {
+    let idx = idx & 0xf;
+    match size {
+        8 => REG64[idx],
+        4 => REG32[idx],
+        2 => REG16[idx],
+        _ => {
+            if has_rex {
+                REG8_REX[idx]
+            } else {
+                REG8[idx]
+            }
+        }
+    }
+}
+
+struct X86 {
+    bytes: Vec<u8>,
+    base: u64,
+    pos: usize,
+    rex: Option<u8>,
+    opsize: usize,
+}
+
+impl X86 {
+    fn rex_w(&self) -> bool {
+        self.rex.map(|r| r & 0x8 != 0).unwrap_or(false)
+    }
+    fn rex_r(&self) -> usize {
+        self.rex.map(|r| ((r >> 2) & 1) as usize * 8).unwrap_or(0)
+    }
+    fn rex_b(&self) -> usize {
+        self.rex.map(|r| (r & 1) as usize * 8).unwrap_or(0)
+    }
+    fn rex_x(&self) -> usize {
+        self.rex.map(|r| ((r >> 1) & 1) as usize * 8).unwrap_or(0)
+    }
+    fn has_rex(&self) -> bool {
+        self.rex.is_some()
+    }
+    fn data_size(&self) -> usize {
+        if self.rex_w() { 8 } else { self.opsize }
+    }
+
+    fn take(&mut self, n: usize) -> Result<()> {
+        if self.pos + n > self.bytes.len() {
+            return Err(err_trunc(self.pos));
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let b = get(&self.bytes, self.pos)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    /// Parse a ModRM byte at the current position. Returns (reg index,
+    /// rm operand text, size of the rm operand).
+    fn modrm(&mut self, size: usize) -> Result<(usize, String, usize)> {
+        let b = self.byte()?;
+        let mode = (b >> 6) & 3;
+        let reg = (((b >> 3) & 7) as usize) + self.rex_r();
+        let rm = ((b & 7) as usize) + self.rex_b();
+        if mode == 3 {
+            return Ok((reg, reg_name(rm, size, self.has_rex()).to_string(), size));
+        }
+        // Memory operand.
+        let mut text = String::new();
+        let mut disp: i64 = 0;
+        let mut has_disp = false;
+        let mut base_reg: Option<usize> = Some(rm);
+        if rm & 7 == 4 {
+            let sib = self.byte()?;
+            let scale = (sib >> 6) & 3;
+            let index = (((sib >> 3) & 7) as usize) + self.rex_x();
+            let base = ((sib & 7) as usize) + self.rex_b();
+            if mode == 0 && (sib & 7) == 5 {
+                base_reg = None;
+                disp = get_u32(&self.bytes, self.pos)? as i32 as i64;
+                self.take(4)?;
+                has_disp = true;
+            } else {
+                base_reg = Some(base);
+                if index != 4 {
+                    text.push_str(&format!("{}*{}", reg_name(index, 8, false), 1u64 << scale));
+                }
+            }
+        } else if mode == 0 && rm & 7 == 5 {
+            // RIP-relative.
+            let d = get_u32(&self.bytes, self.pos)? as i32 as i64;
+            self.take(4)?;
+            let target = (self.base + self.pos as u64).wrapping_add(d as u64);
+            return Ok((reg, format!("[rip + {:#x}]", target), 8));
+        }
+        match mode {
+            1 => {
+                disp = get(&self.bytes, self.pos)? as i8 as i64;
+                self.take(1)?;
+                has_disp = true;
+            }
+            2 => {
+                disp = get_u32(&self.bytes, self.pos)? as i32 as i64;
+                self.take(4)?;
+                has_disp = true;
+            }
+            _ => {}
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(b) = base_reg {
+            parts.push(reg_name(b, 8, false).to_string());
+        }
+        if !text.is_empty() {
+            parts.push(text);
+        }
+        if has_disp && disp != 0 {
+            parts.push(format!("{:#x}", disp.unsigned_abs()));
+            if disp < 0 {
+                // Render as base - disp instead of base + -disp.
+                let joined = parts[..parts.len() - 1].join(" + ");
+                let s = if joined.is_empty() {
+                    format!("-{:#x}", disp.unsigned_abs())
+                } else {
+                    format!("{} - {:#x}", joined, disp.unsigned_abs())
+                };
+                return Ok((reg, format!("[{}]", s), size));
+            }
+        }
+        Ok((reg, format!("[{}]", parts.join(" + ")), size))
+    }
+
+    fn finish(&self, mnemonic: &str, operands: String, ty: InsnType) -> Instruction {
+        let mut insn = Instruction::new(
+            self.base,
+            self.bytes[..self.pos].to_vec(),
+            mnemonic,
+            operands,
+        );
+        insn.ty = ty;
+        insn
+    }
+
+    fn finish_branch(&self, mnemonic: &str, rel: i64, ty: InsnType) -> Instruction {
+        let target = (self.base + self.pos as u64).wrapping_add(rel as u64);
+        let mut insn = self.finish(mnemonic, format!("{:#x}", target), ty);
+        insn.branch_target = Some(target);
+        insn
+    }
+}
+
+const JCC: [&str; 16] = [
+    "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja", "js", "jns", "jp", "jnp", "jl", "jge",
+    "jle", "jg",
+];
+
+const GROUP1: [&str; 8] = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"];
+
+fn decode_x86_64(bytes: &[u8], base: u64) -> Result<Instruction> {
+    if bytes.is_empty() {
+        return Err(err_trunc(0));
+    }
+    let mut d = X86 {
+        bytes: bytes.to_vec(),
+        base,
+        pos: 0,
+        rex: None,
+        opsize: 4,
+    };
+    loop {
+        let b = d.byte()?;
+        match b {
+            0x40..=0x4f => d.rex = Some(b),
+            0x66 => d.opsize = 2,
+            0x67 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 => {}
+            0xf0 | 0xf2 | 0xf3 => {}
+            _ => {
+                return decode_x86_64_opcode(&mut d, b);
+            }
+        }
+    }
+}
+
+fn two_reg_op(
+    d: &mut X86,
+    mnemonic: &str,
+    dir_rm_first: bool,
+    ty: InsnType,
+) -> Result<Instruction> {
+    let size = d.data_size();
+    let (reg, rm, _) = d.modrm(size)?;
+    let ops = if dir_rm_first {
+        format!("{}, {}", rm, reg_name(reg, size, d.has_rex()))
+    } else {
+        format!("{}, {}", reg_name(reg, size, d.has_rex()), rm)
+    };
+    Ok(d.finish(mnemonic, ops, ty))
+}
+
+fn decode_x86_64_opcode(d: &mut X86, op: u8) -> Result<Instruction> {
+    let size = d.data_size();
+    match op {
+        0x90 => Ok(d.finish("nop", String::new(), InsnType::Nop)),
+        0xc3 => Ok(d.finish("ret", String::new(), InsnType::Ret)),
+        0xc9 => Ok(d.finish("leave", String::new(), InsnType::Other)),
+        0xcc => Ok(d.finish("int3", String::new(), InsnType::Interrupt)),
+        0xf4 => Ok(d.finish("hlt", String::new(), InsnType::Interrupt)),
+        0x99 => Ok(d.finish(
+            if d.rex_w() { "cqo" } else { "cdq" },
+            String::new(),
+            InsnType::Other,
+        )),
+        0x98 => Ok(d.finish(
+            if d.rex_w() { "cdqe" } else { "cwde" },
+            String::new(),
+            InsnType::Other,
+        )),
+        0xc2 => {
+            let imm = get_u16(&d.bytes, d.pos)?;
+            d.take(2)?;
+            Ok(d.finish("ret", format!("{:#x}", imm), InsnType::Ret))
+        }
+        0xcd => {
+            let imm = d.byte()?;
+            Ok(d.finish("int", format!("{:#x}", imm), InsnType::Interrupt))
+        }
+        0x50..=0x57 => {
+            let r = ((op & 7) as usize) + d.rex_b();
+            Ok(d.finish("push", reg_name(r, 8, false).to_string(), InsnType::Push))
+        }
+        0x58..=0x5f => {
+            let r = ((op & 7) as usize) + d.rex_b();
+            Ok(d.finish("pop", reg_name(r, 8, false).to_string(), InsnType::Pop))
+        }
+        0x68 => {
+            let imm = get_u32(&d.bytes, d.pos)? as i32;
+            d.take(4)?;
+            Ok(d.finish("push", format!("{:#x}", imm), InsnType::Push))
+        }
+        0x6a => {
+            let imm = d.byte()? as i8;
+            Ok(d.finish("push", format!("{:#x}", imm), InsnType::Push))
+        }
+        0x70..=0x7f => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch(JCC[(op & 0xf) as usize], rel, InsnType::Jcc))
+        }
+        0xe8 => {
+            let rel = get_u32(&d.bytes, d.pos)? as i32 as i64;
+            d.take(4)?;
+            Ok(d.finish_branch("call", rel, InsnType::Call))
+        }
+        0xe9 => {
+            let rel = get_u32(&d.bytes, d.pos)? as i32 as i64;
+            d.take(4)?;
+            Ok(d.finish_branch("jmp", rel, InsnType::Jmp))
+        }
+        0xeb => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch("jmp", rel, InsnType::Jmp))
+        }
+        0xe0 => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch("loopne", rel, InsnType::Jcc))
+        }
+        0xe1 => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch("loope", rel, InsnType::Jcc))
+        }
+        0xe2 => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch("loop", rel, InsnType::Jcc))
+        }
+        0xe3 => {
+            let rel = d.byte()? as i8 as i64;
+            Ok(d.finish_branch("jrcxz", rel, InsnType::Jcc))
+        }
+        0x01 => two_reg_op(d, "add", true, InsnType::Add),
+        0x03 => two_reg_op(d, "add", false, InsnType::Add),
+        0x09 => two_reg_op(d, "or", true, InsnType::Or),
+        0x0b => two_reg_op(d, "or", false, InsnType::Or),
+        0x11 => two_reg_op(d, "adc", true, InsnType::Add),
+        0x13 => two_reg_op(d, "adc", false, InsnType::Add),
+        0x19 => two_reg_op(d, "sbb", true, InsnType::Sub),
+        0x1b => two_reg_op(d, "sbb", false, InsnType::Sub),
+        0x21 => two_reg_op(d, "and", true, InsnType::And),
+        0x23 => two_reg_op(d, "and", false, InsnType::And),
+        0x29 => two_reg_op(d, "sub", true, InsnType::Sub),
+        0x2b => two_reg_op(d, "sub", false, InsnType::Sub),
+        0x31 => two_reg_op(d, "xor", true, InsnType::Xor),
+        0x33 => two_reg_op(d, "xor", false, InsnType::Xor),
+        0x39 => two_reg_op(d, "cmp", true, InsnType::Cmp),
+        0x3b => two_reg_op(d, "cmp", false, InsnType::Cmp),
+        0x85 => two_reg_op(d, "test", true, InsnType::Test),
+        0x89 => two_reg_op(d, "mov", true, InsnType::Mov),
+        0x8b => two_reg_op(d, "mov", false, InsnType::Mov),
+        0x8d => {
+            let (reg, rm, _) = d.modrm(size)?;
+            Ok(d.finish(
+                "lea",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Lea,
+            ))
+        }
+        0x63 => {
+            let (reg, rm, _) = d.modrm(size)?;
+            Ok(d.finish(
+                "movsxd",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        0x86 => {
+            let (reg, rm, _) = d.modrm(1)?;
+            Ok(d.finish(
+                "xchg",
+                format!("{}, {}", rm, reg_name(reg, 1, d.has_rex())),
+                InsnType::Mov,
+            ))
+        }
+        0x87 => {
+            let (reg, rm, _) = d.modrm(size)?;
+            Ok(d.finish(
+                "xchg",
+                format!("{}, {}", rm, reg_name(reg, size, d.has_rex())),
+                InsnType::Mov,
+            ))
+        }
+        0x80 | 0x81 | 0x83 => {
+            let (reg, rm, _) = d.modrm(size)?;
+            let mnemonic = GROUP1[reg & 7];
+            let ty = match mnemonic {
+                "cmp" => InsnType::Cmp,
+                "add" => InsnType::Add,
+                "sub" => InsnType::Sub,
+                "xor" => InsnType::Xor,
+                "and" => InsnType::And,
+                "or" => InsnType::Or,
+                _ => InsnType::Other,
+            };
+            let imm: i64 = match op {
+                0x80 => d.byte()? as i8 as i64,
+                0x81 => {
+                    let v = get_u32(&d.bytes, d.pos)? as i32 as i64;
+                    d.take(4)?;
+                    v
+                }
+                _ => d.byte()? as i8 as i64,
+            };
+            Ok(d.finish(mnemonic, format!("{}, {:#x}", rm, imm), ty))
+        }
+        0xc0 | 0xc1 => {
+            let (reg, rm, _) = d.modrm(size)?;
+            let names = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"];
+            let imm = d.byte()?;
+            Ok(d.finish(names[reg & 7], format!("{}, {:#x}", rm, imm), InsnType::Shl))
+        }
+        0xd0..=0xd3 => {
+            let sz = if op & 1 == 0 { 1 } else { size };
+            let (reg, rm, _) = d.modrm(sz)?;
+            let names = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"];
+            let count = if op & 2 == 0 {
+                "1".to_string()
+            } else {
+                "cl".to_string()
+            };
+            Ok(d.finish(names[reg & 7], format!("{}, {}", rm, count), InsnType::Shl))
+        }
+        0xc6 => {
+            let (reg, rm, _) = d.modrm(1)?;
+            if reg & 7 != 0 {
+                return Err(Error::UnsupportedInstruction(format!(
+                    "opcode 0xc6 /{}",
+                    reg & 7
+                )));
+            }
+            let imm = d.byte()?;
+            Ok(d.finish("mov", format!("{}, {:#x}", rm, imm), InsnType::Mov))
+        }
+        0xc7 => {
+            let (reg, rm, _) = d.modrm(size)?;
+            if reg & 7 != 0 {
+                return Err(Error::UnsupportedInstruction(format!(
+                    "opcode 0xc7 /{}",
+                    reg & 7
+                )));
+            }
+            let imm = if size == 8 {
+                get_u32(&d.bytes, d.pos)? as i32 as i64
+            } else if size == 2 {
+                get_u16(&d.bytes, d.pos)? as i16 as i64
+            } else {
+                get_u32(&d.bytes, d.pos)? as i32 as i64
+            };
+            d.take(if size == 2 { 2 } else { 4 })?;
+            Ok(d.finish("mov", format!("{}, {:#x}", rm, imm), InsnType::Mov))
+        }
+        0xf6 | 0xf7 => {
+            let sz = if op == 0xf6 { 1 } else { size };
+            let (reg, rm, _) = d.modrm(sz)?;
+            let (mnemonic, ty) = match reg & 7 {
+                0 => ("test", InsnType::Test),
+                2 => ("not", InsnType::Not),
+                3 => ("neg", InsnType::Neg),
+                4 => ("mul", InsnType::Mul),
+                5 => ("imul", InsnType::Mul),
+                6 => ("div", InsnType::Div),
+                7 => ("idiv", InsnType::Div),
+                _ => {
+                    return Err(Error::UnsupportedInstruction(format!(
+                        "opcode {:#x} /{}",
+                        op,
+                        reg & 7
+                    )));
+                }
+            };
+            if reg & 7 == 0 {
+                let imm = if sz == 1 {
+                    d.byte()? as i64
+                } else {
+                    let v = get_u32(&d.bytes, d.pos)? as i32 as i64;
+                    d.take(4)?;
+                    v
+                };
+                Ok(d.finish(mnemonic, format!("{}, {:#x}", rm, imm), ty))
+            } else {
+                Ok(d.finish(mnemonic, rm, ty))
+            }
+        }
+        0xfe => {
+            let (reg, rm, _) = d.modrm(1)?;
+            match reg & 7 {
+                0 => Ok(d.finish("inc", rm, InsnType::Add)),
+                1 => Ok(d.finish("dec", rm, InsnType::Sub)),
+                _ => Err(Error::UnsupportedInstruction(format!(
+                    "opcode 0xfe /{}",
+                    reg & 7
+                ))),
+            }
+        }
+        0xff => {
+            let (reg, rm, _) = d.modrm(size)?;
+            match reg & 7 {
+                0 => Ok(d.finish("inc", rm, InsnType::Add)),
+                1 => Ok(d.finish("dec", rm, InsnType::Sub)),
+                2 => Ok(d.finish("call", rm, InsnType::Call)),
+                4 => Ok(d.finish("jmp", rm, InsnType::Jmp)),
+                6 => Ok(d.finish("push", rm, InsnType::Push)),
+                _ => Err(Error::UnsupportedInstruction(format!(
+                    "opcode 0xff /{}",
+                    reg & 7
+                ))),
+            }
+        }
+        0x8f => {
+            let (reg, rm, _) = d.modrm(size)?;
+            if reg & 7 != 0 {
+                return Err(Error::UnsupportedInstruction("opcode 0x8f".to_string()));
+            }
+            Ok(d.finish("pop", rm, InsnType::Pop))
+        }
+        0x69 | 0x6b => {
+            let (reg, rm, _) = d.modrm(size)?;
+            let imm: i64 = if op == 0x6b {
+                d.byte()? as i8 as i64
+            } else {
+                let v = get_u32(&d.bytes, d.pos)? as i32 as i64;
+                d.take(4)?;
+                v
+            };
+            Ok(d.finish(
+                "imul",
+                format!("{}, {}, {:#x}", reg_name(reg, size, d.has_rex()), rm, imm),
+                InsnType::Mul,
+            ))
+        }
+        0xb0..=0xb7 => {
+            let r = ((op & 7) as usize) + d.rex_b();
+            let imm = d.byte()?;
+            Ok(d.finish(
+                "mov",
+                format!("{}, {:#x}", reg_name(r, 1, d.has_rex()), imm),
+                InsnType::Mov,
+            ))
+        }
+        0xb8..=0xbf => {
+            let r = ((op & 7) as usize) + d.rex_b();
+            let imm: u64 = if size == 8 {
+                get_u64(&d.bytes, d.pos)?
+            } else if size == 2 {
+                get_u16(&d.bytes, d.pos)? as u64
+            } else {
+                get_u32(&d.bytes, d.pos)? as u64
+            };
+            d.take(size)?;
+            Ok(d.finish(
+                "mov",
+                format!("{}, {:#x}", reg_name(r, size, d.has_rex()), imm),
+                InsnType::Mov,
+            ))
+        }
+        0x0f => decode_x86_64_0f(d),
+        _ => Err(Error::UnsupportedInstruction(format!("opcode {:#x}", op))),
+    }
+}
+
+fn decode_x86_64_0f(d: &mut X86) -> Result<Instruction> {
+    let op = d.byte()?;
+    let size = d.data_size();
+    match op {
+        0x05 => Ok(d.finish("syscall", String::new(), InsnType::Syscall)),
+        0x0b => Ok(d.finish("ud2", String::new(), InsnType::Interrupt)),
+        0x1f => {
+            let (_, rm, _) = d.modrm(size)?;
+            let _ = rm;
+            Ok(d.finish("nop", String::new(), InsnType::Nop))
+        }
+        0x80..=0x8f => {
+            let rel = get_u32(&d.bytes, d.pos)? as i32 as i64;
+            d.take(4)?;
+            Ok(d.finish_branch(JCC[(op & 0xf) as usize], rel, InsnType::Jcc))
+        }
+        0xaf => {
+            let (reg, rm, _) = d.modrm(size)?;
+            Ok(d.finish(
+                "imul",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mul,
+            ))
+        }
+        0xb6 => {
+            let (reg, rm, _) = d.modrm(1)?;
+            Ok(d.finish(
+                "movzx",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        0xb7 => {
+            let (reg, rm, _) = d.modrm(2)?;
+            Ok(d.finish(
+                "movzx",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        0xbe => {
+            let (reg, rm, _) = d.modrm(1)?;
+            Ok(d.finish(
+                "movsx",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        0xbf => {
+            let (reg, rm, _) = d.modrm(2)?;
+            Ok(d.finish(
+                "movsx",
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        0x44..=0x4f => {
+            let names = [
+                "cmovo", "cmovno", "cmovb", "cmovae", "cmove", "cmovne", "cmovbe", "cmova",
+                "cmovs", "cmovns", "cmovp", "cmovnp", "cmovl", "cmovge", "cmovle", "cmovg",
+            ];
+            let (reg, rm, _) = d.modrm(size)?;
+            Ok(d.finish(
+                names[(op & 0xf) as usize],
+                format!("{}, {}", reg_name(reg, size, d.has_rex()), rm),
+                InsnType::Mov,
+            ))
+        }
+        _ => Err(Error::UnsupportedInstruction(format!(
+            "opcode 0x0f {:#x}",
+            op
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------- AArch64
+
+fn a64_reg(idx: u32, wide: bool) -> String {
+    if idx == 31 {
+        if wide {
+            "sp".to_string()
+        } else {
+            "wsp".to_string()
+        }
+    } else if wide {
+        format!("x{}", idx)
+    } else {
+        format!("w{}", idx)
+    }
+}
+
+fn a64_reg_or_zr(idx: u32, wide: bool) -> String {
+    if idx == 31 {
+        if wide {
+            "xzr".to_string()
+        } else {
+            "wzr".to_string()
+        }
+    } else if wide {
+        format!("x{}", idx)
+    } else {
+        format!("w{}", idx)
+    }
+}
+
+const A64_COND: [&str; 16] = [
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
+];
+
+fn decode_aarch64(bytes: &[u8], base: u64) -> Result<Instruction> {
+    if bytes.len() < 4 {
+        return Err(err_trunc(bytes.len()));
+    }
+    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let raw = bytes[..4].to_vec();
+    let mk = |mnemonic: &str, operands: String, ty: InsnType| {
+        let mut insn = Instruction::new(base, raw.clone(), mnemonic, operands);
+        insn.ty = ty;
+        insn
+    };
+    let mk_branch = |mnemonic: &str, target: u64, ty: InsnType| {
+        let mut insn = mk(mnemonic, format!("{:#x}", target), ty);
+        insn.branch_target = Some(target);
+        insn
+    };
+    if w == 0xd503201f {
+        return Ok(mk("nop", String::new(), InsnType::Nop));
+    }
+    if w & 0xffff_fc1f == 0xd65f_0000 {
+        let rn = (w >> 5) & 0x1f;
+        return Ok(mk("ret", a64_reg_or_zr(rn, true), InsnType::Ret));
+    }
+    if w & 0xffff_fc1f == 0xd61f_0000 {
+        let rn = (w >> 5) & 0x1f;
+        return Ok(mk("br", a64_reg(rn, true), InsnType::Jmp));
+    }
+    if w & 0xffff_fc1f == 0xd63f_0000 {
+        let rn = (w >> 5) & 0x1f;
+        return Ok(mk("blr", a64_reg(rn, true), InsnType::Call));
+    }
+    if w & 0xfc00_0000 == 0x1400_0000 {
+        let imm = sign_extend((w & 0x03ff_ffff) as u64, 26) << 2;
+        let target = base.wrapping_add(imm as u64);
+        return Ok(mk_branch("b", target, InsnType::Jmp));
+    }
+    if w & 0xfc00_0000 == 0x9400_0000 {
+        let imm = sign_extend((w & 0x03ff_ffff) as u64, 26) << 2;
+        let target = base.wrapping_add(imm as u64);
+        return Ok(mk_branch("bl", target, InsnType::Call));
+    }
+    if w & 0xff00_0010 == 0x5400_0000 {
+        let imm = sign_extend(((w >> 5) & 0x7_ffff) as u64, 19) << 2;
+        let cond = A64_COND[(w & 0xf) as usize];
+        let target = base.wrapping_add(imm as u64);
+        return Ok(mk_branch(&format!("b.{}", cond), target, InsnType::Jcc));
+    }
+    if w & 0x7f00_0000 == 0x3400_0000 || w & 0x7f00_0000 == 0x3500_0000 {
+        let is_cbnz = w & 0x0100_0000 != 0;
+        let wide = w & 0x8000_0000 != 0;
+        let imm = sign_extend(((w >> 5) & 0x7_ffff) as u64, 19) << 2;
+        let rt = w & 0x1f;
+        let target = base.wrapping_add(imm as u64);
+        return Ok(
+            mk_branch(if is_cbnz { "cbnz" } else { "cbz" }, target, InsnType::Jcc)
+                .with_operands_first(a64_reg_or_zr(rt, wide), target),
+        );
+    }
+    if w & 0x7f00_0000 == 0x3600_0000 || w & 0x7f00_0000 == 0x3700_0000 {
+        let is_tbnz = w & 0x0100_0000 != 0;
+        let imm = sign_extend(((w >> 5) & 0x3fff) as u64, 14) << 2;
+        let rt = w & 0x1f;
+        let bit = ((w >> 19) & 0x20) | ((w >> 31) & 0x1f);
+        let target = base.wrapping_add(imm as u64);
+        let mut insn = mk_branch(if is_tbnz { "tbnz" } else { "tbz" }, target, InsnType::Jcc);
+        insn.operands = format!("{}, #{}, {:#x}", a64_reg_or_zr(rt, true), bit, target);
+        return Ok(insn);
+    }
+    if w & 0xffe0_001f == 0xd400_0001 {
+        let imm = (w >> 5) & 0xffff;
+        return Ok(mk("svc", format!("#{}", imm), InsnType::Syscall));
+    }
+    if w & 0xff00_0000 == 0x1000_0000 || w & 0xff00_0000 == 0x9000_0000 {
+        let is_adrp = w & 0x8000_0000 != 0;
+        let rd = w & 0x1f;
+        let immlo = ((w >> 29) & 3) as i64;
+        let immhi = sign_extend(((w >> 5) & 0x7_ffff) as u64, 19);
+        let imm = (immhi << 2) | immlo;
+        let target = if is_adrp {
+            (base & !0xfff).wrapping_add(((imm as u64) << 12) & 0xffff_ffff_ffff_f000)
+        } else {
+            base.wrapping_add(imm as u64)
+        };
+        return Ok(mk(
+            if is_adrp { "adrp" } else { "adr" },
+            format!("{}, {:#x}", a64_reg(rd, true), target),
+            InsnType::Lea,
+        ));
+    }
+    if w & 0xff80_0000 == 0xd280_0000
+        || w & 0xff80_0000 == 0xf280_0000
+        || w & 0xff80_0000 == 0x9280_0000
+    {
+        let (mnemonic, ty) = if w & 0xff80_0000 == 0xd280_0000 {
+            ("movz", InsnType::Mov)
+        } else if w & 0xff80_0000 == 0xf280_0000 {
+            ("movk", InsnType::Mov)
+        } else {
+            ("movn", InsnType::Mov)
+        };
+        let wide = w & 0x8000_0000 != 0;
+        let rd = w & 0x1f;
+        let imm = (w >> 5) & 0xffff;
+        let shift = ((w >> 21) & 3) * 16;
+        let ops = if shift == 0 {
+            format!("{}, #{:#x}", a64_reg(rd, wide), imm)
+        } else {
+            format!("{}, #{:#x}, lsl #{}", a64_reg(rd, wide), imm, shift)
+        };
+        return Ok(mk(mnemonic, ops, ty));
+    }
+    // add/sub (immediate), including cmp/cmn aliases when rd is 31.
+    if w & 0xff80_0000 == 0x1100_0000
+        || w & 0xff80_0000 == 0x9100_0000
+        || w & 0xff80_0000 == 0x5100_0000
+        || w & 0xff80_0000 == 0xd100_0000
+    {
+        let wide = w & 0x8000_0000 != 0;
+        let is_sub = w & 0x4000_0000 != 0;
+        let rd = w & 0x1f;
+        let rn = (w >> 5) & 0x1f;
+        let mut imm = ((w >> 10) & 0xfff) as u64;
+        if w & 0x0040_0000 != 0 {
+            imm <<= 12;
+        }
+        if rd == 31 {
+            let mnemonic = if is_sub { "cmp" } else { "cmn" };
+            return Ok(mk(
+                mnemonic,
+                format!("{}, #{:#x}", a64_reg_or_zr(rn, wide), imm),
+                InsnType::Cmp,
+            ));
+        }
+        let mnemonic = if is_sub { "sub" } else { "add" };
+        let ty = if is_sub { InsnType::Sub } else { InsnType::Add };
+        return Ok(mk(
+            mnemonic,
+            format!(
+                "{}, {}, #{:#x}",
+                a64_reg(rd, wide),
+                a64_reg_or_zr(rn, wide),
+                imm
+            ),
+            ty,
+        ));
+    }
+    // add/sub (shifted register).
+    if w & 0xff20_0000 == 0x0b00_0000
+        || w & 0xff20_0000 == 0x8b00_0000
+        || w & 0xff20_0000 == 0x4b00_0000
+        || w & 0xff20_0000 == 0xcb00_0000
+    {
+        let wide = w & 0x8000_0000 != 0;
+        let is_sub = w & 0x4000_0000 != 0;
+        let rd = w & 0x1f;
+        let rn = (w >> 5) & 0x1f;
+        let rm = (w >> 16) & 0x1f;
+        let shift_kind = ["lsl", "lsr", "asr", "ror"][(w >> 22 & 3) as usize];
+        let shift = (w >> 10) & 0x3f;
+        if rd == 31 {
+            let mnemonic = if is_sub { "cmp" } else { "cmn" };
+            return Ok(mk(
+                mnemonic,
+                format!("{}, {}", a64_reg_or_zr(rn, wide), a64_reg_or_zr(rm, wide)),
+                InsnType::Cmp,
+            ));
+        }
+        let mnemonic = if is_sub { "sub" } else { "add" };
+        let ty = if is_sub { InsnType::Sub } else { InsnType::Add };
+        let ops = if shift == 0 {
+            format!(
+                "{}, {}, {}",
+                a64_reg(rd, wide),
+                a64_reg_or_zr(rn, wide),
+                a64_reg_or_zr(rm, wide)
+            )
+        } else {
+            format!(
+                "{}, {}, {}, {} #{}",
+                a64_reg(rd, wide),
+                a64_reg_or_zr(rn, wide),
+                a64_reg_or_zr(rm, wide),
+                shift_kind,
+                shift
+            )
+        };
+        return Ok(mk(mnemonic, ops, ty));
+    }
+    // ldr/str (unsigned offset).
+    if w & 0xffc0_0000 == 0x3900_0000
+        || w & 0xffc0_0000 == 0x3940_0000
+        || w & 0xffc0_0000 == 0x7900_0000
+        || w & 0xffc0_0000 == 0x7940_0000
+        || w & 0xffc0_0000 == 0xb900_0000
+        || w & 0xffc0_0000 == 0xb940_0000
+        || w & 0xffc0_0000 == 0xf900_0000
+        || w & 0xffc0_0000 == 0xf940_0000
+    {
+        let size = (w >> 30) & 3;
+        let is_load = w & 0x0040_0000 != 0;
+        let wide = size >= 2;
+        let rt = w & 0x1f;
+        let rn = (w >> 5) & 0x1f;
+        let scale: u32 = 1 << size;
+        let imm = (((w >> 10) & 0xfff) as u64) * (scale as u64);
+        let mnemonic = if is_load { "ldr" } else { "str" };
+        let ty = if is_load {
+            InsnType::Load
+        } else {
+            InsnType::Store
+        };
+        return Ok(mk(
+            mnemonic,
+            format!(
+                "{}, [{}, #{:#x}]",
+                a64_reg(rt, wide),
+                a64_reg(rn, true),
+                imm
+            ),
+            ty,
+        ));
+    }
+    // ldp/stp (signed offset, pre-index, post-index).
+    if w & 0xffc0_0000 == 0x2800_0000
+        || w & 0xffc0_0000 == 0x2840_0000
+        || w & 0xffc0_0000 == 0x2880_0000
+        || w & 0xffc0_0000 == 0x28c0_0000
+        || w & 0xffc0_0000 == 0x2900_0000
+        || w & 0xffc0_0000 == 0x2940_0000
+        || w & 0xffc0_0000 == 0x2980_0000
+        || w & 0xffc0_0000 == 0x29c0_0000
+        || w & 0xffc0_0000 == 0xa800_0000
+        || w & 0xffc0_0000 == 0xa840_0000
+        || w & 0xffc0_0000 == 0xa880_0000
+        || w & 0xffc0_0000 == 0xa8c0_0000
+        || w & 0xffc0_0000 == 0xa900_0000
+        || w & 0xffc0_0000 == 0xa940_0000
+        || w & 0xffc0_0000 == 0xa980_0000
+        || w & 0xffc0_0000 == 0xa9c0_0000
+    {
+        let wide = w & 0x8000_0000 != 0;
+        let is_load = w & 0x0040_0000 != 0;
+        let rt = w & 0x1f;
+        let rt2 = (w >> 10) & 0x1f;
+        let rn = (w >> 5) & 0x1f;
+        let scale: i64 = if wide { 8 } else { 4 };
+        let imm = sign_extend(((w >> 15) & 0x7f) as u64, 7) * scale;
+        let mnemonic = if is_load { "ldp" } else { "stp" };
+        let ty = if is_load {
+            InsnType::Load
+        } else {
+            InsnType::Store
+        };
+        let mode = (w >> 23) & 0x3;
+        let (mnemonic, operands) = match mode {
+            0 => (
+                if is_load { "ldnp" } else { "stnp" },
+                format!(
+                    "{}, {}, [{}, #{}]",
+                    a64_reg(rt, wide),
+                    a64_reg(rt2, wide),
+                    a64_reg(rn, true),
+                    fmt_signed_hex(imm)
+                ),
+            ),
+            1 => (
+                mnemonic,
+                format!(
+                    "{}, {}, [{}], #{}",
+                    a64_reg(rt, wide),
+                    a64_reg(rt2, wide),
+                    a64_reg(rn, true),
+                    fmt_signed_hex(imm)
+                ),
+            ),
+            3 => (
+                mnemonic,
+                format!(
+                    "{}, {}, [{}, #{}]!",
+                    a64_reg(rt, wide),
+                    a64_reg(rt2, wide),
+                    a64_reg(rn, true),
+                    fmt_signed_hex(imm)
+                ),
+            ),
+            _ => (
+                mnemonic,
+                format!(
+                    "{}, {}, [{}, #{}]",
+                    a64_reg(rt, wide),
+                    a64_reg(rt2, wide),
+                    a64_reg(rn, true),
+                    fmt_signed_hex(imm)
+                ),
+            ),
+        };
+        return Ok(mk(mnemonic, operands, ty));
+    }
+    Err(Error::UnsupportedInstruction(format!(
+        "aarch64 word {:#010x}",
+        w
+    )))
+}
+
+trait WithOperandsFirst {
+    fn with_operands_first(self, reg: String, target: u64) -> Instruction;
+}
+
+impl WithOperandsFirst for Instruction {
+    fn with_operands_first(mut self, reg: String, target: u64) -> Instruction {
+        self.operands = format!("{}, {:#x}", reg, target);
+        self
+    }
+}
+
+// ---------------------------------------------------------------- 6502
+//
+// The full 256-opcode table (official + unofficial) and operand
+// formats follow the reference's `libr/arch/p/6502/6502dis.inc.c`:
+// immediates print `#0xNN`, zero page `0xNN`, absolute `0xNNNN`,
+// indirect `(0xNNNN)`, and branch targets wrap to 16 bits and print
+// as `0xNNNNNN`.
+
+const M6502_IMP: u8 = 0;
+const M6502_ACC: u8 = 1;
+const M6502_IMM: u8 = 2;
+const M6502_ZP: u8 = 3;
+const M6502_ZPX: u8 = 4;
+const M6502_ZPY: u8 = 5;
+const M6502_ABS: u8 = 6;
+const M6502_ABSX: u8 = 7;
+const M6502_ABSY: u8 = 8;
+const M6502_IND: u8 = 9;
+const M6502_INDX: u8 = 10;
+const M6502_INDY: u8 = 11;
+const M6502_REL: u8 = 12;
+
+const OP6502: [(&str, u8); 256] = [
+    ("brk", M6502_IMP),
+    ("ora", M6502_INDX),
+    ("hlt", M6502_IMP),
+    ("slo", M6502_INDX),
+    ("nop", M6502_ZP),
+    ("ora", M6502_ZP),
+    ("asl", M6502_ZP),
+    ("slo", M6502_ZP),
+    ("php", M6502_IMP),
+    ("ora", M6502_IMM),
+    ("asl", M6502_ACC),
+    ("anc", M6502_IMM),
+    ("nop", M6502_ABS),
+    ("ora", M6502_ABS),
+    ("asl", M6502_ABS),
+    ("slo", M6502_ABS),
+    ("bpl", M6502_REL),
+    ("ora", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("slo", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("ora", M6502_ZPX),
+    ("asl", M6502_ZPX),
+    ("slo", M6502_ZPX),
+    ("clc", M6502_IMP),
+    ("ora", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("slo", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("ora", M6502_ABSX),
+    ("asl", M6502_ABSX),
+    ("slo", M6502_ABSX),
+    ("jsr", M6502_ABS),
+    ("and", M6502_INDX),
+    ("hlt", M6502_IMP),
+    ("rla", M6502_INDX),
+    ("bit", M6502_ZP),
+    ("and", M6502_ZP),
+    ("rol", M6502_ZP),
+    ("rla", M6502_ZP),
+    ("plp", M6502_IMP),
+    ("and", M6502_IMM),
+    ("rol", M6502_ACC),
+    ("anc", M6502_IMM),
+    ("bit", M6502_ABS),
+    ("and", M6502_ABS),
+    ("rol", M6502_ABS),
+    ("rla", M6502_ABS),
+    ("bmi", M6502_REL),
+    ("and", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("rla", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("and", M6502_ZPX),
+    ("rol", M6502_ZPX),
+    ("rla", M6502_ZPX),
+    ("sec", M6502_IMP),
+    ("and", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("rla", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("and", M6502_ABSX),
+    ("rol", M6502_ABSX),
+    ("rla", M6502_ABSX),
+    ("rti", M6502_IMP),
+    ("eor", M6502_INDX),
+    ("hlt", M6502_IMP),
+    ("sre", M6502_INDX),
+    ("nop", M6502_ZP),
+    ("eor", M6502_ZP),
+    ("lsr", M6502_ZP),
+    ("sre", M6502_ZP),
+    ("pha", M6502_IMP),
+    ("eor", M6502_IMM),
+    ("lsr", M6502_ACC),
+    ("asr", M6502_IMM),
+    ("jmp", M6502_ABS),
+    ("eor", M6502_ABS),
+    ("lsr", M6502_ABS),
+    ("sre", M6502_ABS),
+    ("bvc", M6502_REL),
+    ("eor", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("sre", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("eor", M6502_ZPX),
+    ("lsr", M6502_ZPX),
+    ("sre", M6502_ZPX),
+    ("cli", M6502_IMP),
+    ("eor", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("sre", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("eor", M6502_ABSX),
+    ("lsr", M6502_ABSX),
+    ("sre", M6502_ABSX),
+    ("rts", M6502_IMP),
+    ("adc", M6502_INDX),
+    ("hlt", M6502_IMP),
+    ("rra", M6502_INDX),
+    ("nop", M6502_ZP),
+    ("adc", M6502_ZP),
+    ("ror", M6502_ZP),
+    ("rra", M6502_ZP),
+    ("pla", M6502_IMP),
+    ("adc", M6502_IMM),
+    ("ror", M6502_ACC),
+    ("arr", M6502_IMM),
+    ("jmp", M6502_IND),
+    ("adc", M6502_ABS),
+    ("ror", M6502_ABS),
+    ("rra", M6502_ABS),
+    ("bvs", M6502_REL),
+    ("adc", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("rra", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("adc", M6502_ZPX),
+    ("ror", M6502_ZPX),
+    ("rra", M6502_ZPX),
+    ("sei", M6502_IMP),
+    ("adc", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("rra", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("adc", M6502_ABSX),
+    ("ror", M6502_ABSX),
+    ("rra", M6502_ABSX),
+    ("nop", M6502_IMM),
+    ("sta", M6502_INDX),
+    ("nop", M6502_IMM),
+    ("sax", M6502_INDX),
+    ("sty", M6502_ZP),
+    ("sta", M6502_ZP),
+    ("stx", M6502_ZP),
+    ("sax", M6502_ZP),
+    ("dey", M6502_IMP),
+    ("nop", M6502_IMM),
+    ("txa", M6502_IMP),
+    ("ane", M6502_IMM),
+    ("sty", M6502_ABS),
+    ("sta", M6502_ABS),
+    ("stx", M6502_ABS),
+    ("sax", M6502_ABS),
+    ("bcc", M6502_REL),
+    ("sta", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("sha", M6502_INDY),
+    ("sty", M6502_ZPX),
+    ("sta", M6502_ZPX),
+    ("stx", M6502_ZPY),
+    ("sax", M6502_ZPY),
+    ("tya", M6502_IMP),
+    ("sta", M6502_ABSY),
+    ("txs", M6502_IMP),
+    ("shs", M6502_ABSY),
+    ("shy", M6502_ABSX),
+    ("sta", M6502_ABSX),
+    ("shx", M6502_ABSY),
+    ("sha", M6502_ABSY),
+    ("ldy", M6502_IMM),
+    ("lda", M6502_INDX),
+    ("ldx", M6502_IMM),
+    ("lax", M6502_INDX),
+    ("ldy", M6502_ZP),
+    ("lda", M6502_ZP),
+    ("ldx", M6502_ZP),
+    ("lax", M6502_ZP),
+    ("tay", M6502_IMP),
+    ("lda", M6502_IMM),
+    ("tax", M6502_IMP),
+    ("lxa", M6502_IMM),
+    ("ldy", M6502_ABS),
+    ("lda", M6502_ABS),
+    ("ldx", M6502_ABS),
+    ("lax", M6502_ABS),
+    ("bcs", M6502_REL),
+    ("lda", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("lax", M6502_INDY),
+    ("ldy", M6502_ZPX),
+    ("lda", M6502_ZPX),
+    ("ldx", M6502_ZPY),
+    ("lax", M6502_ZPY),
+    ("clv", M6502_IMP),
+    ("lda", M6502_ABSY),
+    ("tsx", M6502_IMP),
+    ("lae", M6502_ABSY),
+    ("ldy", M6502_ABSX),
+    ("lda", M6502_ABSX),
+    ("ldx", M6502_ABSY),
+    ("lax", M6502_ABSY),
+    ("cpy", M6502_IMM),
+    ("cmp", M6502_INDX),
+    ("nop", M6502_IMM),
+    ("dcp", M6502_INDX),
+    ("cpy", M6502_ZP),
+    ("cmp", M6502_ZP),
+    ("dec", M6502_ZP),
+    ("dcp", M6502_ZP),
+    ("iny", M6502_IMP),
+    ("cmp", M6502_IMM),
+    ("dex", M6502_IMP),
+    ("sbx", M6502_IMM),
+    ("cpy", M6502_ABS),
+    ("cmp", M6502_ABS),
+    ("dec", M6502_ABS),
+    ("dcp", M6502_ABS),
+    ("bne", M6502_REL),
+    ("cmp", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("dcp", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("cmp", M6502_ZPX),
+    ("dec", M6502_ZPX),
+    ("dcp", M6502_ZPX),
+    ("cld", M6502_IMP),
+    ("cmp", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("dcp", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("cmp", M6502_ABSX),
+    ("dec", M6502_ABSX),
+    ("dcp", M6502_ABSX),
+    ("cpx", M6502_IMM),
+    ("sbc", M6502_INDX),
+    ("nop", M6502_IMM),
+    ("isb", M6502_INDX),
+    ("cpx", M6502_ZP),
+    ("sbc", M6502_ZP),
+    ("inc", M6502_ZP),
+    ("isb", M6502_ZP),
+    ("inx", M6502_IMP),
+    ("sbc", M6502_IMM),
+    ("nop", M6502_IMP),
+    ("sbc", M6502_IMM),
+    ("cpx", M6502_ABS),
+    ("sbc", M6502_ABS),
+    ("inc", M6502_ABS),
+    ("isb", M6502_ABS),
+    ("beq", M6502_REL),
+    ("sbc", M6502_INDY),
+    ("hlt", M6502_IMP),
+    ("isb", M6502_INDY),
+    ("nop", M6502_ZPX),
+    ("sbc", M6502_ZPX),
+    ("inc", M6502_ZPX),
+    ("isb", M6502_ZPX),
+    ("sed", M6502_IMP),
+    ("sbc", M6502_ABSY),
+    ("nop", M6502_IMP),
+    ("isb", M6502_ABSY),
+    ("nop", M6502_ABSX),
+    ("sbc", M6502_ABSX),
+    ("inc", M6502_ABSX),
+    ("isb", M6502_ABSX),
+];
+
+// ---------------------------------------------------------------- Intel 8080 / Game Boy
+//
+// Hand-written decoders transcribed from the reference tables
+// (`libr/arch/p/i8080/optable.h`, `libr/arch/p/gb/gb_op_table.h`)
+// by target/parity13/gen_arch_tables.py. The reference keeps the
+// whole disassembly in one string; here it is split into mnemonic
+// + operands at the first space, like decode_m6502/decode_chip8.
+
+// Intel 8080 opcode table, transcribed from the reference
+// `libr/arch/p/i8080/optable.h` (i8080_opcodes[256]).
+// Each entry: (InsnType, size, name, arg1, arg2); an arg is
+// (kind, shift, mask, fmt) where kind 1 = imm8 `0x%02x`,
+// kind 2 = imm16 `0x%04x`, kind 3 = in-opcode register
+// fmt[(opcode >> shift) & mask], fmt 1=reg 2=rp 3=push_rp 4=rst.
+/// One i8080 table argument: (kind, shift, mask, fmt-table id).
+type Arg8080 = (u8, u8, u8, u8);
+/// One i8080 opcode table entry: (type, size, name, arg1, arg2).
+type Op8080 = (InsnType, u8, &'static str, Arg8080, Arg8080);
+const OP8080: [Op8080; 256] = [
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lxi", (3, 4, 3, 2), (2, 0, 0, 0)),
+    (InsnType::Store, 1, "stax", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Load, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Other, 1, "rlc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "dad", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Load, 1, "ldax", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Mov, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Other, 1, "rrc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lxi", (3, 4, 3, 2), (2, 0, 0, 0)),
+    (InsnType::Store, 1, "stax", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Load, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Other, 1, "ral", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "dad", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Load, 1, "ldax", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Mov, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Other, 1, "rar", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lxi", (3, 4, 3, 2), (2, 0, 0, 0)),
+    (InsnType::Store, 3, "shld", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Load, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Add, 1, "daa", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "dad", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lhld", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Mov, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Not, 1, "cma", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lxi", (3, 4, 3, 2), (2, 0, 0, 0)),
+    (InsnType::Store, 3, "sta", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Load, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Other, 1, "stc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Nop, 1, "nop", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "dad", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Load, 3, "lda", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcx", (3, 4, 3, 2), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "inr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "dcr", (3, 3, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Mov, 2, "mvi", (3, 3, 7, 1), (1, 0, 0, 0)),
+    (InsnType::Not, 1, "cmc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Nop, 1, "hlt", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Mov, 1, "mov", (3, 3, 7, 1), (3, 0, 7, 1)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "add", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Add, 1, "adc", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sub", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Sub, 1, "sbb", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::And, 1, "ana", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Xor, 1, "xra", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Or, 1, "ora", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Cmp, 1, "cmp", (3, 0, 7, 1), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rnz", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Pop, 1, "pop", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jnz", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jmp, 3, "jmp", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cnz", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Push, 1, "push", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Add, 2, "adi", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rz", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Ret, 1, "ret", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Cmp, 3, "jz", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "invalid", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cz", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "call", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Add, 2, "aci", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rnc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Pop, 1, "pop", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jnc", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 2, "out", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cnc", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Push, 1, "push", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Sub, 2, "sui", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jmp, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rc", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "invalid", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jc", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 2, "in", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cc", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 3, "invalid", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Sub, 2, "sbi", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rpo", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Pop, 1, "pop", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jpo", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "xthl", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cpo", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Push, 1, "push", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::And, 2, "ani", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jmp, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rpe", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "pchl", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jpe", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Mov, 1, "xchg", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cpe", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 3, "invalid", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Xor, 2, "xri", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rp", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Pop, 1, "pop", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jp", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "di", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cp", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Push, 1, "push", (3, 4, 3, 3), (0, 0, 0, 0)),
+    (InsnType::Or, 2, "ori", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jmp, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+    (InsnType::Jcc, 1, "rm", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Load, 1, "sphl", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Jcc, 3, "jm", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 1, "ei", (0, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 3, "cm", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Other, 3, "invalid", (2, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Cmp, 2, "cpi", (1, 0, 0, 0), (0, 0, 0, 0)),
+    (InsnType::Call, 1, "rst", (3, 3, 7, 4), (0, 0, 0, 0)),
+];
+
+const FMT8080_REG: [&str; 8] = ["b", "c", "d", "e", "h", "l", "m", "a"];
+const FMT8080_RP: [&str; 4] = ["b", "d", "h", "sp"];
+const FMT8080_PUSH_RP: [&str; 4] = ["b", "d", "h", "psw"];
+const FMT8080_RST: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+
+// Game Boy opcode table, transcribed from the reference
+// `libr/arch/p/gb/gb_op_table.h` (gb_op[256]).
+// Each entry: (name-format, type) with type bits
+// GB_8BIT=1 GB_16BIT=2 ARG_8=4 ARG_16=8 GB_IO=16.
+const GB_OP: [(&str, u8); 256] = [
+    ("nop", 1),
+    ("ld bc, 0x%04x", 9),
+    ("ld [bc], a", 1),
+    ("inc bc", 1),
+    ("inc b", 1),
+    ("dec b", 1),
+    ("ld b, 0x%02x", 5),
+    ("rlca", 1),
+    ("ld [0x%04x], sp", 9),
+    ("add hl, bc", 1),
+    ("ld a, [bc]", 1),
+    ("dec bc", 1),
+    ("inc c", 1),
+    ("dec c", 1),
+    ("ld c, 0x%02x", 5),
+    ("rrca", 1),
+    ("stop", 5),
+    ("ld de, 0x%04x", 9),
+    ("ld [de], a", 1),
+    ("inc de", 1),
+    ("inc d", 1),
+    ("dec d", 1),
+    ("ld d, 0x%02x", 5),
+    ("rla", 1),
+    ("jr 0x%02x", 5),
+    ("add hl, de", 1),
+    ("ld a, [de]", 1),
+    ("dec de", 1),
+    ("inc e", 1),
+    ("dec e", 1),
+    ("ld e, 0x%02x", 5),
+    ("rra", 1),
+    ("jr nZ, 0x%02x", 5),
+    ("ld hl, 0x%04x", 9),
+    ("ldi [hl], a", 1),
+    ("inc hl", 1),
+    ("inc h", 1),
+    ("dec h", 1),
+    ("ld h, 0x%02x", 5),
+    ("daa", 1),
+    ("jr Z, 0x%02x", 5),
+    ("add hl, hl", 1),
+    ("ldi a, [hl]", 1),
+    ("dec hl", 1),
+    ("inc l", 1),
+    ("dec l", 1),
+    ("ld l, 0x%02x", 5),
+    ("cpl", 1),
+    ("jr nC, 0x%02x", 5),
+    ("ld sp, 0x%04x", 9),
+    ("ldd [hl], a", 1),
+    ("inc sp", 1),
+    ("inc [hl]", 1),
+    ("dec [hl]", 1),
+    ("ld [hl], 0x%02x", 5),
+    ("scf", 1),
+    ("jr C, 0x%02x", 5),
+    ("add hl, sp", 1),
+    ("ldd a, [hl]", 1),
+    ("dec sp", 1),
+    ("inc a", 1),
+    ("dec a", 1),
+    ("ld a, 0x%02x", 5),
+    ("ccf", 1),
+    ("ld b, b", 1),
+    ("ld b, c", 1),
+    ("ld b, d", 1),
+    ("ld b, e", 1),
+    ("ld b, h", 1),
+    ("ld b, l", 1),
+    ("ld b, [hl]", 1),
+    ("ld b, a", 1),
+    ("ld c, b", 1),
+    ("ld c, c", 1),
+    ("ld c, d", 1),
+    ("ld c, e", 1),
+    ("ld c, h", 1),
+    ("ld c, l", 1),
+    ("ld c, [hl]", 1),
+    ("ld c, a", 1),
+    ("ld d, b", 1),
+    ("ld d, c", 1),
+    ("ld d, d", 1),
+    ("ld d, e", 1),
+    ("ld d, h", 1),
+    ("ld d, l", 1),
+    ("ld d, [hl]", 1),
+    ("ld d, a", 1),
+    ("ld e, b", 1),
+    ("ld e, c", 1),
+    ("ld e, d", 1),
+    ("ld e, e", 1),
+    ("ld e, h", 1),
+    ("ld e, l", 1),
+    ("ld e, [hl]", 1),
+    ("ld e, a", 1),
+    ("ld h, b", 1),
+    ("ld h, c", 1),
+    ("ld h, d", 1),
+    ("ld h, e", 1),
+    ("ld h, h", 1),
+    ("ld h, l", 1),
+    ("ld h, [hl]", 1),
+    ("ld h, a", 1),
+    ("ld l, b", 1),
+    ("ld l, c", 1),
+    ("ld l, d", 1),
+    ("ld l, e", 1),
+    ("ld l, h", 1),
+    ("ld l, l", 1),
+    ("ld l, [hl]", 1),
+    ("ld l, a", 1),
+    ("ld [hl], b", 1),
+    ("ld [hl], c", 1),
+    ("ld [hl], d", 1),
+    ("ld [hl], e", 1),
+    ("ld [hl], h", 1),
+    ("ld [hl], l", 1),
+    ("halt", 1),
+    ("ld [hl], a", 1),
+    ("ld a, b", 1),
+    ("ld a, c", 1),
+    ("ld a, d", 1),
+    ("ld a, e", 1),
+    ("ld a, h", 1),
+    ("ld a, l", 1),
+    ("ld a, [hl]", 1),
+    ("ld a, a", 1),
+    ("add b", 1),
+    ("add c", 1),
+    ("add d", 1),
+    ("add e", 1),
+    ("add h", 1),
+    ("add l", 1),
+    ("add [hl]", 1),
+    ("add a", 1),
+    ("adc b", 1),
+    ("adc c", 1),
+    ("adc d", 1),
+    ("adc e", 1),
+    ("adc h", 1),
+    ("adc l", 1),
+    ("adc [hl]", 1),
+    ("adc a", 1),
+    ("sub b", 1),
+    ("sub c", 1),
+    ("sub d", 1),
+    ("sub e", 1),
+    ("sub h", 1),
+    ("sub l", 1),
+    ("sub [hl]", 1),
+    ("sub a", 1),
+    ("sbc b", 1),
+    ("sbc c", 1),
+    ("sbc d", 1),
+    ("sbc e", 1),
+    ("sbc h", 1),
+    ("sbc l", 1),
+    ("sbc [hl]", 1),
+    ("sbc a", 1),
+    ("and b", 1),
+    ("and c", 1),
+    ("and d", 1),
+    ("and e", 1),
+    ("and h", 1),
+    ("and l", 1),
+    ("and [hl]", 1),
+    ("and a", 1),
+    ("xor b", 1),
+    ("xor c", 1),
+    ("xor d", 1),
+    ("xor e", 1),
+    ("xor h", 1),
+    ("xor l", 1),
+    ("xor [hl]", 1),
+    ("xor a", 1),
+    ("or b", 1),
+    ("or c", 1),
+    ("or d", 1),
+    ("or e", 1),
+    ("or h", 1),
+    ("or l", 1),
+    ("or [hl]", 1),
+    ("or a", 1),
+    ("cp b", 1),
+    ("cp c", 1),
+    ("cp d", 1),
+    ("cp e", 1),
+    ("cp h", 1),
+    ("cp l", 1),
+    ("cp [hl]", 1),
+    ("cp a", 1),
+    ("ret nZ", 1),
+    ("pop bc", 1),
+    ("jp nZ, 0x%04x", 9),
+    ("jp 0x%04x", 9),
+    ("call nZ, 0x%04x", 9),
+    ("push bc", 1),
+    ("add 0x%02x", 5),
+    ("rst 0", 1),
+    ("ret Z", 1),
+    ("ret", 1),
+    ("jp Z, 0x%04x", 9),
+    ("", 2),
+    ("call Z, 0x%04x", 9),
+    ("call 0x%04x", 9),
+    ("adc 0x%02x", 5),
+    ("rst 8", 1),
+    ("ret nC", 1),
+    ("pop de", 1),
+    ("jp nC, 0x%04x", 9),
+    ("invalid", 1),
+    ("call nC, 0x%04x", 9),
+    ("push de", 1),
+    ("sub 0x%02x", 5),
+    ("rst 16", 1),
+    ("ret C", 1),
+    ("reti", 1),
+    ("jp C, 0x%04x", 9),
+    ("invalid", 1),
+    ("call C, 0x%04x", 9),
+    ("invalid", 1),
+    ("sbc 0x%02x", 5),
+    ("rst 24", 1),
+    ("ldh [%s], a", 21),
+    ("pop hl", 1),
+    ("ld [0xff00 + c], a", 1),
+    ("invalid", 1),
+    ("invalid", 1),
+    ("push hl", 1),
+    ("and 0x%02x", 5),
+    ("rst 32", 1),
+    ("add sp, 0x%02x", 5),
+    ("jp hl", 1),
+    ("ld [0x%04x], a", 9),
+    ("invalid", 1),
+    ("invalid", 1),
+    ("invalid", 1),
+    ("xor 0x%02x", 5),
+    ("rst 40", 1),
+    ("ldh a, [%s]", 21),
+    ("pop af", 1),
+    ("ld a, [0xff00 + c]", 1),
+    ("di", 1),
+    ("invalid", 1),
+    ("push af", 1),
+    ("or 0x%02x", 5),
+    ("rst 48", 1),
+    ("ld hl, sp + 0x%02x", 5),
+    ("ld sp, hl", 1),
+    ("ld a, [0x%04x]", 9),
+    ("ei", 1),
+    ("invalid", 1),
+    ("invalid", 1),
+    ("cp 0x%02x", 5),
+    ("rst 56", 1),
+];
+
+const GB_CB_OPS: [&str; 32] = [
+    "rlc", "rrc", "rl", "rr", "sla", "sra", "swap", "srl", "bit 0,", "bit 1,", "bit 2,", "bit 3,",
+    "bit 4,", "bit 5,", "bit 6,", "bit 7,", "res 0,", "res 1,", "res 2,", "res 3,", "res 4,",
+    "res 5,", "res 6,", "res 7,", "set 0,", "set 1,", "set 2,", "set 3,", "set 4,", "set 5,",
+    "set 6,", "set 7,",
+];
+
+const GB_CB_REGS: [&str; 8] = ["b", "c", "d", "e", "h", "l", "[hl]", "a"];
+
+// Named IO registers (gb_io_regs); unnamed entries print as 0xff%02x.
+const GB_IO_REGS: [Option<&str>; 256] = [
+    Some("rP1"),        // 0x00
+    Some("rSB"),        // 0x01
+    Some("rSC"),        // 0x02
+    None,               // 0x03
+    Some("rDIV"),       // 0x04
+    Some("rTIMA"),      // 0x05
+    Some("rTMA"),       // 0x06
+    Some("rTAC"),       // 0x07
+    None,               // 0x08
+    None,               // 0x09
+    None,               // 0x0a
+    None,               // 0x0b
+    None,               // 0x0c
+    None,               // 0x0d
+    None,               // 0x0e
+    Some("rIF"),        // 0x0f
+    Some("rAUD1SWEEP"), // 0x10
+    Some("rAUD1LEN"),   // 0x11
+    Some("rAUD1ENV"),   // 0x12
+    Some("rAUD1LOW"),   // 0x13
+    Some("rAUD1HIGH"),  // 0x14
+    None,               // 0x15
+    Some("rAUD2LEN"),   // 0x16
+    Some("rAUD2ENV"),   // 0x17
+    Some("rAUD2LOW"),   // 0x18
+    Some("rAUD2HIGH"),  // 0x19
+    Some("rAUD3ENA"),   // 0x1a
+    Some("rAUD3LEN"),   // 0x1b
+    Some("rAUD3LEVEL"), // 0x1c
+    Some("rAUD3LOW"),   // 0x1d
+    Some("rAUD3HIGH"),  // 0x1e
+    None,               // 0x1f
+    Some("rAUD4LEN"),   // 0x20
+    Some("rAUD4ENV"),   // 0x21
+    Some("rAUD4POLY"),  // 0x22
+    Some("rAUD4GO"),    // 0x23
+    Some("rAUDVOL"),    // 0x24
+    Some("rAUDTERM"),   // 0x25
+    Some("rAUDENA"),    // 0x26
+    None,               // 0x27
+    None,               // 0x28
+    None,               // 0x29
+    None,               // 0x2a
+    None,               // 0x2b
+    None,               // 0x2c
+    None,               // 0x2d
+    None,               // 0x2e
+    None,               // 0x2f
+    None,               // 0x30
+    None,               // 0x31
+    None,               // 0x32
+    None,               // 0x33
+    None,               // 0x34
+    None,               // 0x35
+    None,               // 0x36
+    None,               // 0x37
+    None,               // 0x38
+    None,               // 0x39
+    None,               // 0x3a
+    None,               // 0x3b
+    None,               // 0x3c
+    None,               // 0x3d
+    None,               // 0x3e
+    None,               // 0x3f
+    Some("rLCDC"),      // 0x40
+    Some("rSTAT"),      // 0x41
+    Some("rSCY"),       // 0x42
+    Some("rSCX"),       // 0x43
+    Some("rLY"),        // 0x44
+    Some("rLYC"),       // 0x45
+    Some("rDMA"),       // 0x46
+    Some("rBGP"),       // 0x47
+    Some("rOBP0"),      // 0x48
+    Some("rOBP1"),      // 0x49
+    Some("rWY"),        // 0x4a
+    Some("rWX"),        // 0x4b
+    None,               // 0x4c
+    Some("rKEY1"),      // 0x4d
+    None,               // 0x4e
+    Some("rVBK"),       // 0x4f
+    None,               // 0x50
+    Some("rHDMA1"),     // 0x51
+    Some("rHDMA2"),     // 0x52
+    Some("rHDMA3"),     // 0x53
+    Some("rHDMA4"),     // 0x54
+    Some("rHDMA5"),     // 0x55
+    Some("rRP"),        // 0x56
+    None,               // 0x57
+    None,               // 0x58
+    None,               // 0x59
+    None,               // 0x5a
+    None,               // 0x5b
+    None,               // 0x5c
+    None,               // 0x5d
+    None,               // 0x5e
+    None,               // 0x5f
+    None,               // 0x60
+    None,               // 0x61
+    None,               // 0x62
+    None,               // 0x63
+    None,               // 0x64
+    None,               // 0x65
+    None,               // 0x66
+    None,               // 0x67
+    Some("rBCPS"),      // 0x68
+    Some("rBCPD"),      // 0x69
+    Some("rOCPS"),      // 0x6a
+    Some("rOCPD"),      // 0x6b
+    None,               // 0x6c
+    None,               // 0x6d
+    None,               // 0x6e
+    None,               // 0x6f
+    Some("rSVBK"),      // 0x70
+    None,               // 0x71
+    None,               // 0x72
+    None,               // 0x73
+    None,               // 0x74
+    None,               // 0x75
+    Some("rPCM12"),     // 0x76
+    Some("rPCM34"),     // 0x77
+    None,               // 0x78
+    None,               // 0x79
+    None,               // 0x7a
+    None,               // 0x7b
+    None,               // 0x7c
+    None,               // 0x7d
+    None,               // 0x7e
+    None,               // 0x7f
+    None,               // 0x80
+    None,               // 0x81
+    None,               // 0x82
+    None,               // 0x83
+    None,               // 0x84
+    None,               // 0x85
+    None,               // 0x86
+    None,               // 0x87
+    None,               // 0x88
+    None,               // 0x89
+    None,               // 0x8a
+    None,               // 0x8b
+    None,               // 0x8c
+    None,               // 0x8d
+    None,               // 0x8e
+    None,               // 0x8f
+    None,               // 0x90
+    None,               // 0x91
+    None,               // 0x92
+    None,               // 0x93
+    None,               // 0x94
+    None,               // 0x95
+    None,               // 0x96
+    None,               // 0x97
+    None,               // 0x98
+    None,               // 0x99
+    None,               // 0x9a
+    None,               // 0x9b
+    None,               // 0x9c
+    None,               // 0x9d
+    None,               // 0x9e
+    None,               // 0x9f
+    None,               // 0xa0
+    None,               // 0xa1
+    None,               // 0xa2
+    None,               // 0xa3
+    None,               // 0xa4
+    None,               // 0xa5
+    None,               // 0xa6
+    None,               // 0xa7
+    None,               // 0xa8
+    None,               // 0xa9
+    None,               // 0xaa
+    None,               // 0xab
+    None,               // 0xac
+    None,               // 0xad
+    None,               // 0xae
+    None,               // 0xaf
+    None,               // 0xb0
+    None,               // 0xb1
+    None,               // 0xb2
+    None,               // 0xb3
+    None,               // 0xb4
+    None,               // 0xb5
+    None,               // 0xb6
+    None,               // 0xb7
+    None,               // 0xb8
+    None,               // 0xb9
+    None,               // 0xba
+    None,               // 0xbb
+    None,               // 0xbc
+    None,               // 0xbd
+    None,               // 0xbe
+    None,               // 0xbf
+    None,               // 0xc0
+    None,               // 0xc1
+    None,               // 0xc2
+    None,               // 0xc3
+    None,               // 0xc4
+    None,               // 0xc5
+    None,               // 0xc6
+    None,               // 0xc7
+    None,               // 0xc8
+    None,               // 0xc9
+    None,               // 0xca
+    None,               // 0xcb
+    None,               // 0xcc
+    None,               // 0xcd
+    None,               // 0xce
+    None,               // 0xcf
+    None,               // 0xd0
+    None,               // 0xd1
+    None,               // 0xd2
+    None,               // 0xd3
+    None,               // 0xd4
+    None,               // 0xd5
+    None,               // 0xd6
+    None,               // 0xd7
+    None,               // 0xd8
+    None,               // 0xd9
+    None,               // 0xda
+    None,               // 0xdb
+    None,               // 0xdc
+    None,               // 0xdd
+    None,               // 0xde
+    None,               // 0xdf
+    None,               // 0xe0
+    None,               // 0xe1
+    None,               // 0xe2
+    None,               // 0xe3
+    None,               // 0xe4
+    None,               // 0xe5
+    None,               // 0xe6
+    None,               // 0xe7
+    None,               // 0xe8
+    None,               // 0xe9
+    None,               // 0xea
+    None,               // 0xeb
+    None,               // 0xec
+    None,               // 0xed
+    None,               // 0xee
+    None,               // 0xef
+    None,               // 0xf0
+    None,               // 0xf1
+    None,               // 0xf2
+    None,               // 0xf3
+    None,               // 0xf4
+    None,               // 0xf5
+    None,               // 0xf6
+    None,               // 0xf7
+    None,               // 0xf8
+    None,               // 0xf9
+    None,               // 0xfa
+    None,               // 0xfb
+    None,               // 0xfc
+    None,               // 0xfd
+    None,               // 0xfe
+    Some("rIE"),        // 0xff
+];
+
+/// Format one i8080 table argument (`libr/arch/p/i8080/i8080.c`
+/// `get_args`): kind 1 is the imm8 `0x%02x`, kind 2 the imm16
+/// `0x%04x`, kind 3 the in-opcode register
+/// `fmt[(opcode >> shift) & mask]`.
+fn fmt_arg8080(arg: Arg8080, opcode: u8, data: u32) -> String {
+    match arg.0 {
+        1 => format!("0x{data:02x}"),
+        2 => format!("0x{data:04x}"),
+        3 => {
+            let idx = ((opcode >> arg.1) & arg.2) as usize;
+            let table = match arg.3 {
+                1 => FMT8080_REG.as_slice(),
+                2 => FMT8080_RP.as_slice(),
+                3 => FMT8080_PUSH_RP.as_slice(),
+                _ => FMT8080_RST.as_slice(),
+            };
+            table[idx].to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Intel 8080 (`libr/arch/p/i8080/i8080.c` `i8080_disasm`): look the
+/// opcode up in OP8080, format the name and args, split at the first
+/// space into mnemonic + operands. The type comes from the table;
+/// jumps/calls record the absolute target, `rst n` the vector n*8.
+fn decode_i8080(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (ty, size, name, arg1, arg2) = OP8080[op as usize];
+    let size = size as usize;
+    if bytes.len() < size {
+        return Err(err_trunc(bytes.len()));
+    }
+    let data: u32 = match size {
+        2 => bytes[1] as u32,
+        3 => get_u16(bytes, 1)? as u32,
+        _ => 0,
+    };
+    let mut text = name.to_string();
+    if arg1.0 != 0 {
+        text.push(' ');
+        text.push_str(&fmt_arg8080(arg1, op, data));
+    }
+    if arg2.0 != 0 {
+        text.push_str(", ");
+        text.push_str(&fmt_arg8080(arg2, op, data));
+    }
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let mut insn = Instruction::new(base, bytes[..size].to_vec(), &mnemonic, operands);
+    insn.ty = ty;
+    if matches!(ty, InsnType::Jmp | InsnType::Jcc | InsnType::Call) {
+        insn.branch_target = Some(if name == "rst" {
+            // 1-byte form: the vector is the rst number times 8.
+            (((op >> 3) & 7) as u64) * 8
+        } else {
+            data as u64
+        });
+    }
+    Ok(insn)
+}
+
+/// Game Boy (`libr/arch/p/gb/gbdis.c` `gbDisass`): the table gives a
+/// printf-style name and a type; GB_16BIT is the 0xcb prefix form
+/// (`cb_ops[buf[1] >> 3] + " " + cb_regs[buf[1] & 7]`), ARG_8/ARG_16
+/// fill the `%02x`/`%04x` with the operand bytes, GB_IO fills `%s`
+/// with the named IO register (or `0xff%02x` when unnamed). `jr`
+/// prints the raw offset byte, not the target; the branch target is
+/// still recorded. Unconditional `jp`/`jr` are Jmp, conditional
+/// forms Jcc; `rst n` is a call to vector n.
+fn decode_gb(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (fmt, ty) = GB_OP[op as usize];
+    // Type bits: GB_8BIT=1 GB_16BIT=2 ARG_8=4 ARG_16=8 GB_IO=16.
+    let size = match ty {
+        1 => 1,          // GB_8BIT
+        2 | 5 | 21 => 2, // GB_16BIT, GB_8BIT+ARG_8, GB_8BIT+ARG_8+GB_IO
+        9 => 3,          // GB_8BIT+ARG_16
+        _ => 1,
+    };
+    if bytes.len() < size {
+        return Err(err_trunc(bytes.len()));
+    }
+    let text = match ty {
+        1 => fmt.to_string(), // GB_8BIT
+        2 => {
+            // GB_16BIT: the 0xcb prefix form.
+            let b1 = bytes[1] as usize;
+            format!("{} {}", GB_CB_OPS[b1 >> 3], GB_CB_REGS[b1 & 7])
+        }
+        5 => fmt.replace("%02x", &format!("{:02x}", bytes[1])), // GB_8BIT+ARG_8
+        9 => {
+            // GB_8BIT+ARG_16.
+            fmt.replace("%04x", &format!("{:04x}", get_u16(bytes, 1)?))
+        }
+        21 => {
+            // GB_8BIT+ARG_8+GB_IO.
+            let b1 = bytes[1];
+            let reg = match GB_IO_REGS[b1 as usize] {
+                Some(name) => name.to_string(),
+                None => format!("0xff{b1:02x}"),
+            };
+            fmt.replace("%s", &reg)
+        }
+        _ => "invalid".to_string(),
+    };
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let mut insn = Instruction::new(base, bytes[..size].to_vec(), &mnemonic, &operands);
+    match mnemonic.as_str() {
+        "jp" => {
+            if operands == "hl" {
+                insn.ty = InsnType::Jmp;
+            } else {
+                insn.ty = if operands.starts_with("nZ,")
+                    || operands.starts_with("Z,")
+                    || operands.starts_with("nC,")
+                    || operands.starts_with("C,")
+                {
+                    InsnType::Jcc
+                } else {
+                    InsnType::Jmp
+                };
+                insn.branch_target = Some(get_u16(bytes, 1)? as u64);
+            }
+        }
+        "call" => {
+            insn.ty = InsnType::Call;
+            insn.branch_target = Some(get_u16(bytes, 1)? as u64);
+        }
+        "ret" => {
+            insn.ty = if operands.is_empty() {
+                InsnType::Ret
+            } else {
+                InsnType::Jcc
+            };
+        }
+        "reti" => insn.ty = InsnType::Ret,
+        "jr" => {
+            insn.ty = if operands.starts_with("nZ,")
+                || operands.starts_with("Z,")
+                || operands.starts_with("nC,")
+                || operands.starts_with("C,")
+            {
+                InsnType::Jcc
+            } else {
+                InsnType::Jmp
+            };
+            // Relative target, wrapped to the 16-bit address space.
+            let rel = bytes[1] as i8 as i64;
+            insn.branch_target = Some(base.wrapping_add(2).wrapping_add(rel as u64) & 0xffff);
+        }
+        "rst" => {
+            insn.ty = InsnType::Call;
+            if let Ok(n) = insn.operands.trim().parse::<u64>() {
+                insn.branch_target = Some(n);
+            }
+        }
+        "cp" => insn.ty = InsnType::Cmp,
+        "ldh" | "ldi" | "ldd" => {
+            insn.ty = if insn.operands.starts_with("a,") {
+                InsnType::Load
+            } else {
+                InsnType::Store
+            };
+        }
+        _ => {}
+    }
+    Ok(insn)
+}
+
+// Z80 opcode tables, generated from the reference
+// `libr/arch/p/z80/z80_tab.h` by target/parity14/gen_z80.py.
+// Type bits: UNK=1, OP8=2, OP16=4, OP24=8, ARG8=16,
+// ARG16=32, ENC0=64, ENC1=128.
+const Z80_OP: [(&str, u8); 256] = [
+    ("nop", 2),
+    ("ld bc, 0x%04x", 34),
+    ("ld [bc], a", 2),
+    ("inc bc", 2),
+    ("inc b", 2),
+    ("dec b", 2),
+    ("ld b, 0x%02x", 18),
+    ("rlca", 2),
+    ("ex af, af'", 2),
+    ("add hl, bc", 2),
+    ("ld a, [bc]", 2),
+    ("dec bc", 2),
+    ("inc c", 2),
+    ("dec c", 2),
+    ("ld c, 0x%02x", 18),
+    ("rrca", 2),
+    ("djnz 0x%02x", 18),
+    ("ld de, 0x%04x", 34),
+    ("ld [de], a", 2),
+    ("inc de", 2),
+    ("inc d", 2),
+    ("dec d", 2),
+    ("ld d, 0x%02x", 18),
+    ("rla", 2),
+    ("jr 0x%02x", 18),
+    ("add hl, de", 2),
+    ("ld a, [de]", 2),
+    ("dec de", 2),
+    ("inc e", 2),
+    ("dec e", 2),
+    ("ld e, 0x%02x", 18),
+    ("rra", 2),
+    ("jr nz, 0x%02x", 18),
+    ("ld hl, 0x%04x", 34),
+    ("ld [0x%04x], hl", 34),
+    ("inc hl", 2),
+    ("inc h", 2),
+    ("dec h", 2),
+    ("ld h, 0x%02x", 18),
+    ("daa", 2),
+    ("jr z, 0x%02x", 18),
+    ("add hl, hl", 2),
+    ("ld hl, [0x%04x]", 34),
+    ("dec hl", 2),
+    ("inc l", 2),
+    ("dec l", 2),
+    ("ld l, 0x%02x", 18),
+    ("cpl", 2),
+    ("jr nc, 0x%02x", 18),
+    ("ld sp, 0x%04x", 34),
+    ("ld [0x%04x], a", 34),
+    ("inc sp", 2),
+    ("inc [hl]", 2),
+    ("dec [hl]", 2),
+    ("ld [hl], 0x%02x", 18),
+    ("scf", 2),
+    ("jr c, 0x%02x", 18),
+    ("add hl, sp", 2),
+    ("ld a, [0x%04x]", 34),
+    ("dec sp", 2),
+    ("inc a", 2),
+    ("dec a", 2),
+    ("ld a, 0x%02x", 18),
+    ("ccf", 2),
+    ("ld b, b", 2),
+    ("ld b, c", 2),
+    ("ld b, d", 2),
+    ("ld b, e", 2),
+    ("ld b, h", 2),
+    ("ld b, l", 2),
+    ("ld b, [hl]", 2),
+    ("ld b, a", 2),
+    ("ld c, b", 2),
+    ("ld c, c", 2),
+    ("ld c, d", 2),
+    ("ld c, e", 2),
+    ("ld c, h", 2),
+    ("ld c, l", 2),
+    ("ld c, [hl]", 2),
+    ("ld c, a", 2),
+    ("ld d, b", 2),
+    ("ld d, c", 2),
+    ("ld d, d", 2),
+    ("ld d, e", 2),
+    ("ld d, h", 2),
+    ("ld d, l", 2),
+    ("ld d, [hl]", 2),
+    ("ld d, a", 2),
+    ("ld e, b", 2),
+    ("ld e, c", 2),
+    ("ld e, d", 2),
+    ("ld e, e", 2),
+    ("ld e, h", 2),
+    ("ld e, l", 2),
+    ("ld e, [hl]", 2),
+    ("ld e, a", 2),
+    ("ld h, b", 2),
+    ("ld h, c", 2),
+    ("ld h, d", 2),
+    ("ld h, e", 2),
+    ("ld h, h", 2),
+    ("ld h, l", 2),
+    ("ld h, [hl]", 2),
+    ("ld h, a", 2),
+    ("ld l, b", 2),
+    ("ld l, c", 2),
+    ("ld l, d", 2),
+    ("ld l, e", 2),
+    ("ld l, h", 2),
+    ("ld l, l", 2),
+    ("ld l, [hl]", 2),
+    ("ld l, a", 2),
+    ("ld [hl], b", 2),
+    ("ld [hl], c", 2),
+    ("ld [hl], d", 2),
+    ("ld [hl], e", 2),
+    ("ld [hl], h", 2),
+    ("ld [hl], l", 2),
+    ("halt", 2),
+    ("ld [hl], a", 2),
+    ("ld a, b", 2),
+    ("ld a, c", 2),
+    ("ld a, d", 2),
+    ("ld a, e", 2),
+    ("ld a, h", 2),
+    ("ld a, l", 2),
+    ("ld a, [hl]", 2),
+    ("ld a, a", 2),
+    ("add a, b", 2),
+    ("add a, c", 2),
+    ("add a, d", 2),
+    ("add a, e", 2),
+    ("add a, h", 2),
+    ("add a, l", 2),
+    ("add a, [hl]", 2),
+    ("add a, a", 2),
+    ("adc a, b", 2),
+    ("adc a, c", 2),
+    ("adc a, d", 2),
+    ("adc a, e", 2),
+    ("adc a, h", 2),
+    ("adc a, l", 2),
+    ("adc a, [hl]", 2),
+    ("adc a, a", 2),
+    ("sub b", 2),
+    ("sub c", 2),
+    ("sub d", 2),
+    ("sub e", 2),
+    ("sub h", 2),
+    ("sub l", 2),
+    ("sub [hl]", 2),
+    ("sub a", 2),
+    ("sbc a, b", 2),
+    ("sbc a, c", 2),
+    ("sbc a, d", 2),
+    ("sbc a, e", 2),
+    ("sbc a, h", 2),
+    ("sbc a, l", 2),
+    ("sbc a, [hl]", 2),
+    ("sbc a, a", 2),
+    ("and b", 2),
+    ("and c", 2),
+    ("and d", 2),
+    ("and e", 2),
+    ("and h", 2),
+    ("and l", 2),
+    ("and [hl]", 2),
+    ("and a", 2),
+    ("xor b", 2),
+    ("xor c", 2),
+    ("xor d", 2),
+    ("xor e", 2),
+    ("xor h", 2),
+    ("xor l", 2),
+    ("xor [hl]", 2),
+    ("xor a", 2),
+    ("or b", 2),
+    ("or c", 2),
+    ("or d", 2),
+    ("or e", 2),
+    ("or h", 2),
+    ("or l", 2),
+    ("or [hl]", 2),
+    ("or a", 2),
+    ("cp b", 2),
+    ("cp c", 2),
+    ("cp d", 2),
+    ("cp e", 2),
+    ("cp h", 2),
+    ("cp l", 2),
+    ("cp [hl]", 2),
+    ("cp a", 2),
+    ("ret nz", 2),
+    ("pop bc", 2),
+    ("jp nz, 0x%04x", 34),
+    ("jp 0x%04x", 34),
+    ("call nz, 0x%04x", 34),
+    ("push bc", 2),
+    ("add a, 0x%02x", 18),
+    ("rst 0x00", 2),
+    ("ret z", 2),
+    ("ret", 2),
+    ("jp z, 0x%04x", 34),
+    ("", 4),
+    ("call z, 0x%04x", 34),
+    ("call 0x%04x", 34),
+    ("adc a, 0x%02x", 18),
+    ("rst 0x08", 2),
+    ("ret nc", 2),
+    ("pop de", 2),
+    ("jp nc, 0x%04x", 34),
+    ("out [0x%02x], a", 18),
+    ("call nc, 0x%04x", 34),
+    ("push de", 2),
+    ("sub 0x%02x", 18),
+    ("rst 0x10", 2),
+    ("ret c", 2),
+    ("exx", 2),
+    ("jp c, 0x%04x", 34),
+    ("in a, [0x%02x]", 18),
+    ("call c, 0x%04x", 34),
+    ("", 65),
+    ("sbc a, 0x%02x", 18),
+    ("rst 0x18", 2),
+    ("ret po", 2),
+    ("pop hl", 2),
+    ("jp po, 0x%04x", 34),
+    ("ex [sp], hl", 2),
+    ("call po, 0x%04x", 34),
+    ("push hl", 2),
+    ("and 0x%02x", 18),
+    ("rst 0x20", 2),
+    ("ret pe", 2),
+    ("jp [hl]", 2),
+    ("jp pe, 0x%04x", 34),
+    ("ex de, hl", 2),
+    ("call pe, 0x%04x", 34),
+    ("", 129),
+    ("xor 0x%02x", 18),
+    ("rst 0x28", 2),
+    ("ret p", 2),
+    ("pop af", 2),
+    ("jp p, 0x%04x", 34),
+    ("di", 2),
+    ("call p, 0x%04x", 34),
+    ("push af", 2),
+    ("or 0x%02x", 18),
+    ("rst 0x30", 2),
+    ("ret m", 2),
+    ("ld sp, hl", 2),
+    ("jp m, 0x%04x", 34),
+    ("ei", 2),
+    ("call m, 0x%04x", 34),
+    ("", 65),
+    ("cp 0x%02x", 18),
+    ("rst 0x38", 2),
+];
+
+const Z80_DD: [(&str, u8); 87] = [
+    ("add ix, bc", 4),
+    ("add ix, de", 4),
+    ("ld ix, 0x%04x", 36),
+    ("ld [0x%04x], ix", 36),
+    ("inc ix", 4),
+    ("inc ixh", 4),
+    ("dec ixh", 4),
+    ("ld ixh, 0x%02x", 20),
+    ("add ix, ix", 4),
+    ("ld ix, [0x%04x]", 36),
+    ("dec ix", 4),
+    ("inc ixl", 4),
+    ("dec ixl", 4),
+    ("ld ixl, 0x%02x", 20),
+    ("inc [ix+0x%02x]", 20),
+    ("dec [ix+0x%02x]", 20),
+    ("ld [ix+0x%02x], 0x%02x", 52),
+    ("add ix, sp", 4),
+    ("ld b, ixh", 4),
+    ("ld b, ixl", 4),
+    ("ld b, [ix+0x%02x]", 20),
+    ("ld c, ixh", 4),
+    ("ld c, ixl", 4),
+    ("ld c, [ix+0x%02x]", 20),
+    ("ld d, ixh", 4),
+    ("ld d, ixl", 4),
+    ("ld d, [ix+0x%02x]", 20),
+    ("ld e, ixh", 4),
+    ("ld e, ixl", 4),
+    ("ld e, [ix+0x%02x]", 20),
+    ("ld ixh, b", 4),
+    ("ld ixh, c", 4),
+    ("ld ixh, d", 4),
+    ("ld ixh, e", 4),
+    ("ld ixh, ixh", 4),
+    ("ld ixh, ixl", 4),
+    ("ld h, [ix+0x%02x]", 20),
+    ("ld ixh, a", 4),
+    ("ld ixl, b", 4),
+    ("ld ixl, c", 4),
+    ("ld ixl, d", 4),
+    ("ld ixl, e", 4),
+    ("ld ixl, ixh", 4),
+    ("ld ixl, ixl", 4),
+    ("ld l, [ix+0x%02x]", 20),
+    ("ld ixl, a", 4),
+    ("ld [ix+0x%02x], b", 20),
+    ("ld [ix+0x%02x], c", 20),
+    ("ld [ix+0x%02x], d", 20),
+    ("ld [ix+0x%02x], e", 20),
+    ("ld [ix+0x%02x], h", 20),
+    ("ld [ix+0x%02x], l", 20),
+    ("ld [ix+0x%02x], a", 20),
+    ("ld a, ixh", 4),
+    ("ld a, ixl", 4),
+    ("ld a, [ix+0x%02x]", 20),
+    ("add a, ixh", 4),
+    ("add a, ixl", 4),
+    ("add a, [ix+0x%02x]", 20),
+    ("adc a, ixh", 4),
+    ("adc a, ixl", 4),
+    ("adc a, [ix+0x%02x]", 20),
+    ("sub a, ixh", 4),
+    ("sub a, ixl", 4),
+    ("sub [ix+0x%02x]", 20),
+    ("sbc a, ixh", 4),
+    ("sbc a, ixl", 4),
+    ("sbc a, [ix+0x%02x]", 20),
+    ("and ixh", 4),
+    ("and ixl", 4),
+    ("and [ix+0x%02x]", 20),
+    ("xor ixh", 4),
+    ("xor ixl", 4),
+    ("xor [ix+0x%02x]", 20),
+    ("or ixh", 4),
+    ("or ixl", 4),
+    ("or [ix+0x%02x]", 20),
+    ("cp ixh", 4),
+    ("cp ixl", 4),
+    ("cp [ix+0x%02x]", 20),
+    ("", 24),
+    ("pop ix", 4),
+    ("ex [sp], ix", 4),
+    ("push ix", 4),
+    ("jp [ix]", 4),
+    ("ld sp, ix", 4),
+    ("invalid", 4),
+];
+
+const Z80_ED: [(&str, u8); 60] = [
+    ("in b, [c]", 4),
+    ("out [c], b", 4),
+    ("sbc hl, bc", 4),
+    ("ld [0x%04x], bc", 36),
+    ("neg", 4),
+    ("retn", 4),
+    ("im 0", 4),
+    ("ld i, a", 4),
+    ("in c, [c]", 4),
+    ("out [c], c", 4),
+    ("adc hl, bc", 4),
+    ("ld bc, [0x%04x]", 36),
+    ("reti", 4),
+    ("ld r, a", 4),
+    ("in d, [c]", 4),
+    ("out [c], d", 4),
+    ("sbc hl, de", 4),
+    ("ld [0x%04x], de", 36),
+    ("im 1", 4),
+    ("ld a, i", 4),
+    ("in e, [c]", 4),
+    ("out [c], e", 4),
+    ("adc hl, de", 4),
+    ("ld de, [0x%04x]", 36),
+    ("im 2", 4),
+    ("ld a, r", 4),
+    ("in h, [c]", 4),
+    ("out [c], h", 4),
+    ("sbc hl, hl", 4),
+    ("rrd", 4),
+    ("in l, [c]", 4),
+    ("out [c], l", 4),
+    ("adc hl, hl", 4),
+    ("rld", 4),
+    ("in [c]", 4),
+    ("out [c], 0", 4),
+    ("sbc hl, sp", 4),
+    ("ld [0x%04x], sp", 36),
+    ("in a, [c]", 4),
+    ("out [c], a", 4),
+    ("adc hl, sp", 4),
+    ("ld sp, [0x%04x]", 36),
+    ("ldi", 4),
+    ("cpi", 4),
+    ("ini", 4),
+    ("outi", 4),
+    ("ldd", 4),
+    ("cpd", 4),
+    ("ind", 4),
+    ("outd", 4),
+    ("ldir", 4),
+    ("cpir", 4),
+    ("inir", 4),
+    ("otir", 4),
+    ("lddr", 4),
+    ("cpdr", 4),
+    ("indr", 4),
+    ("otdr", 4),
+    ("invalid", 4),
+    ("invalid", 4),
+];
+
+const Z80_FD: [(&str, u8); 87] = [
+    ("add iy, bc", 4),
+    ("add iy, de", 4),
+    ("ld iy, 0x%04x", 36),
+    ("ld [0x%04x], iy", 36),
+    ("inc iy", 4),
+    ("inc iyh", 4),
+    ("dec iyh", 4),
+    ("ld iyh, 0x%02x", 20),
+    ("add iy, iy", 4),
+    ("ld iy, [0x%04x]", 36),
+    ("dec iy", 4),
+    ("inc iyl", 4),
+    ("dec iyl", 4),
+    ("ld iyl, 0x%02x", 20),
+    ("inc [iy+0x%02x]", 20),
+    ("dec [iy+0x%02x]", 20),
+    ("ld [iy+0x%02x], 0x%02x", 52),
+    ("add iy, sp", 4),
+    ("ld b, iyh", 4),
+    ("ld b, iyl", 4),
+    ("ld b, [iy+0x%02x]", 20),
+    ("ld c, iyh", 4),
+    ("ld c, iyl", 4),
+    ("ld c, [iy+0x%02x]", 20),
+    ("ld d, iyh", 4),
+    ("ld d, iyl", 4),
+    ("ld d, [iy+0x%02x]", 20),
+    ("ld e, iyh", 4),
+    ("ld e, iyl", 4),
+    ("ld e, [iy+0x%02x]", 20),
+    ("ld iyh, b", 4),
+    ("ld iyh, c", 4),
+    ("ld iyh, d", 4),
+    ("ld iyh, e", 4),
+    ("ld iyh, iyh", 4),
+    ("ld iyh, iyl", 4),
+    ("ld h, [iy+0x%02x]", 20),
+    ("ld iyh, a", 4),
+    ("ld iyl, b", 4),
+    ("ld iyl, c", 4),
+    ("ld iyl, d", 4),
+    ("ld iyl, e", 4),
+    ("ld iyl, iyh", 4),
+    ("ld iyl, iyl", 4),
+    ("ld l, [iy+0x%02x]", 20),
+    ("ld iyl, a", 4),
+    ("ld [iy+0x%02x], b", 20),
+    ("ld [iy+0x%02x], c", 20),
+    ("ld [iy+0x%02x], d", 20),
+    ("ld [iy+0x%02x], e", 20),
+    ("ld [iy+0x%02x], h", 20),
+    ("ld [iy+0x%02x], l", 20),
+    ("ld [iy+0x%02x], a", 20),
+    ("ld a, iyh", 4),
+    ("ld a, iyl", 4),
+    ("ld a, [iy+0x%02x]", 20),
+    ("add a, iyh", 4),
+    ("add a, iyl", 4),
+    ("add a, [iy+0x%02x]", 20),
+    ("adc a, iyh", 4),
+    ("adc a, iyl", 4),
+    ("adc a, [iy+0x%02x]", 20),
+    ("sub iyh", 4),
+    ("sub iyl", 4),
+    ("sub [iy+0x%02x]", 20),
+    ("sbc a, iyh", 4),
+    ("sbc a, iyl", 4),
+    ("sbc a, [iy+0x%02x]", 20),
+    ("and iyh", 4),
+    ("and iyl", 4),
+    ("and [iy+0x%02x]", 20),
+    ("xor iyh", 4),
+    ("xor iyl", 4),
+    ("xor [iy+0x%02x]", 20),
+    ("or iyh", 4),
+    ("or iyl", 4),
+    ("or [iy+0x%02x]", 20),
+    ("cp iyh", 4),
+    ("cp iyl", 4),
+    ("cp [iy+0x%02x]", 20),
+    ("", 24),
+    ("pop iy", 4),
+    ("ex [sp], iy", 4),
+    ("push iy", 4),
+    ("jp [iy]", 4),
+    ("ld sp, iy", 4),
+    ("invalid", 4),
+];
+
+const Z80_CB: [&str; 256] = [
+    "rlc b",
+    "rlc c",
+    "rlc d",
+    "rlc e",
+    "rlc h",
+    "rlc l",
+    "rlc [hl]",
+    "rlc a",
+    "rrc b",
+    "rrc c",
+    "rrc d",
+    "rrc e",
+    "rrc h",
+    "rrc l",
+    "rrc [hl]",
+    "rrc a",
+    "rl b",
+    "rl c",
+    "rl d",
+    "rl e",
+    "rl h",
+    "rl l",
+    "rl [hl]",
+    "rl a",
+    "rr b",
+    "rr c",
+    "rr d",
+    "rr e",
+    "rr h",
+    "rr l",
+    "rr [hl]",
+    "rr a",
+    "sla b",
+    "sla c",
+    "sla d",
+    "sla e",
+    "sla h",
+    "sla l",
+    "sla [hl]",
+    "sla a",
+    "sra b",
+    "sra c",
+    "sra d",
+    "sra e",
+    "sra h",
+    "sra l",
+    "sra [hl]",
+    "sra a",
+    "sll b",
+    "sll c",
+    "sll d",
+    "sll e",
+    "sll h",
+    "sll l",
+    "sll [hl]",
+    "sll a",
+    "srl b",
+    "srl c",
+    "srl d",
+    "srl e",
+    "srl h",
+    "srl l",
+    "srl [hl]",
+    "srl a",
+    "bit 0, b",
+    "bit 0, c",
+    "bit 0, d",
+    "bit 0, e",
+    "bit 0, h",
+    "bit 0, l",
+    "bit 0, [hl]",
+    "bit 0, a",
+    "bit 1, b",
+    "bit 1, c",
+    "bit 1, d",
+    "bit 1, e",
+    "bit 1, h",
+    "bit 1, l",
+    "bit 1, [hl]",
+    "bit 1, a",
+    "bit 2, b",
+    "bit 2, c",
+    "bit 2, d",
+    "bit 2, e",
+    "bit 2, h",
+    "bit 2, l",
+    "bit 2, [hl]",
+    "bit 2, a",
+    "bit 3, b",
+    "bit 3, c",
+    "bit 3, d",
+    "bit 3, e",
+    "bit 3, h",
+    "bit 3, l",
+    "bit 3, [hl]",
+    "bit 3, a",
+    "bit 4, b",
+    "bit 4, c",
+    "bit 4, d",
+    "bit 4, e",
+    "bit 4, h",
+    "bit 4, l",
+    "bit 4, [hl]",
+    "bit 4, a",
+    "bit 5, b",
+    "bit 5, c",
+    "bit 5, d",
+    "bit 5, e",
+    "bit 5, h",
+    "bit 5, l",
+    "bit 5, [hl]",
+    "bit 5, a",
+    "bit 6, b",
+    "bit 6, c",
+    "bit 6, d",
+    "bit 6, e",
+    "bit 6, h",
+    "bit 6, l",
+    "bit 6, [hl]",
+    "bit 6, a",
+    "bit 7, b",
+    "bit 7, c",
+    "bit 7, d",
+    "bit 7, e",
+    "bit 7, h",
+    "bit 7, l",
+    "bit 7, [hl]",
+    "bit 7, a",
+    "res 0, b",
+    "res 0, c",
+    "res 0, d",
+    "res 0, e",
+    "res 0, h",
+    "res 0, l",
+    "res 0, [hl]",
+    "res 0, a",
+    "res 1, b",
+    "res 1, c",
+    "res 1, d",
+    "res 1, e",
+    "res 1, h",
+    "res 1, l",
+    "res 1, [hl]",
+    "res 1, a",
+    "res 2, b",
+    "res 2, c",
+    "res 2, d",
+    "res 2, e",
+    "res 2, h",
+    "res 2, l",
+    "res 2, [hl]",
+    "res 2, a",
+    "res 3, b",
+    "res 3, c",
+    "res 3, d",
+    "res 3, e",
+    "res 3, h",
+    "res 3, l",
+    "res 3, [hl]",
+    "res 3, a",
+    "res 4, b",
+    "res 4, c",
+    "res 4, d",
+    "res 4, e",
+    "res 4, h",
+    "res 4, l",
+    "res 4, [hl]",
+    "res 4, a",
+    "res 5, b",
+    "res 5, c",
+    "res 5, d",
+    "res 5, e",
+    "res 5, h",
+    "res 5, l",
+    "res 5, [hl]",
+    "res 5, a",
+    "res 6, b",
+    "res 6, c",
+    "res 6, d",
+    "res 6, e",
+    "res 6, h",
+    "res 6, l",
+    "res 6, [hl]",
+    "res 6, a",
+    "res 7, b",
+    "res 7, c",
+    "res 7, d",
+    "res 7, e",
+    "res 7, h",
+    "res 7, l",
+    "res 7, [hl]",
+    "res 7, a",
+    "set 0, b",
+    "set 0, c",
+    "set 0, d",
+    "set 0, e",
+    "set 0, h",
+    "set 0, l",
+    "set 0, [hl]",
+    "set 0, a",
+    "set 1, b",
+    "set 1, c",
+    "set 1, d",
+    "set 1, e",
+    "set 1, h",
+    "set 1, l",
+    "set 1, [hl]",
+    "set 1, a",
+    "set 2, b",
+    "set 2, c",
+    "set 2, d",
+    "set 2, e",
+    "set 2, h",
+    "set 2, l",
+    "set 2, [hl]",
+    "set 2, a",
+    "set 3, b",
+    "set 3, c",
+    "set 3, d",
+    "set 3, e",
+    "set 3, h",
+    "set 3, l",
+    "set 3, [hl]",
+    "set 3, a",
+    "set 4, b",
+    "set 4, c",
+    "set 4, d",
+    "set 4, e",
+    "set 4, h",
+    "set 4, l",
+    "set 4, [hl]",
+    "set 4, a",
+    "set 5, b",
+    "set 5, c",
+    "set 5, d",
+    "set 5, e",
+    "set 5, h",
+    "set 5, l",
+    "set 5, [hl]",
+    "set 5, a",
+    "set 6, b",
+    "set 6, c",
+    "set 6, d",
+    "set 6, e",
+    "set 6, h",
+    "set 6, l",
+    "set 6, [hl]",
+    "set 6, a",
+    "set 7, b",
+    "set 7, c",
+    "set 7, d",
+    "set 7, e",
+    "set 7, h",
+    "set 7, l",
+    "set 7, [hl]",
+    "set 7, a",
+];
+
+const Z80_DDCB: [&str; 201] = [
+    "rlc [ix+0x%02x], b",
+    "rlc [ix+0x%02x], c",
+    "rlc [ix+0x%02x], d",
+    "rlc [ix+0x%02x], e",
+    "rlc [ix+0x%02x], h",
+    "rlc [ix+0x%02x], l",
+    "rlc [ix+0x%02x]",
+    "rlc [ix+0x%02x], a",
+    "rrc [ix+0x%02x], b",
+    "rrc [ix+0x%02x], c",
+    "rrc [ix+0x%02x], d",
+    "rrc [ix+0x%02x], e",
+    "rrc [ix+0x%02x], h",
+    "rrc [ix+0x%02x], l",
+    "rrc [ix+0x%02x]",
+    "rrc [ix+0x%02x], a",
+    "rl [ix+0x%02x], b",
+    "rl [ix+0x%02x], c",
+    "rl [ix+0x%02x], d",
+    "rl [ix+0x%02x], e",
+    "rl [ix+0x%02x], h",
+    "rl [ix+0x%02x], l",
+    "rl [ix+0x%02x]",
+    "rl [ix+0x%02x], a",
+    "rr [ix+0x%02x], b",
+    "rr [ix+0x%02x], c",
+    "rr [ix+0x%02x], d",
+    "rr [ix+0x%02x], e",
+    "rr [ix+0x%02x], h",
+    "rr [ix+0x%02x], l",
+    "rr [ix+0x%02x]",
+    "rr [ix+0x%02x], a",
+    "sla [ix+0x%02x], b",
+    "sla [ix+0x%02x], c",
+    "sla [ix+0x%02x], d",
+    "sla [ix+0x%02x], e",
+    "sla [ix+0x%02x], h",
+    "sla [ix+0x%02x], l",
+    "sla [ix+0x%02x]",
+    "sla [ix+0x%02x], a",
+    "sra [ix+0x%02x], b",
+    "sra [ix+0x%02x], c",
+    "sra [ix+0x%02x], d",
+    "sra [ix+0x%02x], e",
+    "sra [ix+0x%02x], h",
+    "sra [ix+0x%02x], l",
+    "sra [ix+0x%02x]",
+    "sra [ix+0x%02x], a",
+    "sll [ix+0x%02x], b",
+    "sll [ix+0x%02x], c",
+    "sll [ix+0x%02x], d",
+    "sll [ix+0x%02x], e",
+    "sll [ix+0x%02x], h",
+    "sll [ix+0x%02x], l",
+    "sll [ix+0x%02x]",
+    "sll [ix+0x%02x], a",
+    "srl [ix+0x%02x], b",
+    "srl [ix+0x%02x], c",
+    "srl [ix+0x%02x], d",
+    "srl [ix+0x%02x], e",
+    "srl [ix+0x%02x], h",
+    "srl [ix+0x%02x], l",
+    "srl [ix+0x%02x]",
+    "srl [ix+0x%02x], a",
+    "bit 0, [ix+0x%02x]",
+    "bit 1, [ix+0x%02x]",
+    "bit 2, [ix+0x%02x]",
+    "bit 3, [ix+0x%02x]",
+    "bit 4, [ix+0x%02x]",
+    "bit 5, [ix+0x%02x]",
+    "bit 6, [ix+0x%02x]",
+    "bit 7, [ix+0x%02x]",
+    "res 0, [ix+0x%02x], b",
+    "res 0, [ix+0x%02x], c",
+    "res 0, [ix+0x%02x], d",
+    "res 0, [ix+0x%02x], e",
+    "res 0, [ix+0x%02x], h",
+    "res 0, [ix+0x%02x], l",
+    "res 0, [ix+0x%02x]",
+    "res 0, [ix+0x%02x], a",
+    "res 1, [ix+0x%02x], b",
+    "res 1, [ix+0x%02x], c",
+    "res 1, [ix+0x%02x], d",
+    "res 1, [ix+0x%02x], e",
+    "res 1, [ix+0x%02x], h",
+    "res 1, [ix+0x%02x], l",
+    "res 1, [ix+0x%02x]",
+    "res 1, [ix+0x%02x], a",
+    "res 2, [ix+0x%02x], b",
+    "res 2, [ix+0x%02x], c",
+    "res 2, [ix+0x%02x], d",
+    "res 2, [ix+0x%02x], e",
+    "res 2, [ix+0x%02x], h",
+    "res 2, [ix+0x%02x], l",
+    "res 2, [ix+0x%02x]",
+    "res 2, [ix+0x%02x], a",
+    "res 3, [ix+0x%02x], b",
+    "res 3, [ix+0x%02x], c",
+    "res 3, [ix+0x%02x], d",
+    "res 3, [ix+0x%02x], e",
+    "res 3, [ix+0x%02x], h",
+    "res 3, [ix+0x%02x], l",
+    "res 3, [ix+0x%02x]",
+    "res 3, [ix+0x%02x], a",
+    "res 4, [ix+0x%02x], b",
+    "res 4, [ix+0x%02x], c",
+    "res 4, [ix+0x%02x], d",
+    "res 4, [ix+0x%02x], e",
+    "res 4, [ix+0x%02x], h",
+    "res 4, [ix+0x%02x], l",
+    "res 4, [ix+0x%02x]",
+    "res 4, [ix+0x%02x], a",
+    "res 5, [ix+0x%02x], b",
+    "res 5, [ix+0x%02x], c",
+    "res 5, [ix+0x%02x], d",
+    "res 5, [ix+0x%02x], e",
+    "res 5, [ix+0x%02x], h",
+    "res 5, [ix+0x%02x], l",
+    "res 5, [ix+0x%02x]",
+    "res 5, [ix+0x%02x], a",
+    "res 6, [ix+0x%02x], b",
+    "res 6, [ix+0x%02x], c",
+    "res 6, [ix+0x%02x], d",
+    "res 6, [ix+0x%02x], e",
+    "res 6, [ix+0x%02x], h",
+    "res 6, [ix+0x%02x], l",
+    "res 6, [ix+0x%02x]",
+    "res 6, [ix+0x%02x], a",
+    "res 7, [ix+0x%02x], b",
+    "res 7, [ix+0x%02x], c",
+    "res 7, [ix+0x%02x], d",
+    "res 7, [ix+0x%02x], e",
+    "res 7, [ix+0x%02x], h",
+    "res 7, [ix+0x%02x], l",
+    "res 7, [ix+0x%02x]",
+    "res 7, [ix+0x%02x], a",
+    "set 0, [ix+0x%02x], b",
+    "set 0, [ix+0x%02x], c",
+    "set 0, [ix+0x%02x], d",
+    "set 0, [ix+0x%02x], e",
+    "set 0, [ix+0x%02x], h",
+    "set 0, [ix+0x%02x], l",
+    "set 0, [ix+0x%02x]",
+    "set 0, [ix+0x%02x], a",
+    "set 1, [ix+0x%02x], b",
+    "set 1, [ix+0x%02x], c",
+    "set 1, [ix+0x%02x], d",
+    "set 1, [ix+0x%02x], e",
+    "set 1, [ix+0x%02x], h",
+    "set 1, [ix+0x%02x], l",
+    "set 1, [ix+0x%02x]",
+    "set 1, [ix+0x%02x], a",
+    "set 2, [ix+0x%02x], b",
+    "set 2, [ix+0x%02x], c",
+    "set 2, [ix+0x%02x], d",
+    "set 2, [ix+0x%02x], e",
+    "set 2, [ix+0x%02x], h",
+    "set 2, [ix+0x%02x], l",
+    "set 2, [ix+0x%02x]",
+    "set 2, [ix+0x%02x], a",
+    "set 3, [ix+0x%02x], b",
+    "set 3, [ix+0x%02x], c",
+    "set 3, [ix+0x%02x], d",
+    "set 3, [ix+0x%02x], e",
+    "set 3, [ix+0x%02x], h",
+    "set 3, [ix+0x%02x], l",
+    "set 3, [ix+0x%02x]",
+    "set 3, [ix+0x%02x], a",
+    "set 4, [ix+0x%02x], b",
+    "set 4, [ix+0x%02x], c",
+    "set 4, [ix+0x%02x], d",
+    "set 4, [ix+0x%02x], e",
+    "set 4, [ix+0x%02x], h",
+    "set 4, [ix+0x%02x], l",
+    "set 4, [ix+0x%02x]",
+    "set 4, [ix+0x%02x], a",
+    "set 5, [ix+0x%02x], b",
+    "set 5, [ix+0x%02x], c",
+    "set 5, [ix+0x%02x], d",
+    "set 5, [ix+0x%02x], e",
+    "set 5, [ix+0x%02x], h",
+    "set 5, [ix+0x%02x], l",
+    "set 5, [ix+0x%02x]",
+    "set 5, [ix+0x%02x], a",
+    "set 6, [ix+0x%02x], b",
+    "set 6, [ix+0x%02x], c",
+    "set 6, [ix+0x%02x], d",
+    "set 6, [ix+0x%02x], e",
+    "set 6, [ix+0x%02x], h",
+    "set 6, [ix+0x%02x], l",
+    "set 6, [ix+0x%02x]",
+    "set 6, [ix+0x%02x], a",
+    "set 7, [ix+0x%02x], b",
+    "set 7, [ix+0x%02x], c",
+    "set 7, [ix+0x%02x], d",
+    "set 7, [ix+0x%02x], e",
+    "set 7, [ix+0x%02x], h",
+    "set 7, [ix+0x%02x], l",
+    "set 7, [ix+0x%02x]",
+    "set 7, [ix+0x%02x], a",
+    "%x\rinvalid",
+];
+
+const Z80_FDCB: [&str; 201] = [
+    "rlc b, [iy+0x%02x]",
+    "rlc c, [iy+0x%02x]",
+    "rlc d, [iy+0x%02x]",
+    "rlc e, [iy+0x%02x]",
+    "rlc h, [iy+0x%02x]",
+    "rlc l, [iy+0x%02x]",
+    "rlc [iy+0x%02x]",
+    "rlc a, [iy+0x%02x]",
+    "rrc b, [iy+0x%02x]",
+    "rrc c, [iy+0x%02x]",
+    "rrc d, [iy+0x%02x]",
+    "rrc e, [iy+0x%02x]",
+    "rrc h, [iy+0x%02x]",
+    "rrc l, [iy+0x%02x]",
+    "rrc [iy+0x%02x]",
+    "rrc a, [iy+0x%02x]",
+    "rl b, [iy+0x%02x]",
+    "rl c, [iy+0x%02x]",
+    "rl d, [iy+0x%02x]",
+    "rl e, [iy+0x%02x]",
+    "rl h, [iy+0x%02x]",
+    "rl l, [iy+0x%02x]",
+    "rl [iy+0x%02x]",
+    "rl a, [iy+0x%02x]",
+    "rr b, [iy+0x%02x]",
+    "rr c, [iy+0x%02x]",
+    "rr d, [iy+0x%02x]",
+    "rr e, [iy+0x%02x]",
+    "rr h, [iy+0x%02x]",
+    "rr l, [iy+0x%02x]",
+    "rr [iy+0x%02x]",
+    "rr a, [iy+0x%02x]",
+    "sla b, [iy+0x%02x]",
+    "sla c, [iy+0x%02x]",
+    "sla d, [iy+0x%02x]",
+    "sla e, [iy+0x%02x]",
+    "sla h, [iy+0x%02x]",
+    "sla l, [iy+0x%02x]",
+    "sla [iy+0x%02x]",
+    "sla a, [iy+0x%02x]",
+    "sra b, [iy+0x%02x]",
+    "sra c, [iy+0x%02x]",
+    "sra d, [iy+0x%02x]",
+    "sra e, [iy+0x%02x]",
+    "sra h, [iy+0x%02x]",
+    "sra l, [iy+0x%02x]",
+    "sra [iy+0x%02x]",
+    "sra a, [iy+0x%02x]",
+    "sll b, [iy+0x%02x]",
+    "sll c, [iy+0x%02x]",
+    "sll d, [iy+0x%02x]",
+    "sll e, [iy+0x%02x]",
+    "sll h, [iy+0x%02x]",
+    "sll l, [iy+0x%02x]",
+    "sll [iy+0x%02x]",
+    "sll a, [iy+0x%02x]",
+    "srl b, [iy+0x%02x]",
+    "srl c, [iy+0x%02x]",
+    "srl d, [iy+0x%02x]",
+    "srl e, [iy+0x%02x]",
+    "srl h, [iy+0x%02x]",
+    "srl l, [iy+0x%02x]",
+    "srl [iy+0x%02x]",
+    "srl a, [iy+0x%02x]",
+    "bit 0, [iy+0x%02x]",
+    "bit 1, [iy+0x%02x]",
+    "bit 2, [iy+0x%02x]",
+    "bit 3, [iy+0x%02x]",
+    "bit 4, [iy+0x%02x]",
+    "bit 5, [iy+0x%02x]",
+    "bit 6, [iy+0x%02x]",
+    "bit 7, [iy+0x%02x]",
+    "res 0, [iy+0x%02x], b",
+    "res 0, [iy+0x%02x], c",
+    "res 0, [iy+0x%02x], d",
+    "res 0, [iy+0x%02x], e",
+    "res 0, [iy+0x%02x], h",
+    "res 0, [iy+0x%02x], l",
+    "res 0, [iy+0x%02x]",
+    "res 0, [iy+0x%02x], a",
+    "res 1, [iy+0x%02x], b",
+    "res 1, [iy+0x%02x], c",
+    "res 1, [iy+0x%02x], d",
+    "res 1, [iy+0x%02x], e",
+    "res 1, [iy+0x%02x], h",
+    "res 1, [iy+0x%02x], l",
+    "res 1, [iy+0x%02x]",
+    "res 1, [iy+0x%02x], a",
+    "res 2, [iy+0x%02x], b",
+    "res 2, [iy+0x%02x], c",
+    "res 2, [iy+0x%02x], d",
+    "res 2, [iy+0x%02x], e",
+    "res 2, [iy+0x%02x], h",
+    "res 2, [iy+0x%02x], l",
+    "res 2, [iy+0x%02x]",
+    "res 2, [iy+0x%02x], a",
+    "res 3, [iy+0x%02x], b",
+    "res 3, [iy+0x%02x], c",
+    "res 3, [iy+0x%02x], d",
+    "res 3, [iy+0x%02x], e",
+    "res 3, [iy+0x%02x], h",
+    "res 3, [iy+0x%02x], l",
+    "res 3, [iy+0x%02x]",
+    "res 3, [iy+0x%02x], a",
+    "res 4, [iy+0x%02x], b",
+    "res 4, [iy+0x%02x], c",
+    "res 4, [iy+0x%02x], d",
+    "res 4, [iy+0x%02x], e",
+    "res 4, [iy+0x%02x], h",
+    "res 4, [iy+0x%02x], l",
+    "res 4, [iy+0x%02x]",
+    "res 4, [iy+0x%02x], a",
+    "res 5, [iy+0x%02x], b",
+    "res 5, [iy+0x%02x], c",
+    "res 5, [iy+0x%02x], d",
+    "res 5, [iy+0x%02x], e",
+    "res 5, [iy+0x%02x], h",
+    "res 5, [iy+0x%02x], l",
+    "res 5, [iy+0x%02x]",
+    "res 5, [iy+0x%02x], a",
+    "res 6, [iy+0x%02x], b",
+    "res 6, [iy+0x%02x], c",
+    "res 6, [iy+0x%02x], d",
+    "res 6, [iy+0x%02x], e",
+    "res 6, [iy+0x%02x], h",
+    "res 6, [iy+0x%02x], l",
+    "res 6, [iy+0x%02x]",
+    "res 6, [iy+0x%02x], a",
+    "res 7, [iy+0x%02x], b",
+    "res 7, [iy+0x%02x], c",
+    "res 7, [iy+0x%02x], d",
+    "res 7, [iy+0x%02x], e",
+    "res 7, [iy+0x%02x], h",
+    "res 7, [iy+0x%02x], l",
+    "res 7, [iy+0x%02x]",
+    "res 7, [iy+0x%02x], a",
+    "set 0, [iy+0x%02x], b",
+    "set 0, [iy+0x%02x], c",
+    "set 0, [iy+0x%02x], d",
+    "set 0, [iy+0x%02x], e",
+    "set 0, [iy+0x%02x], h",
+    "set 0, [iy+0x%02x], l",
+    "set 0, [iy+0x%02x]",
+    "set 0, [iy+0x%02x], a",
+    "set 1, [iy+0x%02x], b",
+    "set 1, [iy+0x%02x], c",
+    "set 1, [iy+0x%02x], d",
+    "set 1, [iy+0x%02x], e",
+    "set 1, [iy+0x%02x], h",
+    "set 1, [iy+0x%02x], l",
+    "set 1, [iy+0x%02x]",
+    "set 1, [iy+0x%02x], a",
+    "set 2, [iy+0x%02x], b",
+    "set 2, [iy+0x%02x], c",
+    "set 2, [iy+0x%02x], d",
+    "set 2, [iy+0x%02x], e",
+    "set 2, [iy+0x%02x], h",
+    "set 2, [iy+0x%02x], l",
+    "set 2, [iy+0x%02x]",
+    "set 2, [iy+0x%02x], a",
+    "set 3, [iy+0x%02x], b",
+    "set 3, [iy+0x%02x], c",
+    "set 3, [iy+0x%02x], d",
+    "set 3, [iy+0x%02x], e",
+    "set 3, [iy+0x%02x], h",
+    "set 3, [iy+0x%02x], l",
+    "set 3, [iy+0x%02x]",
+    "set 3, [iy+0x%02x], a",
+    "set 4, [iy+0x%02x], b",
+    "set 4, [iy+0x%02x], c",
+    "set 4, [iy+0x%02x], d",
+    "set 4, [iy+0x%02x], e",
+    "set 4, [iy+0x%02x], h",
+    "set 4, [iy+0x%02x], l",
+    "set 4, [iy+0x%02x]",
+    "set 4, [iy+0x%02x], a",
+    "set 5, [iy+0x%02x], b",
+    "set 5, [iy+0x%02x], c",
+    "set 5, [iy+0x%02x], d",
+    "set 5, [iy+0x%02x], e",
+    "set 5, [iy+0x%02x], h",
+    "set 5, [iy+0x%02x], l",
+    "set 5, [iy+0x%02x]",
+    "set 5, [iy+0x%02x], a",
+    "set 6, [iy+0x%02x], b",
+    "set 6, [iy+0x%02x], c",
+    "set 6, [iy+0x%02x], d",
+    "set 6, [iy+0x%02x], e",
+    "set 6, [iy+0x%02x], h",
+    "set 6, [iy+0x%02x], l",
+    "set 6, [iy+0x%02x]",
+    "set 6, [iy+0x%02x], a",
+    "set 7, [iy+0x%02x], b",
+    "set 7, [iy+0x%02x], c",
+    "set 7, [iy+0x%02x], d",
+    "set 7, [iy+0x%02x], e",
+    "set 7, [iy+0x%02x], h",
+    "set 7, [iy+0x%02x], l",
+    "set 7, [iy+0x%02x]",
+    "set 7, [iy+0x%02x], a",
+    "%x\rinvalid",
+];
+
+/// Z80 type bits from `z80_tab.h`: UNK=1, OP8=2, OP16=4, OP24=8,
+/// ARG8=16, ARG16=32, ENC0=64, ENC1=128.
+const Z80_UNK: u8 = 1;
+const Z80_OP8: u8 = 2;
+const Z80_OP16: u8 = 4;
+const Z80_OP24: u8 = 8;
+const Z80_ARG8: u8 = 16;
+const Z80_ARG16: u8 = 32;
+const Z80_ENC0: u8 = 64;
+const Z80_ENC1: u8 = 128;
+
+/// Z80 disassembly, a direct port of the reference
+/// `libr/arch/p/z80/z80dis.c` + `z80_tab.h` (the reference has no
+/// capstone Z80 backend, so the tables are copied verbatim).
+///
+/// Sizes come from the type bits of the (sub-)table entry
+/// (`z80_op_size`); the ED/DD/FD tables are indexed through the
+/// reference's branch-index functions, whose defaults land on the
+/// tables' `"invalid"` entries. Names are printf-style templates:
+/// `%02x`/`%04x`/`%x` are filled with the operand bytes in order,
+/// except relative branches (`djnz`, `jr`), which print the absolute
+/// 16-bit target. The DDCB/FDCB "invalid" entry is literally
+/// `"%x\rinvalid"` in the reference table (`//HACK`), so it formats
+/// to e.g. `"ab\rinvalid"` instead of failing — reproduced here.
+fn decode_z80(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let b0 = *bytes.first().ok_or_else(|| err_trunc(0))?;
+    let entry = Z80_OP[b0 as usize];
+    // Size of the instruction (z80_op_size): the type comes from
+    // the sub-table entry for prefixed opcodes, else the main table.
+    let ty = match b0 {
+        0xed => {
+            let b1 = *bytes.get(1).ok_or_else(|| err_trunc(1))?;
+            Z80_ED[z80_ed_index(b1)].1
+        }
+        0xcb => Z80_OP16,
+        0xdd => {
+            let b1 = *bytes.get(1).ok_or_else(|| err_trunc(1))?;
+            Z80_DD[z80_fddd_index(b1)].1
+        }
+        0xfd => {
+            let b1 = *bytes.get(1).ok_or_else(|| err_trunc(1))?;
+            Z80_FD[z80_fddd_index(b1)].1
+        }
+        _ => entry.1,
+    };
+    let prefix = if ty & Z80_OP8 != 0 {
+        1
+    } else if ty & Z80_OP16 != 0 {
+        2
+    } else if ty & Z80_OP24 != 0 {
+        3
+    } else {
+        0
+    };
+    let size = if ty & Z80_ARG16 != 0 {
+        prefix + 2
+    } else if ty & Z80_ARG8 != 0 {
+        prefix + 1
+    } else {
+        prefix
+    };
+    if bytes.len() < size || size == 0 {
+        return Err(err_trunc(bytes.len()));
+    }
+    let rd16 = |at: usize| -> u16 { u16::from_le_bytes([bytes[at], bytes[at + 1]]) };
+    // Format the mnemonic string (z80dis).
+    let text = match entry.1 {
+        Z80_OP8 => entry.0.to_string(),
+        t if t == Z80_OP8 ^ Z80_ARG8 => {
+            if b0 == 0x10 || b0 == 0x18 || (b0 & 0xe7) == 0x20 {
+                z80_fmt(entry.0, &[z80_rel_target(base, 2, bytes[1])])
+            } else {
+                z80_fmt(entry.0, &[bytes[1] as u64])
+            }
+        }
+        t if t == Z80_OP8 ^ Z80_ARG16 => z80_fmt(entry.0, &[rd16(1) as u64]),
+        Z80_OP16 => Z80_CB[bytes[1] as usize].to_string(), // 0xcb
+        t if t == Z80_UNK ^ Z80_ENC1 => {
+            // 0xed
+            let (name, sub) = Z80_ED[z80_ed_index(bytes[1])];
+            if sub == Z80_OP16 {
+                name.to_string()
+            } else if sub == Z80_OP16 ^ Z80_ARG16 {
+                z80_fmt(name, &[rd16(2) as u64])
+            } else {
+                "invalid".to_string()
+            }
+        }
+        t if t == Z80_UNK ^ Z80_ENC0 => {
+            // 0xdd / 0xfd
+            let (table, cbtab) = if b0 == 0xdd {
+                (Z80_DD, Z80_DDCB)
+            } else {
+                (Z80_FD, Z80_FDCB)
+            };
+            let (name, sub) = table[z80_fddd_index(bytes[1])];
+            if sub == Z80_OP16 {
+                name.to_string()
+            } else if sub == Z80_OP16 ^ Z80_ARG16 {
+                z80_fmt(name, &[rd16(2) as u64])
+            } else if sub == Z80_OP16 ^ Z80_ARG8 {
+                z80_fmt(name, &[bytes[2] as u64])
+            } else if sub == Z80_OP24 ^ Z80_ARG8 {
+                z80_fmt(cbtab[z80_ddcb_index(bytes[3])], &[bytes[2] as u64])
+            } else if sub == Z80_OP16 ^ Z80_ARG8 ^ Z80_ARG16 {
+                z80_fmt(name, &[bytes[2] as u64, bytes[3] as u64])
+            } else {
+                "invalid".to_string()
+            }
+        }
+        _ => "invalid".to_string(),
+    };
+    if text == "invalid" {
+        return Err(Error::UnsupportedInstruction(format!(
+            "invalid z80 opcode 0x{b0:02x}"
+        )));
+    }
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let mut insn = Instruction::new(base, bytes[..size].to_vec(), mnemonic, operands);
+    // The generic classifier misses a few Z80 forms; fix them up
+    // following the reference plugin's type assignment.
+    match insn.mnemonic.as_str() {
+        "jp" => {
+            insn.ty = if insn.operands.contains(',') {
+                InsnType::Jcc
+            } else {
+                InsnType::Jmp
+            };
+            if !insn.operands.starts_with('(') && !insn.operands.starts_with('[') {
+                insn.branch_target = Some(rd16(1) as u64);
+            }
+        }
+        "jr" => {
+            insn.ty = if insn.operands.contains(',') {
+                InsnType::Jcc
+            } else {
+                InsnType::Jmp
+            };
+            insn.branch_target = Some(z80_rel_target(base, 2, bytes[1]));
+        }
+        "djnz" => {
+            insn.ty = InsnType::Jcc;
+            insn.branch_target = Some(z80_rel_target(base, 2, bytes[1]));
+        }
+        "call" => {
+            insn.ty = if insn.operands.contains(',') {
+                InsnType::Jcc
+            } else {
+                InsnType::Call
+            };
+            insn.branch_target = Some(rd16(1) as u64);
+        }
+        "ret" => {
+            if !insn.operands.is_empty() {
+                insn.ty = InsnType::Jcc;
+            }
+        }
+        "reti" => insn.ty = InsnType::Ret,
+        "rst" => {
+            insn.ty = InsnType::Call;
+            insn.branch_target = Some(((b0 >> 3) & 7) as u64 * 8);
+        }
+        "halt" => insn.ty = InsnType::Interrupt,
+        _ => {}
+    }
+    Ok(insn)
+}
+
+/// Fill a Z80 name template's `%02x`/`%04x`/`%x` fields with `args`
+/// in order (printf semantics: `%02x` is a minimum width of 2).
+fn z80_fmt(template: &str, args: &[u64]) -> String {
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut argi = 0;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut pad = false;
+        let mut width = 0usize;
+        if chars.peek() == Some(&'0') {
+            chars.next();
+            pad = true;
+        }
+        while let Some(&d) = chars.peek() {
+            if d.is_ascii_digit() {
+                width = width * 10 + (d as usize - '0' as usize);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if chars.peek() == Some(&'x') {
+            chars.next();
+            let v = args.get(argi).copied().unwrap_or(0);
+            argi += 1;
+            if pad {
+                out.push_str(&format!("{v:0width$x}", width = width));
+            } else {
+                out.push_str(&format!("{v:x}"));
+            }
+        } else {
+            out.push('%');
+        }
+    }
+    out
+}
+
+/// Relative branch target, wrapped to the 16-bit address space
+/// (`z80_rel_target` in the reference plugin).
+fn z80_rel_target(addr: u64, ilen: u64, rel: u8) -> u64 {
+    let disp = rel as i8 as i64;
+    (addr & !0xffff) | ((addr.wrapping_add(ilen).wrapping_add(disp as u64)) & 0xffff)
+}
+
+/// `z80_ed_branch_index_res` in `z80_tab.h`.
+fn z80_ed_index(hex: u8) -> usize {
+    let h = hex as i32;
+    if hex > 0x3f && hex < 0x4c {
+        return (h - 0x40) as usize;
+    }
+    if hex == 0x4d {
+        return 0x0c;
+    }
+    if hex > 0x4d && hex < 0x54 {
+        return (h - 0x42) as usize;
+    }
+    if hex > 0x55 && hex < 0x5c {
+        return (h - 0x44) as usize;
+    }
+    if hex > 0x5d && hex < 0x63 {
+        return (h - 0x46) as usize;
+    }
+    if hex > 0x66 && hex < 0x6b {
+        return (h - 0x4a) as usize;
+    }
+    if hex > 0x6e && hex < 0x74 {
+        return (h - 0x4e) as usize;
+    }
+    if hex > 0x77 && hex < 0x7c {
+        return (h - 0x52) as usize;
+    }
+    if hex > 0x9f && hex < 0xa4 {
+        return (h - 0x76) as usize;
+    }
+    if hex > 0xa7 && hex < 0xac {
+        return (h - 0x7a) as usize;
+    }
+    if hex > 0xaf && hex < 0xb4 {
+        return (h - 0x7e) as usize;
+    }
+    if hex > 0xb7 && hex < 0xbc {
+        return (h - 0x82) as usize;
+    }
+    0x3b
+}
+
+/// `z80_fddd_branch_index_res` in `z80_tab.h`.
+fn z80_fddd_index(hex: u8) -> usize {
+    let h = hex as i32;
+    match hex {
+        0x09 => 0x00,
+        0x19 => 0x01,
+        0x21..=0x26 => (h - 0x1f) as usize,
+        0x29..=0x2e => (h - 0x21) as usize,
+        0x34..=0x36 => (h - 0x26) as usize,
+        0x39 => 0x11,
+        0x44..=0x46 => (h - 0x32) as usize,
+        0x4c..=0x4e => (h - 0x37) as usize,
+        0x54..=0x56 => (h - 0x3c) as usize,
+        0x5c..=0x5e => (h - 0x41) as usize,
+        0x60..=0x75 => (h - 0x42) as usize,
+        0x77 => 0x34,
+        0x7c..=0x7e => (h - 0x47) as usize,
+        0x84..=0x86 => (h - 0x4c) as usize,
+        0x8c..=0x8e => (h - 0x51) as usize,
+        0x94..=0x96 => (h - 0x56) as usize,
+        0x9c..=0x9e => (h - 0x5b) as usize,
+        0xa4..=0xa6 => (h - 0x60) as usize,
+        0xac..=0xae => (h - 0x65) as usize,
+        0xb4..=0xb6 => (h - 0x6a) as usize,
+        0xbc..=0xbe => (h - 0x6f) as usize,
+        0xcb => 0x50,
+        0xe1 => 0x51,
+        0xe3 => 0x52,
+        0xe5 => 0x53,
+        0xe9 => 0x54,
+        0xf9 => 0x55,
+        _ => 0x56,
+    }
+}
+
+/// `z80_op_24_branch_index_res` in `z80_tab.h` (DDCB/FDCB).
+fn z80_ddcb_index(hex: u8) -> usize {
+    if hex < 0x40 {
+        return hex as usize;
+    }
+    if hex < 0x80 {
+        if hex & 0x07 == 0x06 {
+            return 0x40 + (((hex - 0x46) >> 3) as usize);
+        }
+        return 0xc8;
+    }
+    (hex - 0x38) as usize
+}
+
+fn decode_m6502(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (mnemonic, mode) = OP6502[op as usize];
+    let size = match mode {
+        M6502_IMP | M6502_ACC => 1,
+        M6502_IMM | M6502_ZP | M6502_ZPX | M6502_ZPY | M6502_INDX | M6502_INDY | M6502_REL => 2,
+        _ => 3,
+    };
+    if bytes.len() < size {
+        return Err(err_trunc(bytes.len()));
+    }
+    let mut branch_target: Option<u64> = None;
+    let operands = match mode {
+        M6502_IMP => String::new(),
+        M6502_ACC => "a".to_string(),
+        M6502_IMM => format!("#0x{:02x}", bytes[1]),
+        M6502_ZP => format!("0x{:02x}", bytes[1]),
+        M6502_ZPX => format!("0x{:02x},x", bytes[1]),
+        M6502_ZPY => format!("0x{:02x},y", bytes[1]),
+        M6502_ABS => format!("0x{:04x}", get_u16(bytes, 1)?),
+        M6502_ABSX => format!("0x{:04x},x", get_u16(bytes, 1)?),
+        M6502_ABSY => format!("0x{:04x},y", get_u16(bytes, 1)?),
+        M6502_IND => format!("(0x{:04x})", get_u16(bytes, 1)?),
+        M6502_INDX => format!("(0x{:02x},x)", bytes[1]),
+        M6502_INDY => format!("(0x{:02x}),y", bytes[1]),
+        M6502_REL => {
+            // The reference's branch_target is a ut16: pc + 2 + rel,
+            // wrapped to 16 bits.
+            let rel = bytes[1] as i8 as i64;
+            let target = base.wrapping_add(2).wrapping_add(rel as u64) & 0xffff;
+            branch_target = Some(target);
+            format!("0x{target:06x}")
+        }
+        _ => unreachable!(),
+    };
+    let mut insn = Instruction::new(base, bytes[..size].to_vec(), mnemonic, operands);
+    match mnemonic {
+        "jmp" => {
+            insn.ty = InsnType::Jmp;
+            if mode == M6502_ABS {
+                branch_target = Some(get_u16(bytes, 1)? as u64);
+            }
+        }
+        "jsr" => {
+            insn.ty = InsnType::Call;
+            branch_target = Some(get_u16(bytes, 1)? as u64);
+        }
+        "rts" | "rti" => insn.ty = InsnType::Ret,
+        "bpl" | "bmi" | "bvc" | "bvs" | "bcc" | "bcs" | "bne" | "beq" => {
+            insn.ty = InsnType::Jcc;
+        }
+        "nop" => insn.ty = InsnType::Nop,
+        _ => {}
+    }
+    insn.branch_target = branch_target;
+    Ok(insn)
+}
+
+// ---------------------------------------------------------------- CHIP-8
+//
+// A direct port of the reference's `libr/arch/p/chip8/plugin.c`
+// decoder: every opcode is 2 bytes, big-endian. The reference keeps
+// the whole disassembly in one string; here it is split into
+// mnemonic + operands at the first space. Conditional skips and
+// calls record their branch targets the way the reference records
+// `jump`/`fail`.
+
+fn decode_chip8(bytes: &[u8], base: u64) -> Result<Instruction> {
+    if bytes.len() < 2 {
+        return Err(err_trunc(bytes.len()));
+    }
+    let opcode = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let x = ((opcode >> 8) & 0x0f) as u8;
+    let y = ((opcode >> 4) & 0x0f) as u8;
+    let nibble = (opcode & 0x0f) as u8;
+    let nnn = opcode & 0x0fff;
+    let kk = (opcode & 0xff) as u8;
+    let (text, ty, branch_target): (String, InsnType, Option<u64>) = match opcode >> 12 {
+        0x0 => match opcode {
+            0x00e0 => ("cls".to_string(), InsnType::Other, None),
+            0x00ee => ("ret".to_string(), InsnType::Ret, None),
+            0x00fb => ("scr".to_string(), InsnType::Other, None),
+            0x00fc => ("scl".to_string(), InsnType::Other, None),
+            0x00fd => ("exit".to_string(), InsnType::Other, None),
+            0x00fe => ("low".to_string(), InsnType::Other, None),
+            0x00ff => ("high".to_string(), InsnType::Other, None),
+            _ if opcode & 0xfff0 == 0x00c0 => (format!("scd 0x{nibble:x}"), InsnType::Other, None),
+            _ => ("invalid".to_string(), InsnType::Invalid, None),
+        },
+        0x1 => (
+            format!("jp 0x{nnn:03x}"),
+            InsnType::Jmp,
+            Some(u64::from(nnn)),
+        ),
+        0x2 => (
+            format!("call 0x{nnn:03x}"),
+            InsnType::Call,
+            Some(u64::from(nnn)),
+        ),
+        0x3 => (
+            format!("se v{x:x}, 0x{kk:02x}"),
+            InsnType::Jcc,
+            Some(base + 4),
+        ),
+        0x4 => (
+            format!("sne v{x:x}, 0x{kk:02x}"),
+            InsnType::Jcc,
+            Some(base + 4),
+        ),
+        0x5 => (format!("se v{x:x}, v{y:x}"), InsnType::Jcc, Some(base + 4)),
+        0x6 => (format!("ld v{x:x}, 0x{kk:02x}"), InsnType::Mov, None),
+        0x7 => (format!("add v{x:x}, 0x{kk:02x}"), InsnType::Add, None),
+        0x8 => match nibble {
+            0x0 => (format!("ld v{x:x}, v{y:x}"), InsnType::Mov, None),
+            0x1 => (format!("or v{x:x}, v{y:x}"), InsnType::Or, None),
+            0x2 => (format!("and v{x:x}, v{y:x}"), InsnType::And, None),
+            0x3 => (format!("xor v{x:x}, v{y:x}"), InsnType::Xor, None),
+            0x4 => (format!("add v{x:x}, v{y:x}"), InsnType::Add, None),
+            0x5 => (format!("sub v{x:x}, v{y:x}"), InsnType::Sub, None),
+            0x6 => (format!("shr v{x:x}, v{y:x}"), InsnType::Shr, None),
+            0x7 => (format!("subn v{x:x}, v{y:x}"), InsnType::Sub, None),
+            0xe => (format!("shl v{x:x}, v{y:x}"), InsnType::Shl, None),
+            _ => ("invalid".to_string(), InsnType::Invalid, None),
+        },
+        0x9 if nibble == 0 => (format!("sne v{x:x}, v{y:x}"), InsnType::Jcc, Some(base + 4)),
+        0x9 => (format!("sne v{x:x}, v{y:x}"), InsnType::Other, None),
+        0xa => (format!("ld i, 0x{nnn:03x}"), InsnType::Mov, None),
+        0xb => (
+            format!("jp v0, 0x{nnn:03x}"),
+            InsnType::Jmp,
+            Some(u64::from(nnn)),
+        ),
+        0xc => (format!("rnd v{x:x}, 0x{kk:02x}"), InsnType::Other, None),
+        0xd => (
+            format!("drw v{x:x}, v{y:x}, 0x{nibble:x}"),
+            InsnType::Other,
+            None,
+        ),
+        0xe => match kk {
+            0x9e => (format!("skp v{x:x}"), InsnType::Jcc, Some(base + 4)),
+            0xa1 => (format!("sknp v{x:x}"), InsnType::Jcc, Some(base + 4)),
+            _ => ("invalid".to_string(), InsnType::Invalid, None),
+        },
+        0xf => match kk {
+            0x07 => (format!("ld v{x:x}, dt"), InsnType::Mov, None),
+            0x0a => (format!("ld v{x:x}, k"), InsnType::Mov, None),
+            0x15 => (format!("ld dt, v{x:x}"), InsnType::Mov, None),
+            0x18 => (format!("ld st, v{x:x}"), InsnType::Mov, None),
+            0x1e => (format!("add i, v{x:x}"), InsnType::Add, None),
+            0x29 => (format!("ld f, v{x:x}"), InsnType::Load, None),
+            0x30 => (format!("ld hf, v{x:x}"), InsnType::Load, None),
+            0x33 => (format!("ld b, v{x:x}"), InsnType::Store, None),
+            0x55 => (format!("ld [i], v{x:x}"), InsnType::Store, None),
+            0x65 => (format!("ld v{x:x}, [i]"), InsnType::Load, None),
+            0x75 => (format!("ld r, v{x:x}"), InsnType::Store, None),
+            0x85 => (format!("ld v{x:x}, r"), InsnType::Load, None),
+            _ => ("invalid".to_string(), InsnType::Invalid, None),
+        },
+        _ => ("invalid".to_string(), InsnType::Invalid, None),
+    };
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let mut insn = Instruction::new(base, bytes[..2].to_vec(), mnemonic, operands);
+    insn.ty = ty;
+    insn.branch_target = branch_target;
+    Ok(insn)
+}
+
+// ---------------------------------------------------------------- brainfuck
+//
+// A direct port of the reference's `libr/arch/p/bf/plugin.c`
+// decoder. Runs of the same byte collapse into one instruction
+// (`+++` -> `add [ptr], 3`); the repeat count is part of the
+// disassembly text for every byte, but only `>`, `<`, `+` and `-`
+// actually consume the run — brackets and other bytes are size 1,
+// so `[[` prints `while [ptr], 2` and then `while [ptr]` again.
+// A `[` scans the supplied bytes for its matching `]` (nesting
+// aware) and records the address just past it as its branch target,
+// like the reference's `jump` field.
+
+fn decode_bf(bytes: &[u8], base: u64) -> Result<Instruction> {
+    if bytes.is_empty() {
+        return Err(err_trunc(0));
+    }
+    let byte = bytes[0];
+    // Traps never count repetitions, like the reference.
+    let rep = if byte == 0x00 || byte == 0xff {
+        1
+    } else {
+        bytes.iter().take_while(|&&b| b == byte).count()
+    };
+    let (base_text, ty): (&str, InsnType) = match byte {
+        b'[' => ("while [ptr]", InsnType::Jcc),
+        b']' => ("loop", InsnType::Jmp),
+        b'>' => (if rep > 1 { "add ptr" } else { "inc ptr" }, InsnType::Add),
+        b'<' => (if rep > 1 { "sub ptr" } else { "dec ptr" }, InsnType::Sub),
+        b'+' => (
+            if rep > 1 { "add [ptr]" } else { "inc [ptr]" },
+            InsnType::Add,
+        ),
+        b'-' => (
+            if rep > 1 { "sub [ptr]" } else { "dec [ptr]" },
+            InsnType::Sub,
+        ),
+        b',' => ("in [ptr]", InsnType::Load),
+        b'.' => ("out [ptr]", InsnType::Store),
+        0x00 | 0xff => ("trap", InsnType::Trap),
+        _ => ("nop", InsnType::Nop),
+    };
+    let text = if rep > 1 {
+        if base_text.contains(' ') {
+            format!("{base_text}, {rep}")
+        } else {
+            format!("{base_text} {rep}")
+        }
+    } else {
+        base_text.to_string()
+    };
+    let size = match byte {
+        b'>' | b'<' | b'+' | b'-' => rep,
+        _ => 1,
+    };
+    let branch_target = if byte == b'[' {
+        let mut level = 0i32;
+        let mut target = None;
+        for (i, &b) in bytes.iter().enumerate().skip(1) {
+            match b {
+                b'[' => level += 1,
+                b']' => {
+                    level -= 1;
+                    if level < 0 {
+                        target = Some(base + i as u64 + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        target
+    } else {
+        None
+    };
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let mut insn = Instruction::new(base, bytes[..size].to_vec(), mnemonic, operands);
+    insn.ty = ty;
+    insn.branch_target = branch_target;
+    Ok(insn)
+}
+
+// ---------------------------------------------------------------- Java bytecode
+//
+// A direct port of the reference's shlr/java/code.c
+// (`java_print_opcode`) plus the op-type mapping in
+// libr/arch/p/java/plugin.c (`map_java_op_to_anal_op_type` and
+// `decode`). The opcode table itself lives in `java_ops.rs`,
+// generated from the reference's shlr/java/ops.c.
+//
+// The decoder has no constant pool: CP references print the
+// reference's no-bin form `(<idx>) INVALID CP_OBJ`, exactly what
+// its `r_bin_java_resolve_*` returns for a NULL bin object (what
+// `rasm2 -a java` prints). A loaded class file resolves them —
+// that needs the CP threaded through the disassembler, which is a
+// round-26 item (see docs/round25/parity.md).
+//
+// Operand quirks reproduced from code.c:
+// * `ldc`/`ldc_w`/`ldc2_w`/invokes/field ops print the resolved CP
+//   name when a bin is present, else `(<idx>) INVALID CP_OBJ`.
+// * `ifnull`/`ifnonnull` are NOT in the branch case list, so they
+//   take the generic size-3 form: `ifnull 0x00c6 0x0000`.
+// * `goto_w`/`jsr_w` take the generic size-5 form: `goto_w 0`.
+// * `multianewarray` (size 4) hits no generic case, so it prints
+//   nothing in the reference — the plugin then reports it as
+//   `invalid` with size 4.
+// * Branches print the absolute target (`addr + delta`), formatted
+//   as `0x%04x` (at least 4 hex digits).
+// * Switches compute their size like the reference's
+//   `enter_switch_op`: padding to a 4-byte boundary from the
+//   instruction address, then the table; a table that does not fit
+//   in the supplied bytes decodes as size 1.
+
+use crate::java_ops::{JAVA_FLOW, JAVA_OPS, JavaFlow};
+
+/// Switch size like the reference's `enter_switch_op` in
+/// shlr/java/code.c: returns (size, default target).
+fn java_switch_size(op: u8, base: u64, bytes: &[u8]) -> (usize, u64) {
+    let len = bytes.len();
+    let padding = (4 - ((base + 1) & 3)) & 3;
+    let header = 1 + padding as usize;
+    let mut size = 1usize;
+    let mut def_jmp = 0i64;
+    if len >= header + 8 {
+        def_jmp = i32::from_be_bytes([
+            bytes[header],
+            bytes[header + 1],
+            bytes[header + 2],
+            bytes[header + 3],
+        ]) as i64;
+        if op == 0xaa && len >= header + 12 {
+            let min = i32::from_be_bytes([
+                bytes[header + 4],
+                bytes[header + 5],
+                bytes[header + 6],
+                bytes[header + 7],
+            ]) as i64;
+            let max = i32::from_be_bytes([
+                bytes[header + 8],
+                bytes[header + 9],
+                bytes[header + 10],
+                bytes[header + 11],
+            ]) as i64;
+            let cases = max - min + 1;
+            if cases > 0 && cases <= (len - header - 12) as i64 / 4 {
+                size = header + 12 + cases as usize * 4;
+            }
+        } else if op == 0xab {
+            let pairs = i32::from_be_bytes([
+                bytes[header + 4],
+                bytes[header + 5],
+                bytes[header + 6],
+                bytes[header + 7],
+            ]) as i64;
+            if pairs >= 0 && pairs <= (len - header - 8) as i64 / 8 {
+                size = header + 8 + pairs as usize * 8;
+            }
+        }
+    }
+    (size, base.wrapping_add(def_jmp as u64))
+}
+
+fn decode_java(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (name, fixed_size) = JAVA_OPS[op as usize];
+    let flow = JAVA_FLOW[op as usize];
+    let len = bytes.len();
+    // The reference's java_print_opcode returns -1 (invalid) when
+    // the special cases do not have enough bytes; the generic case
+    // prints "truncated" and returns -1 when the fixed size does
+    // not fit. Either way the instruction does not decode here —
+    // the tolerant path skips one byte, like the reference's `pd`
+    // printing `invalid` for the truncated tail.
+    let need = |n: usize| -> Result<()> { if len < n { Err(err_trunc(len)) } else { Ok(()) } };
+    let be_u16 =
+        |i: usize| -> Result<u16> { Ok(u16::from_be_bytes([get(bytes, i)?, get(bytes, i + 1)?])) };
+    let (mnemonic, operands, size, ty, branch_target): (
+        String,
+        String,
+        usize,
+        InsnType,
+        Option<u64>,
+    ) = match op {
+        // bipush: signed byte operand.
+        0x10 => {
+            need(2)?;
+            (
+                name.to_string(),
+                format!("{}", bytes[1] as i8),
+                2,
+                InsnType::Push,
+                None,
+            )
+        }
+        // sipush: the reference prints the operand UNSIGNED
+        // (USHORT), unlike bipush.
+        0x11 => {
+            need(3)?;
+            (
+                name.to_string(),
+                format!("{}", be_u16(1)?),
+                3,
+                InsnType::Push,
+                None,
+            )
+        }
+        // ldc: one-byte CP index.
+        0x12 => {
+            need(2)?;
+            (
+                name.to_string(),
+                format!("({}) INVALID CP_OBJ", bytes[1]),
+                2,
+                InsnType::Push,
+                None,
+            )
+        }
+        // ldc_w / ldc2_w: two-byte CP index.
+        0x13 | 0x14 => {
+            need(3)?;
+            (
+                name.to_string(),
+                format!("({}) INVALID CP_OBJ", be_u16(1)?),
+                3,
+                InsnType::Push,
+                None,
+            )
+        }
+        // iinc: two one-byte operands.
+        0x84 => {
+            need(3)?;
+            (
+                name.to_string(),
+                format!("{} {}", bytes[1], bytes[2]),
+                3,
+                InsnType::Add,
+                None,
+            )
+        }
+        // 16-bit relative branches (ifeq..jsr): absolute target.
+        0x99..=0xa8 => {
+            need(3)?;
+            let delta = be_u16(1)? as i16 as i64;
+            let target = base.wrapping_add(delta as u64);
+            let ty = if op == 0xa7 {
+                InsnType::Jmp
+            } else if op == 0xa8 {
+                InsnType::Call
+            } else {
+                InsnType::Jcc
+            };
+            (
+                name.to_string(),
+                format!("0x{target:04x}"),
+                3,
+                ty,
+                Some(target),
+            )
+        }
+        // tableswitch / lookupswitch: variable size.
+        0xaa | 0xab => {
+            let (size, target) = java_switch_size(op, base, bytes);
+            (
+                name.to_string(),
+                format!("default: 0x{target:04x}"),
+                size,
+                // No Switch variant in InsnType: a switch is an
+                // unconditional multi-way jump ending the block,
+                // so it flows like Jmp to the default target.
+                InsnType::Jmp,
+                Some(target),
+            )
+        }
+        // Invokes: two-byte CP index (invokeinterface and
+        // invokedynamic are 5 bytes; the trailing bytes are the
+        // count/zero the reference ignores).
+        0xb6..=0xba => {
+            need(3)?;
+            (
+                name.to_string(),
+                format!("({}) INVALID CP_OBJ", be_u16(1)?),
+                fixed_size as usize,
+                InsnType::Call,
+                None,
+            )
+        }
+        // new / anewarray / checkcast / instanceof: CP index.
+        0xbb | 0xbd | 0xc0 | 0xc1 => {
+            need(3)?;
+            let ty = match op {
+                0xbb | 0xbd => InsnType::Call,
+                0xc0 => InsnType::Mov,
+                _ => InsnType::Other,
+            };
+            (
+                name.to_string(),
+                format!("({}) INVALID CP_OBJ", be_u16(1)?),
+                3,
+                ty,
+                None,
+            )
+        }
+        // getstatic / putstatic / getfield / putfield: CP index.
+        0xb2..=0xb5 => {
+            need(3)?;
+            let ty = if op == 0xb2 || op == 0xb4 {
+                InsnType::Load
+            } else {
+                InsnType::Store
+            };
+            (
+                name.to_string(),
+                format!("({}) INVALID CP_OBJ", be_u16(1)?),
+                3,
+                ty,
+                None,
+            )
+        }
+        // 32-bit relative branches.
+        0xc8 | 0xc9 => {
+            // Generic size-5 form in code.c: `%s %d` with bytes[1].
+            // The flow type still follows the reference's plugin:
+            // goto_w is a jump, jsr_w a call.
+            need(5)?;
+            let delta = i32::from_be_bytes([
+                get(bytes, 1)?,
+                get(bytes, 2)?,
+                get(bytes, 3)?,
+                get(bytes, 4)?,
+            ]) as i64;
+            let target = base.wrapping_add(delta as u64);
+            let ty = if op == 0xc8 {
+                InsnType::Jmp
+            } else {
+                InsnType::Call
+            };
+            (
+                name.to_string(),
+                format!("{}", bytes[1]),
+                5,
+                ty,
+                Some(target),
+            )
+        }
+        // multianewarray: no generic case prints anything, so the
+        // reference reports it as `invalid` — with its size of 4.
+        0xc5 => {
+            need(4)?;
+            (
+                "invalid".to_string(),
+                String::new(),
+                4,
+                InsnType::Invalid,
+                None,
+            )
+        }
+        // ifnull / ifnonnull: generic size-3 form — the reference
+        // prints the opcode byte and the first operand byte in hex.
+        0xc6 | 0xc7 => {
+            need(3)?;
+            (
+                name.to_string(),
+                format!("0x{op:04x} 0x{:04x}", bytes[1]),
+                3,
+                InsnType::Jcc,
+                // The reference's plugin never sets a jump target
+                // for these (its CJMP arm keys on the op type, and
+                // the generic form carries no target); the flow
+                // type is still conditional.
+                None,
+            )
+        }
+        _ => {
+            let size = fixed_size as usize;
+            if len < size {
+                return Err(err_trunc(len));
+            }
+            let ty = match flow {
+                JavaFlow::Nop => InsnType::Nop,
+                JavaFlow::Cjmp => InsnType::Jcc,
+                JavaFlow::Jmp => InsnType::Jmp,
+                JavaFlow::Call => InsnType::Call,
+                JavaFlow::Ret => InsnType::Ret,
+                JavaFlow::Switch => InsnType::Jmp,
+                JavaFlow::Trap => InsnType::Trap,
+                JavaFlow::Swi => InsnType::Interrupt,
+                JavaFlow::Other => java_plain_ty(op),
+            };
+            let operands = match size {
+                1 => String::new(),
+                2 => format!("{}", bytes[1]),
+                3 => format!("0x{:04x} 0x{:04x}", bytes[0], bytes[1]),
+                5 => format!("{}", bytes[1]),
+                // No size-4 opcode reaches here (multianewarray is
+                // handled above); a table change landing one here
+                // prints nothing, like the reference's generic
+                // switch with no matching case.
+                _ => String::new(),
+            };
+            // 16-bit relative branches are all handled above; the
+            // only flow opcodes reaching here are ret (0xa9, size 2)
+            // and the returns, which carry no target.
+            (name.to_string(), operands, size, ty, None)
+        }
+    };
+    // invokeinterface/invokedynamic report their table size (5) even
+    // when only the CP index bytes are present — the reference decodes
+    // `b9 00 2b 02` (4 bytes) as invokeinterface — so the byte vector
+    // is clamped to what is actually available instead of panicking.
+    let mut insn = Instruction::new(base, bytes[..size.min(len)].to_vec(), mnemonic, operands);
+    insn.ty = ty;
+    insn.branch_target = branch_target;
+    Ok(insn)
+}
+
+/// Plain (non-flow) type for a JVM opcode, following the
+/// reference plugin's op-type mapping: loads push, stores pop,
+/// arithmetic maps to its operator, conversions are moves.
+fn java_plain_ty(op: u8) -> InsnType {
+    match op {
+        // aconst_null, iconst_*, lconst_*, fconst_*, dconst_*,
+        // xload[_n], xaload: values pushed on the stack.
+        0x01..=0x35 => InsnType::Load,
+        // xstore[_n], xastore: values popped off the stack.
+        0x36..=0x56 => InsnType::Store,
+        // pop, pop2.
+        0x57 | 0x58 => InsnType::Pop,
+        // dup, dup_x1, dup_x2, dup2, dup2_x1, dup2_x2.
+        0x59..=0x5e => InsnType::Push,
+        // swap.
+        0x5f => InsnType::Mov,
+        // iadd/ladd/fadd/dadd.
+        0x60..=0x63 => InsnType::Add,
+        // isub/lsub/fsub/dsub.
+        0x64..=0x67 => InsnType::Sub,
+        // imul/lmul/fmul/dmul.
+        0x68..=0x6b => InsnType::Mul,
+        // idiv/ldiv/fdiv/ddiv.
+        0x6c..=0x6f => InsnType::Div,
+        // irem/lrem/frem/drem.
+        0x70..=0x73 => InsnType::Mod,
+        // ineg/lneg/fneg/dneg: the reference maps these to NOT.
+        0x74..=0x77 => InsnType::Not,
+        // ishl/lshl.
+        0x78 | 0x79 => InsnType::Shl,
+        // ishr/lshr/iushr/lushr.
+        0x7a..=0x7d => InsnType::Shr,
+        // iand/land.
+        0x7e | 0x7f => InsnType::And,
+        // ior/lor.
+        0x80 | 0x81 => InsnType::Or,
+        // ixor/lxor.
+        0x82 | 0x83 => InsnType::Xor,
+        // i2l..i2s conversions: casts are moves.
+        0x85..=0x93 => InsnType::Mov,
+        // lcmp/fcmpl/fcmpg/dcmpl/dcmpg.
+        0x94..=0x98 => InsnType::Cmp,
+        // arraylength.
+        0xbe => InsnType::Call,
+        // wide: repeats the next instruction; on its own it is
+        // the reference's NULL op.
+        0xc4 => InsnType::Other,
+        // monitorenter / monitorexit.
+        0xc2 => InsnType::Push,
+        0xc3 => InsnType::Pop,
+        // breakpoint is Interrupt via the flow table; impdep and
+        // undefined land here.
+        0xfe | 0xff => InsnType::Invalid,
+        _ => InsnType::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_fallback_basics() {
+        // Spellings verified against the reference `rasm2 -a java -d`
+        // on the same bytes (no bin object, so CP references print
+        // `(<idx>) INVALID CP_OBJ`).
+        let cases: &[(&[u8], u64, &str, &str, usize)] = &[
+            (
+                &[0xb2, 0x00, 0x1a],
+                0x252,
+                "getstatic",
+                "(26) INVALID CP_OBJ",
+                3,
+            ),
+            (&[0x12, 0x30], 0x255, "ldc", "(48) INVALID CP_OBJ", 2),
+            (
+                &[0xb6, 0x00, 0x2b],
+                0x257,
+                "invokevirtual",
+                "(43) INVALID CP_OBJ",
+                3,
+            ),
+            (&[0xb1], 0x25a, "return", "", 1),
+            (&[0x2a], 0x233, "aload_0", "", 1),
+            (&[0x10, 0xff], 0, "bipush", "-1", 2),
+            (&[0x11, 0x01, 0x00], 0, "sipush", "256", 3),
+            (&[0x84, 0x01, 0x05], 0, "iinc", "1 5", 3),
+            (&[0x99, 0x00, 0x07], 0x279, "ifeq", "0x0280", 3),
+            (&[0xa7, 0x00, 0x03], 0x27d, "goto", "0x0280", 3),
+            // ifnull takes the generic size-3 form (code.c has no
+            // branch case for it).
+            (&[0xc6, 0x00, 0x05], 0, "ifnull", "0x00c6 0x0000", 3),
+            // goto_w takes the generic size-5 form.
+            (&[0xc8, 0x00, 0x00, 0x00, 0x05], 0x100, "goto_w", "0", 5),
+            // multianewarray prints nothing in the reference, so the
+            // plugin reports it as invalid with size 4.
+            (&[0xc5, 0x00, 0x2a, 0x02], 0, "invalid", "", 4),
+            (&[0xc4], 0, "wide", "", 1),
+            (&[0xfe], 0, "impdep1", "", 1),
+            (&[0xcb], 0, "undefined", "", 1),
+        ];
+        for (bytes, base, mnemonic, operands, size) in cases {
+            let insn = decode_one(Arch::Java, bytes, *base).unwrap();
+            assert_eq!(insn.mnemonic, *mnemonic, "bytes {:x?}", bytes);
+            assert_eq!(insn.operands, *operands, "bytes {:x?}", bytes);
+            assert_eq!(insn.size(), *size, "bytes {:x?}", bytes);
+        }
+        // Branch targets are absolute.
+        let ifeq = decode_one(Arch::Java, &[0x99, 0x00, 0x07], 0x279).unwrap();
+        assert_eq!(ifeq.ty, InsnType::Jcc);
+        assert_eq!(ifeq.branch_target, Some(0x280));
+        let jsr = decode_one(Arch::Java, &[0xa8, 0x00, 0x05], 0x100).unwrap();
+        assert_eq!(jsr.ty, InsnType::Call);
+        assert_eq!(jsr.branch_target, Some(0x105));
+        let ret = decode_one(Arch::Java, &[0xb1], 0).unwrap();
+        assert_eq!(ret.ty, InsnType::Ret);
+        // A truncated invoke does not decode.
+        assert!(decode_one(Arch::Java, &[0xb6], 0).is_err());
+    }
+
+    #[test]
+    fn java_tableswitch_size() {
+        // tableswitch at base 0: 3 pad bytes, default 0, min 1,
+        // max 2, two case offsets — 24 bytes, like the reference's
+        // enter_switch_op computes.
+        let bytes: Vec<u8> = [
+            0xaa, 0, 0, 0, // opcode + padding
+            0, 0, 0, 0, // default
+            0, 0, 0, 1, // min
+            0, 0, 0, 2, // max
+            0, 0, 0, 10, // case 1
+            0, 0, 0, 20, // case 2
+        ]
+        .to_vec();
+        let insn = decode_one(Arch::Java, &bytes, 0).unwrap();
+        assert_eq!(insn.mnemonic, "tableswitch");
+        assert_eq!(insn.operands, "default: 0x0000");
+        assert_eq!(insn.size(), 24);
+        // A table that does not fit decodes as size 1, like the
+        // reference with a short buffer.
+        let short = decode_one(Arch::Java, &bytes[..10], 0).unwrap();
+        assert_eq!(short.size(), 1);
+    }
+
+    #[test]
+    fn java_truncated_invokeinterface_decodes() {
+        // The reference decodes `b9 00 2b 02` (4 bytes, one short of
+        // the 5-byte invokeinterface) as invokeinterface (43); the
+        // decoder used to panic slicing bytes[..5] on the short input.
+        let insn = decode_one(Arch::Java, &[0xb9, 0x00, 0x2b, 0x02], 0).unwrap();
+        assert_eq!(insn.mnemonic, "invokeinterface");
+        assert_eq!(insn.operands, "(43) INVALID CP_OBJ");
+        assert_eq!(insn.size(), 4);
+        // A 3-byte invokeinterface also decodes (index bytes present).
+        let insn = decode_one(Arch::Java, &[0xb9, 0x00, 0x2b], 0).unwrap();
+        assert_eq!(insn.size(), 3);
+        // Fewer than the index bytes: no decode, the caller prints
+        // `invalid` for the byte.
+        assert!(decode_one(Arch::Java, &[0xb9, 0x00], 0).is_err());
+        assert!(decode_one(Arch::Java, &[0xb9], 0).is_err());
+    }
+
+    #[test]
+    fn bf_fallback_basics() {
+        // The reference `rasm2 -a bf -d` spellings on the same bytes.
+        let cases: &[(&[u8], &str, &str, usize)] = &[
+            (b"+++", "add", "[ptr], 3", 3),
+            (b">>>", "add", "ptr, 3", 3),
+            (b"--", "sub", "[ptr], 2", 2),
+            (b"<<<", "sub", "ptr, 3", 3),
+            (b"+", "inc", "[ptr]", 1),
+            (b">", "inc", "ptr", 1),
+            (b"-", "dec", "[ptr]", 1),
+            (b"<", "dec", "ptr", 1),
+            (b",", "in", "[ptr]", 1),
+            (b".", "out", "[ptr]", 1),
+            (b"\x00", "trap", "", 1),
+            (b"\xff", "trap", "", 1),
+            (b"a", "nop", "", 1),
+            (b"[", "while", "[ptr]", 1),
+            (b"]", "loop", "", 1),
+        ];
+        for (bytes, mnemonic, operands, size) in cases {
+            let insn = decode_one(Arch::Bf, bytes, 0x100).unwrap();
+            assert_eq!(insn.mnemonic, *mnemonic, "bytes {:x?}", bytes);
+            assert_eq!(insn.operands, *operands, "bytes {:x?}", bytes);
+            assert_eq!(insn.size(), *size, "bytes {:x?}", bytes);
+        }
+        // The repeat count is printed for brackets too, but they are
+        // still size 1, so a second decode sees the next byte.
+        let first = decode_one(Arch::Bf, b"[[", 0x100).unwrap();
+        assert_eq!(first.mnemonic, "while");
+        assert_eq!(first.operands, "[ptr], 2");
+        assert_eq!(first.size(), 1);
+        let second = decode_one(Arch::Bf, b"]]", 0x100).unwrap();
+        assert_eq!(second.mnemonic, "loop");
+        assert_eq!(second.operands, "2");
+        let nops = decode_one(Arch::Bf, b"aa", 0x100).unwrap();
+        assert_eq!(nops.mnemonic, "nop");
+        assert_eq!(nops.operands, "2");
+        assert_eq!(nops.size(), 1);
+        // `[` records the address just past its matching `]`.
+        let open = decode_one(Arch::Bf, b"[+-]", 0x100).unwrap();
+        assert_eq!(open.ty, InsnType::Jcc);
+        assert_eq!(open.branch_target, Some(0x104));
+        let nested = decode_one(Arch::Bf, b"[[+]]", 0x100).unwrap();
+        assert_eq!(nested.branch_target, Some(0x105));
+        let unmatched = decode_one(Arch::Bf, b"[+", 0x100).unwrap();
+        assert_eq!(unmatched.branch_target, None);
+        assert!(matches!(
+            decode_one(Arch::Bf, &[], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn chip8_fallback_basics() {
+        // The reference `rasm2 -a chip8 -d` spellings on the same bytes.
+        let cases: &[(&[u8], &str, &str)] = &[
+            (&[0x61, 0x02], "ld", "v1, 0x02"),
+            (&[0x12, 0x34], "jp", "0x234"),
+            (&[0x22, 0x00], "call", "0x200"),
+            (&[0x31, 0x50], "se", "v1, 0x50"),
+            (&[0x41, 0x50], "sne", "v1, 0x50"),
+            (&[0x51, 0x20], "se", "v1, v2"),
+            (&[0x71, 0x02], "add", "v1, 0x02"),
+            (&[0x81, 0x24], "add", "v1, v2"),
+            (&[0x81, 0x26], "shr", "v1, v2"),
+            (&[0x91, 0x20], "sne", "v1, v2"),
+            (&[0xa2, 0x34], "ld", "i, 0x234"),
+            (&[0xb2, 0x34], "jp", "v0, 0x234"),
+            (&[0xc1, 0x02], "rnd", "v1, 0x02"),
+            (&[0xd0, 0x12], "drw", "v0, v1, 0x2"),
+            (&[0xe0, 0x9e], "skp", "v0"),
+            (&[0xe0, 0xa1], "sknp", "v0"),
+            (&[0xf0, 0x07], "ld", "v0, dt"),
+            (&[0xf1, 0x0a], "ld", "v1, k"),
+            (&[0xf2, 0x15], "ld", "dt, v2"),
+            (&[0xf1, 0x1e], "add", "i, v1"),
+            (&[0xf2, 0x29], "ld", "f, v2"),
+            (&[0xf0, 0x33], "ld", "b, v0"),
+            (&[0xf0, 0x55], "ld", "[i], v0"),
+            (&[0xf0, 0x65], "ld", "v0, [i]"),
+            (&[0x00, 0xe0], "cls", ""),
+            (&[0x00, 0xee], "ret", ""),
+            (&[0x00, 0xc5], "scd", "0x5"),
+            (&[0x00, 0xfb], "scr", ""),
+            (&[0xf0, 0x9e], "invalid", ""),
+            (&[0x80, 0x18], "invalid", ""),
+        ];
+        for (bytes, mnemonic, operands) in cases {
+            let insn = decode_one(Arch::Chip8, bytes, 0x200).unwrap();
+            assert_eq!(insn.mnemonic, *mnemonic, "bytes {:x?}", bytes);
+            assert_eq!(insn.operands, *operands, "bytes {:x?}", bytes);
+            assert_eq!(insn.size(), 2);
+        }
+        let jp = decode_one(Arch::Chip8, &[0x12, 0x34], 0x200).unwrap();
+        assert_eq!(jp.ty, InsnType::Jmp);
+        assert_eq!(jp.branch_target, Some(0x234));
+        let se = decode_one(Arch::Chip8, &[0x31, 0x50], 0x200).unwrap();
+        assert_eq!(se.ty, InsnType::Jcc);
+        assert_eq!(se.branch_target, Some(0x204));
+        let ret = decode_one(Arch::Chip8, &[0x00, 0xee], 0x200).unwrap();
+        assert_eq!(ret.ty, InsnType::Ret);
+        assert!(matches!(
+            decode_one(Arch::Chip8, &[0x61], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn m6502_fallback_basics() {
+        // The reference `rasm2 -a 6502 -d` spellings on the same bytes.
+        let cases: &[(&[u8], &str, &str)] = &[
+            (&[0xa9, 0x01], "lda", "#0x01"),
+            (&[0x8d, 0x00, 0x02], "sta", "0x0200"),
+            (&[0xa2, 0x00], "ldx", "#0x00"),
+            (&[0xa0, 0xff], "ldy", "#0xff"),
+            (&[0xca], "dex", ""),
+            (&[0xe0, 0x02], "cpx", "#0x02"),
+            (&[0xd0, 0x02], "bne", "0x001004"),
+            (&[0x4c, 0x02, 0x00], "jmp", "0x0002"),
+            (&[0x0a], "asl", "a"),
+            (&[0x6c, 0x34, 0x12], "jmp", "(0x1234)"),
+            (&[0xff, 0x02, 0xb5], "isb", "0xb502,x"),
+            (&[0x20, 0x00, 0x80], "jsr", "0x8000"),
+            (&[0x60], "rts", ""),
+            (&[0x40], "rti", ""),
+            (&[0x00], "brk", ""),
+            (&[0xea], "nop", ""),
+            (&[0x02], "hlt", ""),
+            (&[0x07, 0x44], "slo", "0x44"),
+            (&[0xb1, 0x20], "lda", "(0x20),y"),
+            (&[0x81, 0x20], "sta", "(0x20,x)"),
+            (&[0xbd, 0x00, 0x02], "lda", "0x0200,x"),
+            (&[0xb9, 0x00, 0x02], "lda", "0x0200,y"),
+            (&[0xb6, 0x20], "ldx", "0x20,y"),
+            (&[0xb5, 0x20], "lda", "0x20,x"),
+        ];
+        for (bytes, mnemonic, operands) in cases {
+            let insn = decode_one(Arch::M6502, bytes, 0x1000).unwrap();
+            assert_eq!(insn.mnemonic, *mnemonic, "bytes {:x?}", bytes);
+            assert_eq!(insn.operands, *operands, "bytes {:x?}", bytes);
+            assert_eq!(insn.size(), bytes.len());
+        }
+        // Branch targets wrap to 16 bits: beq -16 at 0x0007 lands at
+        // 0xfff9, as the reference prints it.
+        let beq = decode_one(Arch::M6502, &[0xf0, 0xf0], 0x0007).unwrap();
+        assert_eq!(beq.operands, "0x00fff9");
+        assert_eq!(beq.branch_target, Some(0xfff9));
+        assert_eq!(beq.ty, InsnType::Jcc);
+        let jsr = decode_one(Arch::M6502, &[0x20, 0x00, 0x80], 0).unwrap();
+        assert_eq!(jsr.ty, InsnType::Call);
+        assert_eq!(jsr.branch_target, Some(0x8000));
+        let rts = decode_one(Arch::M6502, &[0x60], 0).unwrap();
+        assert_eq!(rts.ty, InsnType::Ret);
+        // Every opcode decodes to its table entry with the right size.
+        for op in 0..=255u8 {
+            let insn = decode_one(Arch::M6502, &[op, 0x00, 0x00], 0).unwrap();
+            assert_eq!(insn.mnemonic, OP6502[op as usize].0, "opcode {op:#04x}");
+        }
+        assert!(matches!(
+            decode_one(Arch::M6502, &[0x8d, 0x00], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn x86_64_fallback_basics() {
+        let cases: &[(&[u8], &str, &str)] = &[
+            (&[0x90], "nop", ""),
+            (&[0xc3], "ret", ""),
+            (&[0x55], "push", "rbp"),
+            (&[0x5d], "pop", "rbp"),
+            (&[0x48, 0x89, 0xe5], "mov", "rbp, rsp"),
+            (&[0x48, 0x31, 0xc0], "xor", "rax, rax"),
+            (&[0xe8, 0x00, 0x00, 0x00, 0x00], "call", "0x1005"),
+            (&[0x74, 0x02], "je", "0x1004"),
+            (&[0xeb, 0xfe], "jmp", "0x1000"),
+            (&[0xb8, 0x2a, 0x00, 0x00, 0x00], "mov", "eax, 0x2a"),
+            (&[0x48, 0xb8, 0x2a, 0, 0, 0, 0, 0, 0, 0], "mov", "rax, 0x2a"),
+            (&[0x83, 0xf8, 0x00], "cmp", "eax, 0x0"),
+        ];
+        for (bytes, mnemonic, operands) in cases {
+            let insn = decode_one(Arch::X86_64, bytes, 0x1000).unwrap();
+            assert_eq!(insn.mnemonic, *mnemonic, "bytes {:x?}", bytes);
+            assert_eq!(insn.operands, *operands, "bytes {:x?}", bytes);
+            assert_eq!(insn.size(), bytes.len());
+        }
+        // call target: 0x1000 + 5 + 0 = 0x1005.
+        assert_eq!(
+            decode_one(Arch::X86_64, &[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000)
+                .unwrap()
+                .branch_target,
+            Some(0x1005)
+        );
+    }
+
+    #[test]
+    fn x86_64_fallback_errors() {
+        assert!(matches!(
+            decode_one(Arch::X86_64, &[], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::X86_64, &[0x48], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::X86_64, &[0x0f, 0x38, 0x00], 0),
+            Err(Error::UnsupportedInstruction(_))
+        ));
+    }
+
+    #[test]
+    fn aarch64_fallback_basics() {
+        let word = |w: u32| w.to_le_bytes();
+        let nop = decode_one(Arch::Aarch64, &word(0xd503201f), 0x1000).unwrap();
+        assert_eq!(nop.mnemonic, "nop");
+        let ret = decode_one(Arch::Aarch64, &word(0xd65f03c0), 0x1000).unwrap();
+        assert_eq!(ret.mnemonic, "ret");
+        assert_eq!(ret.ty, InsnType::Ret);
+        // b +0x10
+        let b = decode_one(Arch::Aarch64, &word(0x14000004), 0x1000).unwrap();
+        assert_eq!(b.mnemonic, "b");
+        assert_eq!(b.branch_target, Some(0x1010));
+        // bl +0x10
+        let bl = decode_one(Arch::Aarch64, &word(0x94000004), 0x1000).unwrap();
+        assert_eq!(bl.mnemonic, "bl");
+        assert_eq!(bl.ty, InsnType::Call);
+        // movz x0, #0x2a
+        let movz = decode_one(Arch::Aarch64, &word(0xd2800540), 0x1000).unwrap();
+        assert_eq!(movz.mnemonic, "movz");
+        assert_eq!(movz.operands, "x0, #0x2a");
+        // add x0, x1, #1
+        let add = decode_one(Arch::Aarch64, &word(0x91000420), 0x1000).unwrap();
+        assert_eq!(add.mnemonic, "add");
+        assert_eq!(add.operands, "x0, x1, #0x1");
+        // svc #0
+        let svc = decode_one(Arch::Aarch64, &word(0xd4000001), 0x1000).unwrap();
+        assert_eq!(svc.mnemonic, "svc");
+        // stp x29, x30, [sp, #-0x20]! (pre-index)
+        let stp = decode_one(Arch::Aarch64, &word(0xa9be7bfd), 0x1000).unwrap();
+        assert_eq!(stp.mnemonic, "stp");
+        assert_eq!(stp.operands, "x29, x30, [sp, #-0x20]!");
+        // ldp x29, x30, [sp], #0x20 (post-index)
+        let ldp = decode_one(Arch::Aarch64, &word(0xa8c27bfd), 0x1000).unwrap();
+        assert_eq!(ldp.mnemonic, "ldp");
+        assert_eq!(ldp.operands, "x29, x30, [sp], #0x20");
+        // stp x29, x30, [sp, #0x20] (signed offset)
+        let stp2 = decode_one(Arch::Aarch64, &word(0xa9027bfd), 0x1000).unwrap();
+        assert_eq!(stp2.mnemonic, "stp");
+        assert_eq!(stp2.operands, "x29, x30, [sp, #0x20]");
+    }
+
+    #[test]
+    fn aarch64_fallback_errors() {
+        assert!(matches!(
+            decode_one(Arch::Aarch64, &[0x1f, 0x20], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::Aarch64, &0x0000_0000u32.to_le_bytes(), 0),
+            Err(Error::UnsupportedInstruction(_))
+        ));
+    }
+
+    #[test]
+    fn i8080_spot_checks() {
+        // lxi b, 0x1234
+        let i = decode_one(Arch::I8080, &[0x01, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "lxi b, 0x1234");
+        assert_eq!(i.ty, InsnType::Load);
+        // mov b, c / mov a, m (0x76 is hlt, not mov)
+        let i = decode_one(Arch::I8080, &[0x41], 0).unwrap();
+        assert_eq!(i.text(), "mov b, c");
+        assert_eq!(i.ty, InsnType::Mov);
+        let i = decode_one(Arch::I8080, &[0x76], 0).unwrap();
+        assert_eq!(i.text(), "hlt");
+        // mvi a, 0x42
+        let i = decode_one(Arch::I8080, &[0x3e, 0x42], 0).unwrap();
+        assert_eq!(i.text(), "mvi a, 0x42");
+        // jmp 0x1000 / call 0x2000 / ret / rst 7
+        let i = decode_one(Arch::I8080, &[0xc3, 0x00, 0x10], 0).unwrap();
+        assert_eq!(i.text(), "jmp 0x1000");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, Some(0x1000));
+        let i = decode_one(Arch::I8080, &[0xcd, 0x00, 0x20], 0).unwrap();
+        assert_eq!(i.text(), "call 0x2000");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(0x2000));
+        let i = decode_one(Arch::I8080, &[0xc9], 0).unwrap();
+        assert_eq!(i.text(), "ret");
+        assert_eq!(i.ty, InsnType::Ret);
+        let i = decode_one(Arch::I8080, &[0xff], 0).unwrap();
+        assert_eq!(i.text(), "rst 7");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(56));
+        // Conditional forms.
+        let i = decode_one(Arch::I8080, &[0xc2, 0x00, 0x10], 0).unwrap();
+        assert_eq!(i.text(), "jnz 0x1000");
+        assert_eq!(i.ty, InsnType::Jcc);
+        // Truncated 3-byte instruction.
+        assert!(matches!(
+            decode_one(Arch::I8080, &[0x01, 0x34], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn i8080_table_covers_every_opcode() {
+        // Every opcode decodes (with operand bytes 0x34 0x12
+        // appended) and never panics; sizes are 1..=3.
+        for op in 0u8..=0xff {
+            let bytes = [op, 0x34, 0x12];
+            let i = decode_one(Arch::I8080, &bytes, 0).unwrap();
+            assert!((1..=3).contains(&i.size()), "opcode 0x{op:02x}");
+            assert_eq!(i.bytes.len(), i.size());
+        }
+    }
+
+    #[test]
+    fn gb_spot_checks() {
+        // ld bc, 0x1234
+        let i = decode_one(Arch::Gb, &[0x01, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "ld bc, 0x1234");
+        assert_eq!(i.ty, InsnType::Load);
+        // ld a, 0x42
+        let i = decode_one(Arch::Gb, &[0x3e, 0x42], 0).unwrap();
+        assert_eq!(i.text(), "ld a, 0x42");
+        // jp 0x1000 / call 0x2000 / ret / halt
+        let i = decode_one(Arch::Gb, &[0xc3, 0x00, 0x10], 0).unwrap();
+        assert_eq!(i.text(), "jp 0x1000");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, Some(0x1000));
+        let i = decode_one(Arch::Gb, &[0xcd, 0x00, 0x20], 0).unwrap();
+        assert_eq!(i.text(), "call 0x2000");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(0x2000));
+        let i = decode_one(Arch::Gb, &[0xc9], 0).unwrap();
+        assert_eq!(i.text(), "ret");
+        assert_eq!(i.ty, InsnType::Ret);
+        let i = decode_one(Arch::Gb, &[0x76], 0).unwrap();
+        assert_eq!(i.text(), "halt");
+        // jr prints the raw offset byte; the target is recorded.
+        let i = decode_one(Arch::Gb, &[0x18, 0xfe], 0x100).unwrap();
+        assert_eq!(i.text(), "jr 0xfe");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, Some(0x100));
+        let i = decode_one(Arch::Gb, &[0x20, 0x02], 0x100).unwrap();
+        assert_eq!(i.text(), "jr nZ, 0x02");
+        assert_eq!(i.ty, InsnType::Jcc);
+        assert_eq!(i.branch_target, Some(0x104));
+        // 0xcb prefix: rlc a / bit 0, b / res 7, [hl].
+        let i = decode_one(Arch::Gb, &[0xcb, 0x07], 0).unwrap();
+        assert_eq!(i.text(), "rlc a");
+        let i = decode_one(Arch::Gb, &[0xcb, 0x40], 0).unwrap();
+        assert_eq!(i.text(), "bit 0, b");
+        let i = decode_one(Arch::Gb, &[0xcb, 0xbe], 0).unwrap();
+        assert_eq!(i.text(), "res 7, [hl]");
+        // IO registers: named and unnamed.
+        let i = decode_one(Arch::Gb, &[0xe0, 0x40], 0).unwrap();
+        assert_eq!(i.text(), "ldh [rLCDC], a");
+        assert_eq!(i.ty, InsnType::Store);
+        let i = decode_one(Arch::Gb, &[0xf0, 0x03], 0).unwrap();
+        assert_eq!(i.text(), "ldh a, [0xff03]");
+        assert_eq!(i.ty, InsnType::Load);
+        // rst 56 is a call to 0x38.
+        let i = decode_one(Arch::Gb, &[0xff], 0).unwrap();
+        assert_eq!(i.text(), "rst 56");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(56));
+        // "invalid" table entries decode as 1-byte invalid.
+        let i = decode_one(Arch::Gb, &[0xd3], 0).unwrap();
+        assert_eq!(i.text(), "invalid");
+        assert_eq!(i.ty, InsnType::Invalid);
+        // Truncated 0xcb prefix and 3-byte instruction.
+        assert!(matches!(
+            decode_one(Arch::Gb, &[0xcb], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::Gb, &[0x01, 0x34], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn gb_table_covers_every_opcode() {
+        // Every opcode decodes (with operand bytes 0x34 0x12
+        // appended, plus a 0xcb second byte where needed) and never
+        // panics; sizes are 1..=3.
+        for op in 0u8..=0xff {
+            let bytes = [op, 0x34, 0x12];
+            let i = decode_one(Arch::Gb, &bytes, 0).unwrap();
+            assert!((1..=3).contains(&i.size()), "opcode 0x{op:02x}");
+            assert_eq!(i.bytes.len(), i.size());
+        }
+        for second in 0u8..=0xff {
+            let i = decode_one(Arch::Gb, &[0xcb, second], 0).unwrap();
+            assert_eq!(i.size(), 2, "cb 0x{second:02x}");
+        }
+    }
+
+    #[test]
+    fn z80_spot_checks() {
+        // Main table: nop / ld bc, imm16 / ld b, imm8.
+        let i = decode_one(Arch::Z80, &[0x00], 0).unwrap();
+        assert_eq!(i.text(), "nop");
+        assert_eq!(i.ty, InsnType::Nop);
+        let i = decode_one(Arch::Z80, &[0x01, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "ld bc, 0x1234");
+        assert_eq!(i.size(), 3);
+        let i = decode_one(Arch::Z80, &[0x06, 0x42], 0).unwrap();
+        assert_eq!(i.text(), "ld b, 0x42");
+        // Relative branches print the absolute 16-bit target
+        // (wrapped to 64K) and record it.
+        let i = decode_one(Arch::Z80, &[0x18, 0xfe], 0x100).unwrap();
+        assert_eq!(i.text(), "jr 0x100");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, Some(0x100));
+        let i = decode_one(Arch::Z80, &[0x10, 0x02], 0x100).unwrap();
+        assert_eq!(i.text(), "djnz 0x104");
+        assert_eq!(i.ty, InsnType::Jcc);
+        assert_eq!(i.branch_target, Some(0x104));
+        let i = decode_one(Arch::Z80, &[0x28, 0x80], 0x100).unwrap();
+        assert_eq!(i.text(), "jr z, 0x82");
+        assert_eq!(i.ty, InsnType::Jcc);
+        assert_eq!(i.branch_target, Some(0x82));
+        // Absolute branches and calls.
+        let i = decode_one(Arch::Z80, &[0xc3, 0x00, 0x10], 0).unwrap();
+        assert_eq!(i.text(), "jp 0x1000");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, Some(0x1000));
+        let i = decode_one(Arch::Z80, &[0xca, 0x00, 0x10], 0).unwrap();
+        assert_eq!(i.text(), "jp z, 0x1000");
+        assert_eq!(i.ty, InsnType::Jcc);
+        assert_eq!(i.branch_target, Some(0x1000));
+        let i = decode_one(Arch::Z80, &[0xe9], 0).unwrap();
+        assert_eq!(i.text(), "jp [hl]");
+        assert_eq!(i.ty, InsnType::Jmp);
+        assert_eq!(i.branch_target, None);
+        let i = decode_one(Arch::Z80, &[0xcd, 0x00, 0x20], 0).unwrap();
+        assert_eq!(i.text(), "call 0x2000");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(0x2000));
+        let i = decode_one(Arch::Z80, &[0xc9], 0).unwrap();
+        assert_eq!(i.text(), "ret");
+        assert_eq!(i.ty, InsnType::Ret);
+        let i = decode_one(Arch::Z80, &[0xc0], 0).unwrap();
+        assert_eq!(i.text(), "ret nz");
+        assert_eq!(i.ty, InsnType::Jcc);
+        // rst 0x38 is a call to 0x38; halt is an interrupt.
+        let i = decode_one(Arch::Z80, &[0xff], 0).unwrap();
+        assert_eq!(i.text(), "rst 0x38");
+        assert_eq!(i.ty, InsnType::Call);
+        assert_eq!(i.branch_target, Some(56));
+        let i = decode_one(Arch::Z80, &[0x76], 0).unwrap();
+        assert_eq!(i.text(), "halt");
+        assert_eq!(i.ty, InsnType::Interrupt);
+        // 0xcb prefix.
+        let i = decode_one(Arch::Z80, &[0xcb, 0x00], 0).unwrap();
+        assert_eq!(i.text(), "rlc b");
+        let i = decode_one(Arch::Z80, &[0xcb, 0x11], 0).unwrap();
+        assert_eq!(i.text(), "rl c");
+        let i = decode_one(Arch::Z80, &[0xcb, 0x7f], 0).unwrap();
+        assert_eq!(i.text(), "bit 7, a");
+        // 0xed prefix: neg / retn / reti / ld bc, [imm16].
+        let i = decode_one(Arch::Z80, &[0xed, 0x44], 0).unwrap();
+        assert_eq!(i.text(), "neg");
+        let i = decode_one(Arch::Z80, &[0xed, 0x45], 0).unwrap();
+        assert_eq!(i.text(), "retn");
+        assert_eq!(i.ty, InsnType::Ret);
+        let i = decode_one(Arch::Z80, &[0xed, 0x4d], 0).unwrap();
+        assert_eq!(i.text(), "reti");
+        assert_eq!(i.ty, InsnType::Ret);
+        let i = decode_one(Arch::Z80, &[0xed, 0x4b, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "ld bc, [0x1234]");
+        assert_eq!(i.size(), 4);
+        // 0xdd / 0xfd prefix: ld ix, imm16 / dec [ix+d] / jp (ix).
+        let i = decode_one(Arch::Z80, &[0xdd, 0x21, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "ld ix, 0x1234");
+        let i = decode_one(Arch::Z80, &[0xdd, 0x35, 0x05], 0).unwrap();
+        assert_eq!(i.text(), "dec [ix+0x05]");
+        assert_eq!(i.size(), 3);
+        let i = decode_one(Arch::Z80, &[0xdd, 0xe9], 0).unwrap();
+        assert_eq!(i.text(), "jp [ix]");
+        assert_eq!(i.ty, InsnType::Jmp);
+        let i = decode_one(Arch::Z80, &[0xfd, 0x21, 0x34, 0x12], 0).unwrap();
+        assert_eq!(i.text(), "ld iy, 0x1234");
+        // ddcb / fdcb: the displacement is the second operand byte.
+        let i = decode_one(Arch::Z80, &[0xdd, 0xcb, 0x05, 0x00], 0).unwrap();
+        assert_eq!(i.text(), "rlc [ix+0x05], b");
+        assert_eq!(i.size(), 4);
+        let i = decode_one(Arch::Z80, &[0xfd, 0xcb, 0x05, 0x00], 0).unwrap();
+        assert_eq!(i.text(), "rlc b, [iy+0x05]");
+        // The reference table's "invalid" DDCB entry is the literal
+        // string "%x\rinvalid", so it formats instead of failing.
+        let i = decode_one(Arch::Z80, &[0xdd, 0xcb, 0x05, 0x40], 0).unwrap();
+        assert_eq!(i.text(), "5\rinvalid");
+        // Unmapped ED / DD second bytes are invalid.
+        assert!(decode_one(Arch::Z80, &[0xed, 0x00], 0).is_err());
+        assert!(decode_one(Arch::Z80, &[0xed, 0xff], 0).is_err());
+        assert!(decode_one(Arch::Z80, &[0xdd, 0x00], 0).is_err());
+        // Truncated prefixed instructions.
+        assert!(matches!(
+            decode_one(Arch::Z80, &[0xcb], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::Z80, &[0x01, 0x34], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::Z80, &[0xed, 0x4b, 0x34], 0),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            decode_one(Arch::Z80, &[0xdd], 0),
+            Err(Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn z80_table_covers_every_opcode() {
+        // Every main-table opcode decodes (with operand bytes
+        // 0x34 0x12 appended where needed) and never panics;
+        // sizes are 1..=4.
+        for op in 0u8..=0xff {
+            // 0xed with second byte 0x34 maps to the invalid ED
+            // entry; the ED loop below covers it.
+            if op == 0xed {
+                continue;
+            }
+            let bytes = [op, 0x34, 0x12, 0x56];
+            let i = decode_one(Arch::Z80, &bytes, 0).unwrap();
+            assert!((1..=4).contains(&i.size()), "opcode 0x{op:02x}");
+            assert_eq!(i.bytes.len(), i.size());
+        }
+        // Every CB second byte decodes at size 2.
+        for second in 0u8..=0xff {
+            let i = decode_one(Arch::Z80, &[0xcb, second], 0).unwrap();
+            assert_eq!(i.size(), 2, "cb 0x{second:02x}");
+        }
+        // Every ED second byte either decodes (size 2..=4) or is a
+        // documented invalid entry.
+        for second in 0u8..=0xff {
+            match decode_one(Arch::Z80, &[0xed, second, 0x34, 0x12], 0) {
+                Ok(i) => assert!((2..=4).contains(&i.size()), "ed 0x{second:02x}"),
+                Err(_) => assert!(
+                    matches!(z80_ed_index(second), 58 | 59),
+                    "ed 0x{second:02x} unexpectedly invalid"
+                ),
+            }
+        }
+        // Same for DD/FD: invalid second bytes map to table index 86.
+        for second in 0u8..=0xff {
+            for prefix in [0xdd, 0xfd] {
+                match decode_one(Arch::Z80, &[prefix, second, 0x34, 0x12], 0) {
+                    Ok(i) => assert!((2..=4).contains(&i.size()), "dd/fd 0x{second:02x}"),
+                    Err(_) => assert_eq!(
+                        z80_fddd_index(second),
+                        86,
+                        "dd/fd 0x{second:02x} unexpectedly invalid"
+                    ),
+                }
+            }
+        }
+        // Every DDCB/FDCB fourth byte decodes at size 4.
+        for fourth in 0u8..=0xff {
+            for prefix in [0xdd, 0xfd] {
+                let i = decode_one(Arch::Z80, &[prefix, 0xcb, 0x05, fourth], 0).unwrap();
+                assert_eq!(i.size(), 4, "ddcb/fdcb 0x{fourth:02x}");
+            }
+        }
+    }
+}

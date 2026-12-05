@@ -1,0 +1,138 @@
+{
+  "meta": {
+    "sides": {
+      "main": "pristine HEAD acda9b3",
+      "hoist": "HEAD acda9b3 + hoisted capstone handles"
+    },
+    "loadavg_start": 1.38,
+    "date": "2026-12-04 01:12 UTC",
+    "loadavg_end": 1.56
+  },
+  "aaa": {
+    "meta": {
+      "method": "hyperfine 2.0.0, 3 runs, 1 warmup, alternating per fixture",
+      "note": "main = pristine HEAD acda9b3; hoist = same tree + hoisted Arm/Thumb capstone handles in expand_arm_calls",
+      "loadavg_start": 1.38,
+      "date": "2026-12-04 01:12 UTC",
+      "loadavg_end": 1.77
+    },
+    "fixtures": {
+      "arm64-v8a/libgame.so": {
+        "main": {
+          "ms": 1907.78275134,
+          "std_ms": 19.273614345346,
+          "rss_mib": 37.145833333333336
+        },
+        "hoist": {
+          "ms": 2072.2042155466665,
+          "std_ms": 223.38541510409556,
+          "rss_mib": 37.04296875
+        },
+        "hoist_vs_main_pct": 8.618458474434743
+      },
+      "armeabi-v7a/libgame.so": {
+        "main": {
+          "ms": 3776.336007966667,
+          "std_ms": 106.91477472851432,
+          "rss_mib": 16.700520833333332
+        },
+        "hoist": {
+          "ms": 4030.073307853333,
+          "std_ms": 198.06678573592643,
+          "rss_mib": 16.638020833333332
+        },
+        "hoist_vs_main_pct": 6.71913991105068
+      },
+      "arm64-v8a/libcocos2dcpp.so": {
+        "main": {
+          "ms": 11377.85769958,
+          "std_ms": 2578.1145902239855,
+          "rss_mib": 158.25520833333334
+        },
+        "hoist": {
+          "ms": 15668.650987179999,
+          "std_ms": 3291.9779721644163,
+          "rss_mib": 158.25
+        },
+        "hoist_vs_main_pct": 37.71178547749274
+      },
+      "armeabi-v7a/libcocos2dcpp.so": {
+        "main": {
+          "ms": 16035.025570406664,
+          "std_ms": 1534.9037136314464,
+          "rss_mib": 101.49479166666667
+        },
+        "hoist": {
+          "ms": 16651.522956266665,
+          "std_ms": 1932.9751387970334,
+          "rss_mib": 101.48958333333333
+        },
+        "hoist_vs_main_pct": 3.8446922529252046
+      },
+      "arm64-v8a/libUE4.so": {
+        "main": {
+          "ms": 29895.12006804,
+          "std_ms": 1159.532154150979,
+          "rss_mib": 385.66796875
+        },
+        "hoist": {
+          "ms": 32667.90572814,
+          "std_ms": 4762.192182203704,
+          "rss_mib": 385.4609375
+        },
+        "hoist_vs_main_pct": 9.275044401190756
+      },
+      "armeabi-v7a/libUE4.so": {
+        "main": {
+          "ms": 58188.57067788,
+          "std_ms": 18107.682761805565,
+          "rss_mib": 94.50260416666667
+        },
+        "hoist": {
+          "ms": 31936.878961419996,
+          "std_ms": 599.912680363566,
+          "rss_mib": 96.796875
+        },
+        "hoist_vs_main_pct": -45.114859173606426
+      }
+    }
+  },
+  "afl": {
+    "meta": {
+      "method": "single aaa;afl runs on fixture copies, stdout captured, diffed",
+      "date": "2026-12-04 01:27 UTC"
+    },
+    "fixtures": {
+      "arm64-v8a/libgame.so": {
+        "main_functions": 9511,
+        "hoist_functions": 9511,
+        "hoist_identical_to_main": true
+      },
+      "armeabi-v7a/libgame.so": {
+        "main_functions": 11994,
+        "hoist_functions": 11994,
+        "hoist_identical_to_main": true
+      },
+      "arm64-v8a/libcocos2dcpp.so": {
+        "main_functions": 73295,
+        "hoist_functions": 73295,
+        "hoist_identical_to_main": true
+      },
+      "armeabi-v7a/libcocos2dcpp.so": {
+        "main_functions": 65581,
+        "hoist_functions": 65581,
+        "hoist_identical_to_main": true
+      },
+      "arm64-v8a/libUE4.so": {
+        "main_functions": 133307,
+        "hoist_functions": 133307,
+        "hoist_identical_to_main": true
+      },
+      "armeabi-v7a/libUE4.so": {
+        "main_functions": 41933,
+        "hoist_functions": 41933,
+        "hoist_identical_to_main": true
+      }
+    }
+  }
+}

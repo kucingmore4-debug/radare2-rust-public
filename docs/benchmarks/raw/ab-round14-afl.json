@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "method": "single aaa;afl runs, stdout captured, diffed",
+    "date": "2026-12-03 22:54 UTC"
+  },
+  "fixtures": {
+    "armeabi-v7a/libgame.so": {
+      "main_functions": 12272,
+      "noexpand_functions": 12272,
+      "hoist_functions": 12272,
+      "hoist_identical_to_main": true,
+      "noexpand_identical_to_main": true
+    },
+    "armeabi-v7a/libcocos2dcpp.so": {
+      "main_functions": 65556,
+      "noexpand_functions": 65556,
+      "hoist_functions": 65556,
+      "hoist_identical_to_main": true,
+      "noexpand_identical_to_main": true
+    },
+    "armeabi-v7a/libUE4.so": {
+      "main_functions": 40871,
+      "noexpand_functions": 38478,
+      "hoist_functions": 40871,
+      "hoist_identical_to_main": true,
+      "noexpand_identical_to_main": false
+    },
+    "arm64-v8a/libgame.so": {
+      "main_functions": 9511,
+      "noexpand_functions": 9511,
+      "hoist_functions": 9511,
+      "hoist_identical_to_main": true,
+      "noexpand_identical_to_main": true
+    }
+  }
+}

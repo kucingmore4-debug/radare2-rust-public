@@ -1,0 +1,13 @@
+[package]
+name = "r2anal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Function discovery, basic blocks, control-flow graphs and cross-references"
+
+[dependencies]
+r2arch.workspace = true
+r2util.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+cpp_demangle.workspace = true

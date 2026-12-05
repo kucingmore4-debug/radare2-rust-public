@@ -1,0 +1,158 @@
+{
+  "meta": {
+    "method": "alternating single-run pairs, hyperfine 1 run each, order swapped per pair; median of per-pair deltas",
+    "sides": {
+      "main": "pristine HEAD acda9b3",
+      "hoist": "HEAD acda9b3 + hoisted capstone handles"
+    },
+    "loadavg_start": 0.51,
+    "date": "2026-12-04 01:31 UTC",
+    "loadavg_end": 1.47
+  },
+  "fixtures": {
+    "armeabi-v7a/libgame.so": {
+      "pairs": 5,
+      "main_ms_median": 2866.29188318,
+      "hoist_ms_median": 2853.43213774,
+      "pair_delta_pct_median": -0.44865442753626444,
+      "pair_delta_pct_all": [
+        10.4,
+        -8.7,
+        -0.4,
+        26.1,
+        -1.5
+      ],
+      "main_ms_all": [
+        2982.0,
+        3014.4,
+        2866.3,
+        2848.6,
+        2817.2
+      ],
+      "hoist_ms_all": [
+        3292.0,
+        2753.5,
+        2853.4,
+        3591.2,
+        2775.0
+      ]
+    },
+    "armeabi-v7a/libcocos2dcpp.so": {
+      "pairs": 5,
+      "main_ms_median": 11277.812920639999,
+      "hoist_ms_median": 12696.076911359998,
+      "pair_delta_pct_median": 9.878562912994871,
+      "pair_delta_pct_all": [
+        9.9,
+        2.3,
+        29.4,
+        23.0,
+        -3.3
+      ],
+      "main_ms_all": [
+        11554.6,
+        11277.8,
+        10910.7,
+        11220.6,
+        11836.8
+      ],
+      "hoist_ms_all": [
+        12696.1,
+        11537.3,
+        14119.6,
+        13796.9,
+        11448.7
+      ]
+    },
+    "armeabi-v7a/libUE4.so": {
+      "pairs": 5,
+      "main_ms_median": 35440.246428880004,
+      "hoist_ms_median": 33113.8319924,
+      "pair_delta_pct_median": -6.578853727044164,
+      "pair_delta_pct_all": [
+        0.5,
+        -6.6,
+        19.7,
+        -26.2,
+        -12.0
+      ],
+      "main_ms_all": [
+        35293.9,
+        35440.2,
+        31958.6,
+        43267.7,
+        37611.4
+      ],
+      "hoist_ms_all": [
+        35465.8,
+        33108.7,
+        38261.7,
+        31926.3,
+        33113.8
+      ]
+    },
+    "arm64-v8a/libgame.so": {
+      "pairs": 3,
+      "main_ms_median": 1486.43112694,
+      "hoist_ms_median": 1955.8277571000003,
+      "pair_delta_pct_median": 18.277860725339444,
+      "pair_delta_pct_all": [
+        18.3,
+        42.5,
+        -3.9
+      ],
+      "main_ms_all": [
+        1879.1,
+        1372.9,
+        1486.4
+      ],
+      "hoist_ms_all": [
+        2222.5,
+        1955.8,
+        1428.3
+      ]
+    },
+    "arm64-v8a/libcocos2dcpp.so": {
+      "pairs": 3,
+      "main_ms_median": 8082.35579752,
+      "hoist_ms_median": 6855.68687522,
+      "pair_delta_pct_median": -14.499728013206163,
+      "pair_delta_pct_all": [
+        -1.1,
+        -14.5,
+        -28.9
+      ],
+      "main_ms_all": [
+        6933.0,
+        8082.4,
+        9548.2
+      ],
+      "hoist_ms_all": [
+        6855.7,
+        6910.4,
+        6786.8
+      ]
+    },
+    "arm64-v8a/libUE4.so": {
+      "pairs": 3,
+      "main_ms_median": 17856.888501700003,
+      "hoist_ms_median": 18321.990564940003,
+      "pair_delta_pct_median": 5.276365123583539,
+      "pair_delta_pct_all": [
+        0.5,
+        9.5,
+        5.3
+      ],
+      "main_ms_all": [
+        17936.0,
+        17856.9,
+        17403.7
+      ],
+      "hoist_ms_all": [
+        18020.7,
+        19555.5,
+        18322.0
+      ]
+    }
+  }
+}

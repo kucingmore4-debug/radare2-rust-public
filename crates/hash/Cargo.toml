@@ -1,0 +1,23 @@
+[package]
+name = "r2hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hashing for the radare2 Rust rewrite: md5, sha1, sha256, sha512, crc, adler32, xxhash, entropy"
+
+[dependencies]
+r2util.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+harness = false
+name = "hash"
+path = "../../benches/hash.rs"

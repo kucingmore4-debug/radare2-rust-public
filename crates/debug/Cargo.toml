@@ -1,0 +1,8 @@
+[package]
+name = "r2debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process control abstraction: attach/spawn, breakpoints, step/continue, registers and memory"
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "r2symbolic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Symbolic execution over ESIL: symbolic values, path constraints, linear solver"
+
+[dependencies]

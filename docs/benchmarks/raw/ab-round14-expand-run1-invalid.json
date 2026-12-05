@@ -1,0 +1,71 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 3 runs, 1 warmup, per fixture main/noexp/hoist",
+    "note": "all three sides are HEAD 6ceaa07; noexp disables expand_arm_calls; hoist reuses two capstone handles",
+    "loadavg_start": 1.76,
+    "date": "2026-12-03 22:06 UTC",
+    "loadavg_end": 3.86
+  },
+  "fixtures": {
+    "armeabi-v7a/libgame.so": {
+      "main": {
+        "ms": 5026.0180261666665,
+        "std_ms": 974.9035501739024,
+        "rss_mib": 16.0234375
+      },
+      "noexpand": {
+        "ms": 4074.9704264533325,
+        "std_ms": 472.3973552923859,
+        "rss_mib": 15.938802083333334
+      },
+      "hoist": {
+        "ms": 5361.3645241799995,
+        "std_ms": 1769.1770500658265,
+        "rss_mib": 16.0
+      },
+      "noexpand_vs_main_pct": -18.922486842704302,
+      "hoist_vs_main_pct": 6.672210411252765,
+      "hoist_vs_noexpand_pct": 31.568182418596976
+    },
+    "armeabi-v7a/libcocos2dcpp.so": {
+      "main": {
+        "ms": 18222.967178126666,
+        "std_ms": 3176.768781973084,
+        "rss_mib": 101.08984375
+      },
+      "noexpand": {
+        "ms": 16859.11045852667,
+        "std_ms": 648.2011194451115,
+        "rss_mib": 99.16145833333333
+      },
+      "hoist": {
+        "ms": 36487.22996192,
+        "std_ms": 18994.955861133833,
+        "rss_mib": 101.20963541666667
+      },
+      "noexpand_vs_main_pct": -7.484273588754837,
+      "hoist_vs_main_pct": 100.22661296189038,
+      "hoist_vs_noexpand_pct": 116.4244077508028
+    },
+    "armeabi-v7a/libUE4.so": {
+      "main": {
+        "ms": 32927.58099106667,
+        "std_ms": 1210.250530633493,
+        "rss_mib": 96.48567708333333
+      },
+      "noexpand": {
+        "ms": 42055.63299576,
+        "std_ms": 7722.293203861244,
+        "rss_mib": 96.24348958333333
+      },
+      "hoist": {
+        "ms": 51318.566728246675,
+        "std_ms": 16385.198421462545,
+        "rss_mib": 96.35026041666667
+      },
+      "noexpand_vs_main_pct": 27.72159912739959,
+      "hoist_vs_main_pct": 55.85282970580049,
+      "hoist_vs_noexpand_pct": 22.025429348359946
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 3 runs, 1 warmup, alternating per fixture",
+    "note": "both sides round-10 tree + capstone 0.14; A=disasm_all, B=disasm_iter in disassemble_tolerant_short",
+    "disasm_all_binary": "/home/hatch/workspace/radare2-rust/target/worktree-r10-cs014/target/release/r2",
+    "disasm_iter_binary": "/home/hatch/workspace/radare2-rust/target/worktree-r10-cs014-iter/target/release/r2",
+    "loadavg_start": 0.73,
+    "date": "2026-12-03 20:40 UTC",
+    "loadavg_end": 1.06
+  },
+  "fixtures": {
+    "arm64-v8a/libgame.so": {
+      "disasm_all": {
+        "ms": 1523.9989588733333,
+        "std_ms": 77.25644004155296,
+        "rss_mib": 97.98567708333333
+      },
+      "disasm_iter": {
+        "ms": 1448.36554778,
+        "std_ms": 21.677983533333553,
+        "rss_mib": 36.7421875
+      },
+      "delta_ms": -75.63341109333328,
+      "delta_pct": -4.962825640592811
+    },
+    "arm64-v8a/libUE4.so": {
+      "disasm_all": {
+        "ms": 19098.3254288,
+        "std_ms": 145.74521954845395,
+        "rss_mib": 432.0
+      },
+      "disasm_iter": {
+        "ms": 18660.871785313335,
+        "std_ms": 101.61329516297982,
+        "rss_mib": 386.0416666666667
+      },
+      "delta_ms": -437.4536434866641,
+      "delta_pct": -2.290534031988953
+    }
+  }
+}

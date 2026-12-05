@@ -1,0 +1,8 @@
+[graph]
+all-features = true
+[licenses]
+# LGPL-3.0-only is the modern SPDX form of the deprecated LGPL-3.0
+# identifier the workspace used before (SPDX maps LGPL-3.0 to
+# LGPL-3.0-only). Unicode-3.0 covers unicode-ident's
+# "(MIT OR Apache-2.0) AND Unicode-3.0" expression.
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "LGPL-3.0-only", "Zlib", "Unicode-DFS-2016", "Unicode-3.0"]

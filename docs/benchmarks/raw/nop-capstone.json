@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 5 runs, 1 warmup, alternating per arch; 262144 NOPs (1 MiB)",
+    "note": "pure decode throughput: rasm2 -d on NOP input, same round-10 tree, only capstone differs"
+  },
+  "arm64": {
+    "cs013": {
+      "ms": 1100.58658994,
+      "std_ms": 77.97716651251613,
+      "lines": 262144,
+      "insn_per_s": 238185.7115070711
+    },
+    "cs014": {
+      "ms": 1483.75945326,
+      "std_ms": 126.92844175899253,
+      "lines": 262144,
+      "insn_per_s": 176675.53822423017
+    },
+    "delta_pct": 34.81533091738736
+  },
+  "arm32": {
+    "cs013": {
+      "ms": 334.74794585999996,
+      "std_ms": 15.377962264586928,
+      "lines": 262144,
+      "insn_per_s": 783108.6142336935
+    },
+    "cs014": {
+      "ms": 333.20052376,
+      "std_ms": 18.47882206819439,
+      "lines": 262144,
+      "insn_per_s": 786745.4619873854
+    },
+    "delta_pct": -0.46226485304472037
+  }
+}

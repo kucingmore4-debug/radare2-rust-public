@@ -1,0 +1,53 @@
+[package]
+name = "r2cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line tools for the radare2 Rust rewrite: r2, rabin2, rasm2, radiff2, rahash2, rafind2, ragg2, rax2, r2agent"
+
+[dependencies]
+r2core.workspace = true
+r2bin.workspace = true
+r2crypto.workspace = true
+r2shell.workspace = true
+r2ffi.workspace = true
+r2util.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[[bin]]
+name = "r2"
+path = "src/bin/r2.rs"
+
+[[bin]]
+name = "rabin2"
+path = "src/bin/rabin2.rs"
+
+[[bin]]
+name = "rasm2"
+path = "src/bin/rasm2.rs"
+
+[[bin]]
+name = "radiff2"
+path = "src/bin/radiff2.rs"
+
+[[bin]]
+name = "rahash2"
+path = "src/bin/rahash2.rs"
+
+[[bin]]
+name = "rafind2"
+path = "src/bin/rafind2.rs"
+
+[[bin]]
+name = "ragg2"
+path = "src/bin/ragg2.rs"
+
+[[bin]]
+name = "rax2"
+path = "src/bin/rax2.rs"
+
+[[bin]]
+name = "r2agent"
+path = "src/bin/r2agent.rs"

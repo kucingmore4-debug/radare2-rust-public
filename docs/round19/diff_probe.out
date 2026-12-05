@@ -1,0 +1,66 @@
+PASS game.mclf rabin2 exit -- rust=0 ref=0
+PASS game.mclf -I arch/bits/format -- rust {'arch': 'arm', 'bits': '32', 'format': 'mclf'} ref arch=arm bits=32 bintype=mclf
+PASS game.mclf -S sections -- rust 3 ref 3; only-rust [] only-ref []
+PASS game.mclf -s symbols -- rust 4 ref 4; only-rust [] only-ref []
+PASS game.mclf -i imports -- rust 100 ref 100; only-rust [] only-ref []
+PASS game.mclf -e entries -- rust 1 ref 1; only-rust [] only-ref []
+PASS game.mclf -z strings -- rust 5 ref 5; only-rust [] only-ref []
+PASS game2.mclf rabin2 exit -- rust=0 ref=0
+PASS game2.mclf -I arch/bits/format -- rust {'arch': 'arm', 'bits': '32', 'format': 'mclf'} ref arch=arm bits=32 bintype=mclf
+PASS game2.mclf -S sections -- rust 2 ref 2; only-rust [] only-ref []
+PASS game2.mclf -s symbols -- rust 3 ref 3; only-rust [] only-ref []
+PASS game2.mclf -i imports -- rust 100 ref 100; only-rust [] only-ref []
+PASS game2.mclf -e entries -- rust 1 ref 1; only-rust [] only-ref []
+PASS game2.mclf -z strings -- rust 4 ref 4; only-rust [] only-ref []
+PASS game.gns1 rabin2 exit -- rust=0 ref=0
+PASS game.gns1 -I arch/bits -- rust arc/16 ref arc/16
+PASS game.gns1 -I bintype-quirk -- ref bintype=firmware (rclass), ours format=gns1 (known quirk)
+PASS game.gns1 -S sections -- rust 4 ref 4; only-rust [] only-ref []
+PASS game.gns1 -s symbols -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.gns1 -i imports -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.gns1 -e entries -- rust 2 ref 2; only-rust [] only-ref []
+PASS game.gns1 -z strings -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.gns1 rabin2 exit -- rust=0 ref=0
+PASS game2.gns1 -I arch/bits -- rust arc/16 ref arc/16
+PASS game2.gns1 -I bintype-quirk -- ref bintype=firmware (rclass), ours format=gns1 (known quirk)
+PASS game2.gns1 -S sections -- rust 3 ref 3; only-rust [] only-ref []
+PASS game2.gns1 -s symbols -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.gns1 -i imports -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.gns1 -e entries -- rust 1 ref 1; only-rust [] only-ref []
+PASS game2.gns1 -z strings -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.ftab rabin2 exit -- rust=0 ref=0
+PASS game.ftab -I no-ref-plugin -- reference -I shows no bintype/arch (unregistered plugin)
+PASS game.ftab -I ours parses -- ours format=ftab
+PASS game.ftab -S no-ref-plugin -- reference reports no sections (unregistered plugin)
+PASS game.ftab -s no-ref-plugin -- reference reports no symbols (unregistered plugin)
+PASS game.ftab -i no-ref-plugin -- reference reports no imports (unregistered plugin)
+PASS game.ftab -e no-ref-plugin -- reference reports no entries (unregistered plugin)
+PASS game.ftab -z no-ref-plugin -- reference reports no strings (unregistered plugin)
+PASS game2.ftab rabin2 exit -- rust=0 ref=0
+PASS game2.ftab -I no-ref-plugin -- reference -I shows no bintype/arch (unregistered plugin)
+PASS game2.ftab -I ours parses -- ours format=ftab
+PASS game2.ftab -S no-ref-plugin -- reference reports no sections (unregistered plugin)
+PASS game2.ftab -s no-ref-plugin -- reference reports no symbols (unregistered plugin)
+PASS game2.ftab -i no-ref-plugin -- reference reports no imports (unregistered plugin)
+PASS game2.ftab -e no-ref-plugin -- reference reports no entries (unregistered plugin)
+PASS game2.ftab -z no-ref-plugin -- reference reports no strings (unregistered plugin)
+PASS game.rel rabin2 exit -- rust=0 ref=0
+PASS game.rel -I arch/bits -- rust ppc/32 ref ppc/32
+PASS game.rel -I no-bintype -- reference prints no bintype for rel
+PASS game.rel -S sections -- rust 3 ref 3; only-rust [] only-ref []
+PASS game.rel -s symbols -- rust 3 ref 3; only-rust [] only-ref []
+PASS game.rel -i imports -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.rel -e entries -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.rel -z strings -- rust 0 ref 0; only-rust [] only-ref []
+PASS game.rel -R relocs (ref vs repo-test expectation) -- ref=[(271, 272, 'SET_32', 1, 4096), (275, 276, 'SET_32', 10, 4096), (391, 392, 'SET_16', 6, 305419896), (395, 396, 'SET_16', 4, 305419896)] expected=[(271, 272, 'SET_32', 1, 4096), (275, 276, 'SET_32', 10, 4096), (391, 392, 'SET_16', 6, 305419896), (395, 396, 'SET_16', 4, 305419896)]
+PASS game2.rel rabin2 exit -- rust=0 ref=0
+PASS game2.rel -I arch/bits -- rust ppc/32 ref ppc/32
+PASS game2.rel -I no-bintype -- reference prints no bintype for rel
+PASS game2.rel -S sections -- rust 2 ref 2; only-rust [] only-ref []
+PASS game2.rel -s symbols -- rust 1 ref 1; only-rust [] only-ref []
+PASS game2.rel -i imports -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.rel -e entries -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.rel -z strings -- rust 0 ref 0; only-rust [] only-ref []
+PASS game2.rel -R relocs (ref vs repo-test expectation) -- ref=[(271, 272, 'SET_32', 1, 8192), (271, 272, 'SET_32', 1, 12288)] expected=[(271, 272, 'SET_32', 1, 8192), (271, 272, 'SET_32', 1, 12288)]
+
+64/64 checks passed

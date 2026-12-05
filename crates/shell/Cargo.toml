@@ -1,0 +1,13 @@
+[package]
+name = "r2shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command shell for the radare2 Rust rewrite: parser, dispatch, help, REPL"
+
+[dependencies]
+r2core.workspace = true
+r2crypto.workspace = true
+r2util.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

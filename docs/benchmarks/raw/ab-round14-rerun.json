@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 5 runs, 1 warmup, alternating",
+    "loadavg_start": 0.72,
+    "date": "2026-12-03 23:00 UTC",
+    "loadavg_end": 2.94
+  },
+  "legs": {
+    "capstone_arm32_libgame": {
+      "cs014": {
+        "ms": 3085.8166059200003,
+        "std_ms": 319.3648428385442,
+        "rss_mib": 16.0390625
+      },
+      "cs013": {
+        "ms": 5188.941463720001,
+        "std_ms": 2526.7854828374952,
+        "rss_mib": 15.7921875
+      },
+      "delta_pct_014_vs_013": -40.53090350902225
+    },
+    "hoist_arm32_libgame": {
+      "main": {
+        "ms": 5606.47078636,
+        "std_ms": 828.3614767340016,
+        "rss_mib": 16.06171875
+      },
+      "hoist": {
+        "ms": 3879.95111774,
+        "std_ms": 35.20722714361622,
+        "rss_mib": 16.0515625
+      },
+      "delta_pct_hoist_vs_main": -30.795124676658528
+    }
+  }
+}

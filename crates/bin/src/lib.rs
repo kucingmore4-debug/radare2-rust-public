@@ -1,0 +1,19 @@
+//! Binary format parsing: ELF, PE, Mach-O (including fat), COFF.
+
+pub mod demangle;
+pub mod ebcdic37;
+pub mod error;
+pub mod msvc;
+pub mod parse;
+pub mod pyc;
+pub mod pyc_magic;
+pub mod strings;
+pub mod types;
+
+pub use error::{Error, Result};
+pub use parse::{BinFile, parse, parse_all, parse_light};
+pub use strings::extract_strings;
+pub use types::{
+    Arch, BinFormat, BinInfo, BinString, Entry, EntryKind, Export, Import, Reloc, Section, Symbol,
+    SymbolBind, SymbolKind,
+};

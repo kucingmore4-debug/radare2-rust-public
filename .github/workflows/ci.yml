@@ -1,0 +1,230 @@
+name: CI
+
+# Least privilege: this workflow only checks out the repo and builds
+# it; it never writes to the repository, issues, or packages.
+permissions:
+  contents: read
+
+on:
+  push:
+    # Local branch is `master`; accept `main` too so CI runs
+    # whichever name the first push uses.
+    branches: [main, master]
+  pull_request:
+
+# A second push to the same branch supersedes the first: cancel the
+# older run instead of burning 7 runners on a tree nobody will
+# merge. Grouped per workflow + ref, so a PR and a push to master
+# never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }} ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # GitHub's default job timeout is 360 minutes; a hung cross build
+    # (stuck container, stalled download) would burn that whole
+    # budget. A full release build + tests + clippy on a hosted
+    # runner should finish well inside an hour, so 60 minutes bounds
+    # the damage while leaving ample headroom.
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.allow_failure || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - os: linux-aarch64
+            runner: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            cross: true
+            apt_cross: true
+            gcc_prefix: aarch64-linux-gnu
+            apt_pkg: gcc-aarch64-linux-gnu
+          - os: linux-armv7
+            runner: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
+            cross: true
+            apt_cross: true
+            gcc_prefix: arm-linux-gnueabihf
+            apt_pkg: gcc-arm-linux-gnueabihf
+          - os: linux-riscv64
+            runner: ubuntu-24.04
+            target: riscv64gc-unknown-linux-gnu
+            cross: true
+            apt_cross: true
+            gcc_prefix: riscv64-linux-gnu
+            apt_pkg: gcc-riscv64-linux-gnu
+          - os: android-aarch64
+            runner: ubuntu-24.04
+            target: aarch64-linux-android
+            cross: true
+            ndk: true
+          - os: android-armv7
+            runner: ubuntu-24.04
+            target: armv7-linux-androideabi
+            cross: true
+          - os: android-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-linux-android
+            cross: true
+            ndk: true
+          # macOS, Windows, FreeBSD and OpenBSD skipped per user request
+          # (2026-12-04): CI only runs Linux + Android targets to save
+          # free-tier minutes.
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+      # Cache after the toolchain install: the cache key hashes the
+      # installed rustc, so restoring before this step would key on
+      # the wrong (or absent) compiler. Swatinem/rust-cache@v2 is
+      # current at v2.9.3 (2026-10-20); the key includes job name,
+      # runner OS/arch, rustc, and Cargo.lock, so each of the 7
+      # matrix jobs gets its own cache and cross jobs (which mount
+      # the workspace target dir into their containers) share
+      # nothing across targets.
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Install cross
+        if: ${{ matrix.cross && !matrix.ndk && !matrix.apt_cross }}
+        uses: taiki-e/install-action@cross
+      - name: Install apt cross gcc
+        # linux-aarch64 / linux-armv7 / linux-riscv64: plain cargo +
+        # the runner's apt cross gcc instead of `cross` (see the
+        # Build step).
+        if: ${{ matrix.apt_cross }}
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ${{ matrix.apt_pkg }}
+      - name: Build
+        # --locked: fail if Cargo.lock is stale relative to the
+        # manifests, so a lockfile drift can never slip into CI.
+        # Android 64-bit jobs (`matrix.ndk`) build with plain cargo
+        # against the runner's preinstalled modern NDK instead of
+        # `cross`: the cross 0.2.5 images use NDK r21d GCC 4.9
+        # toolchains, which ship no libunwind, while rustc links
+        # `-lunwind` for aarch64/x86_64 Android — and run 47262606956
+        # proved that pointing the linker at the NDK's clang driver
+        # does NOT fix it, because that clang delegates to the same
+        # GNU ld, which still cannot find `-lunwind`. The modern
+        # NDK's clang links its own libunwind from the sysroot.
+        # armv7 stays on `cross` (ARM EHABI unwinding lives in
+        # libgcc, so it already links).
+        run: |
+          if [ "${{ matrix.ndk }}" = "true" ]; then
+            NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+            if [ -z "$NDK_HOME" ]; then echo "no Android NDK on runner (ANDROID_NDK_LATEST_HOME/ANDROID_NDK_HOME unset)"; exit 1; fi
+            NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            for t in aarch64-linux-android21-clang x86_64-linux-android21-clang aarch64-linux-android21-clang++ x86_64-linux-android21-clang++ llvm-ar llvm-ranlib; do
+              [ -x "$NDK_BIN/$t" ] || { echo "missing NDK tool: $NDK_BIN/$t (NDK_HOME=$NDK_HOME)"; exit 1; }
+            done
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android21-clang"
+            export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android21-clang"
+            export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang"
+            export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang++"
+            export CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android21-clang"
+            export CXX_x86_64_linux_android="$NDK_BIN/x86_64-linux-android21-clang++"
+            export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+            export AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
+            export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+            export RANLIB_x86_64_linux_android="$NDK_BIN/llvm-ranlib"
+            cargo build --locked --release --workspace --target ${{ matrix.target }}
+          elif [ "${{ matrix.apt_cross }}" = "true" ]; then
+            # `cross` 0.2.5 images are Ubuntu 16.04-based (glibc 2.23),
+            # so build scripts compiled with rustc 1.100.1 cannot run
+            # inside them: std references getrandom (GLIBC_2.25+).
+            # Run 47303136278 proved it on both Linux ARM jobs
+            # (curve25519-dalek 5.1.0 build script, exit 127); the
+            # previous 7/7 run only passed on a warm cache that skipped
+            # re-running the build script. Plain cargo + the runner's
+            # apt cross gcc (Ubuntu 24.04, gcc 13) runs build scripts
+            # on the host instead. Same pattern as the Android 64-bit
+            # jobs, which left `cross` for the same class of reason
+            # (old container toolchains). linux-riscv64 moved to the
+            # same pattern in round 21: it never failed, but it
+            # carried the identical latent cold-cache risk (its build
+            # scripts were never re-run on a cold cache either), so
+            # it was migrated pre-emptively rather than waiting for
+            # an exit-127 failure.
+            T="${{ matrix.target }}"
+            L=$(echo "$T" | tr 'a-z-' 'A-Z_')
+            S=$(echo "$T" | tr '-' '_')
+            P="${{ matrix.gcc_prefix }}"
+            export "CC_$S=$P-gcc" "CXX_$S=$P-g++" "AR_$S=$P-ar" "RANLIB_$S=$P-ranlib"
+            export "CARGO_TARGET_${L}_LINKER=$P-gcc"
+            cargo build --locked --release --workspace --target "$T"
+          elif [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --locked --release --workspace --target ${{ matrix.target }}
+          else
+            cargo build --locked --release --workspace --target ${{ matrix.target }}
+          fi
+        shell: bash
+      # Android aarch64 binaries as a downloadable artifact, so the
+      # user can test the build (incl. `pdg`) on a real device
+      # without an NDK locally. Only the aarch64 job uploads; the
+      # other Android jobs skip this.
+      - name: Upload Android aarch64 binaries
+        if: matrix.os == 'android-aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-android-aarch64
+          path: |
+            target/aarch64-linux-android/release/r2
+            target/aarch64-linux-android/release/rabin2
+            target/aarch64-linux-android/release/rasm2
+            target/aarch64-linux-android/release/radiff2
+            target/aarch64-linux-android/release/rahash2
+            target/aarch64-linux-android/release/rafind2
+            target/aarch64-linux-android/release/ragg2
+            target/aarch64-linux-android/release/rax2
+            target/aarch64-linux-android/release/r2agent
+          if-no-files-found: error
+      - name: Test
+        if: ${{ !matrix.cross }}
+        run: cargo test --locked --workspace --lib --target ${{ matrix.target }}
+      - name: Clippy
+        if: ${{ !matrix.cross }}
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Format
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo fmt --check
+      # Advisory scan, host-Linux job only: `cargo audit` reads
+      # Cargo.lock, so it is platform-independent and running it on
+      # all 7 jobs would just fetch the advisory DB 7 times.
+      # Verified locally with cargo-audit 0.23.0 (installed via
+      # taiki-e/install-action@cargo-audit, the same action family
+      # already used for `cross`): exit 0, 0 vulnerabilities across
+      # 154 locked crates, 2 allowed warnings (block-cipher 0.8.0
+      # unmaintained RUSTSEC-2020-0057, pin-project-lite 0.2.18
+      # yanked). Plain `cargo audit`, not `--deny warnings`, so
+      # those warnings do not fail the build.
+      - name: Install cargo-audit
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: taiki-e/install-action@cargo-audit
+      - name: Audit dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo audit
+      # License/ban/source scan, host-Linux job only: `cargo deny`
+      # reads Cargo.lock, so it is platform-independent and running
+      # it on all 7 jobs would just repeat the same check 7 times.
+      # Verified locally with cargo-deny 0.22.3: exit 0
+      # (advisories, bans, licenses, sources all ok). The deny
+      # config is deny.toml; the workspace license is LGPL-3.0-only
+      # and Unicode-3.0 is allowlisted for unicode-ident's
+      # "(MIT OR Apache-2.0) AND Unicode-3.0" expression.
+      - name: Install cargo-deny
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: taiki-e/install-action@cargo-deny
+      - name: Check licenses and bans
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo deny check

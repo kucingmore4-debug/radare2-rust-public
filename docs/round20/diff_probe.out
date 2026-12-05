@@ -1,0 +1,6 @@
+known divergence: game.le bintype (ref: none, ours: le)
+known divergence: game2.le bintype (ref: none, ours: le)
+known divergence: game3.le bintype (ref: none, ours: le)
+known divergence: game.pef bintype (ref: cfm, ours: pef)
+
+61 pass, 0 fail

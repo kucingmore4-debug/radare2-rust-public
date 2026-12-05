@@ -1,0 +1,301 @@
+use r2util::Endian;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Arch {
+    X86,
+    X86_64,
+    Arm,
+    ArmThumb,
+    Aarch64,
+    Riscv32,
+    Riscv64,
+    Mips,
+    Mips64,
+    Sparc,
+    Sparc64,
+    PowerPc,
+    PowerPc64,
+    S390,
+    XCore,
+    M680x,
+    Tms320,
+    Evm,
+    Wasm,
+    Avr,
+    M6502,
+    M6502Cs,
+    M68000,
+    Xtensa,
+    Bpf,
+    Chip8,
+    Bf,
+    I8080,
+    Gb,
+    Z80,
+    Sh,
+    TriCore,
+    Java,
+}
+
+impl Arch {
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86 => "x86",
+            Arch::X86_64 => "x86_64",
+            Arch::Arm => "arm",
+            Arch::ArmThumb => "arm_thumb",
+            Arch::Aarch64 => "aarch64",
+            Arch::Riscv32 => "riscv32",
+            Arch::Riscv64 => "riscv64",
+            Arch::Mips => "mips",
+            Arch::Mips64 => "mips64",
+            Arch::Sparc => "sparc",
+            Arch::Sparc64 => "sparc64",
+            Arch::PowerPc => "ppc",
+            Arch::PowerPc64 => "ppc64",
+            Arch::S390 => "s390",
+            Arch::XCore => "xcore",
+            Arch::M680x => "m680x",
+            Arch::Tms320 => "tms320",
+            Arch::Evm => "evm",
+            Arch::Wasm => "wasm",
+            Arch::Avr => "avr",
+            Arch::M6502 => "6502",
+            Arch::M6502Cs => "6502_cs",
+            Arch::M68000 => "m68k",
+            Arch::Xtensa => "xtensa",
+            Arch::Bpf => "bpf",
+            Arch::Chip8 => "chip8",
+            Arch::Bf => "bf",
+            Arch::I8080 => "i8080",
+            Arch::Gb => "gb",
+            Arch::Z80 => "z80",
+            Arch::Sh => "sh",
+            Arch::TriCore => "tricore",
+            Arch::Java => "java",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Arch> {
+        let n = name.trim().to_ascii_lowercase();
+        let n = n.replace('-', "_");
+        Some(match n.as_str() {
+            "x86" | "i386" | "i686" | "x86_32" => Arch::X86,
+            "x86_64" | "amd64" | "x64" => Arch::X86_64,
+            "arm" | "arm32" | "armv7" => Arch::Arm,
+            "arm_thumb" | "thumb" | "armthumb" => Arch::ArmThumb,
+            "aarch64" | "arm64" | "armv8" => Arch::Aarch64,
+            "riscv32" | "rv32" | "riscv" => Arch::Riscv32,
+            "riscv64" | "rv64" => Arch::Riscv64,
+            "mips" | "mips32" | "mipsel" => Arch::Mips,
+            "mips64" | "mips64el" => Arch::Mips64,
+            "sparc" | "sparc32" => Arch::Sparc,
+            "sparc_cs" => Arch::Sparc,
+            "sparc64" => Arch::Sparc64,
+            "ppc" | "powerpc" | "powerpc32" => Arch::PowerPc,
+            // The reference ppc_cs/sparc_cs plugins register under the
+            // plain names ("ppc"/"sparc"); the `_cs` spellings are
+            // aliases for the same capstone-backed archs.
+            "ppc_cs" => Arch::PowerPc,
+            "ppc64" | "powerpc64" | "ppc64le" => Arch::PowerPc64,
+            "s390" => Arch::S390,
+            "xcore" | "xcore_cs" => Arch::XCore,
+            "m680x" | "m680x_cs" => Arch::M680x,
+            "tms320" | "tms320c64x" => Arch::Tms320,
+            "evm" => Arch::Evm,
+            "wasm" | "wasm32" | "webassembly" => Arch::Wasm,
+            "avr" => Arch::Avr,
+            "6502" | "m6502" => Arch::M6502,
+            "6502_cs" | "6502.cs" => Arch::M6502Cs,
+            "m68k" | "m68k_cs" | "m68000" | "68k" => Arch::M68000,
+            "xtensa" => Arch::Xtensa,
+            "bpf" | "bpf_cs" | "ebpf" => Arch::Bpf,
+            "chip8" => Arch::Chip8,
+            "bf" | "brainfuck" => Arch::Bf,
+            "i8080" | "8080" => Arch::I8080,
+            "gb" | "gameboy" => Arch::Gb,
+            "z80" => Arch::Z80,
+            "sh" | "sh_cs" | "sh4" | "sh4a" => Arch::Sh,
+            "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
+            "java" => Arch::Java,
+            _ => return None,
+        })
+    }
+
+    pub fn bits(self) -> u8 {
+        match self {
+            Arch::I8080 | Arch::Gb | Arch::Z80 => 16,
+            Arch::X86
+            | Arch::Arm
+            | Arch::ArmThumb
+            | Arch::Riscv32
+            | Arch::Mips
+            | Arch::Sparc
+            | Arch::PowerPc
+            | Arch::XCore
+            | Arch::M680x
+            | Arch::Tms320
+            | Arch::Evm
+            | Arch::Wasm
+            | Arch::Avr
+            | Arch::M6502
+            | Arch::M6502Cs
+            | Arch::M68000
+            | Arch::Xtensa
+            | Arch::Bpf
+            | Arch::Chip8
+            | Arch::Bf
+            | Arch::Sh
+            | Arch::TriCore
+            | Arch::Java => 32,
+            Arch::X86_64
+            | Arch::Aarch64
+            | Arch::Riscv64
+            | Arch::Mips64
+            | Arch::Sparc64
+            | Arch::S390
+            | Arch::PowerPc64 => 64,
+        }
+    }
+
+    pub fn is_64bit(self) -> bool {
+        self.bits() == 64
+    }
+
+    pub fn endian(self) -> Endian {
+        match self {
+            Arch::Mips
+            | Arch::Mips64
+            | Arch::Sparc
+            | Arch::Sparc64
+            | Arch::PowerPc
+            | Arch::PowerPc64
+            | Arch::S390
+            | Arch::XCore
+            | Arch::M680x
+            | Arch::Tms320
+            | Arch::M68000 => Endian::Big,
+            _ => Endian::Little,
+        }
+    }
+
+    pub fn is_big_endian(self) -> bool {
+        self.endian() == Endian::Big
+    }
+
+    pub fn address_size(self) -> usize {
+        (self.bits() / 8) as usize
+    }
+
+    /// Architectures the bundled disassembler backend can handle.
+    pub fn capstone_supported(self) -> bool {
+        !matches!(
+            self,
+            Arch::Avr
+                | Arch::M6502
+                | Arch::Chip8
+                | Arch::Bf
+                | Arch::I8080
+                | Arch::Gb
+                | Arch::Z80
+                | Arch::Java
+                | Arch::Wasm
+        )
+    }
+
+    /// Architectures with a hand-written fallback decoder in this crate.
+    pub fn fallback_supported(self) -> bool {
+        matches!(
+            self,
+            Arch::X86_64
+                | Arch::Aarch64
+                | Arch::M6502
+                | Arch::Chip8
+                | Arch::Bf
+                | Arch::Bpf
+                | Arch::I8080
+                | Arch::Gb
+                | Arch::Z80
+                | Arch::Java
+                | Arch::Wasm
+        )
+    }
+
+    pub fn all() -> &'static [Arch] {
+        &[
+            Arch::X86,
+            Arch::X86_64,
+            Arch::Arm,
+            Arch::ArmThumb,
+            Arch::Aarch64,
+            Arch::Riscv32,
+            Arch::Riscv64,
+            Arch::Mips,
+            Arch::Mips64,
+            Arch::Sparc,
+            Arch::Sparc64,
+            Arch::PowerPc,
+            Arch::PowerPc64,
+            Arch::S390,
+            Arch::XCore,
+            Arch::M680x,
+            Arch::Tms320,
+            Arch::Evm,
+            Arch::Wasm,
+            Arch::Avr,
+            Arch::M6502,
+            Arch::M6502Cs,
+            Arch::M68000,
+            Arch::Xtensa,
+            Arch::Bpf,
+            Arch::Chip8,
+            Arch::Bf,
+            Arch::I8080,
+            Arch::Gb,
+            Arch::Z80,
+            Arch::Java,
+        ]
+    }
+}
+
+impl std::fmt::Display for Arch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Arch {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Arch, Self::Err> {
+        Arch::from_name(s).ok_or_else(|| crate::Error::UnsupportedArch(s.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_roundtrip() {
+        for arch in Arch::all() {
+            assert_eq!(Arch::from_name(arch.name()), Some(*arch), "{}", arch.name());
+        }
+        assert_eq!(Arch::from_name("amd64"), Some(Arch::X86_64));
+        assert_eq!(Arch::from_name("ARM64"), Some(Arch::Aarch64));
+        assert_eq!(Arch::from_name("rv64"), Some(Arch::Riscv64));
+        assert_eq!(Arch::from_name("nonsense"), None);
+    }
+
+    #[test]
+    fn sizes_and_endian() {
+        assert_eq!(Arch::X86_64.bits(), 64);
+        assert_eq!(Arch::X86.bits(), 32);
+        assert_eq!(Arch::Aarch64.address_size(), 8);
+        assert!(Arch::Sparc.is_big_endian());
+        assert!(!Arch::X86_64.is_big_endian());
+        assert!(!Arch::Avr.capstone_supported());
+        assert!(Arch::X86_64.fallback_supported());
+    }
+}

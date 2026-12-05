@@ -1,0 +1,98 @@
+{
+  "meta": {
+    "method": "hyperfine 2.0.0, 3 runs, 1 warmup, alternating per fixture",
+    "round9_commit": "fbcd25384638c12b650380fef9520a7660c25718",
+    "round9_binary": "/home/hatch/workspace/radare2-rust/target/worktree-round9/target/release/r2",
+    "round10_commit": "1f5ac03488f01b7b01fcc109196b306a30c59b30",
+    "round10_binary": "/home/hatch/workspace/radare2-rust/target/worktree-round10/target/release/r2",
+    "loadavg_start": 0.35,
+    "date": "2026-12-03 19:26 UTC",
+    "loadavg_end": 0.42
+  },
+  "fixtures": {
+    "arm64-v8a/libgame.so": {
+      "round9": {
+        "ms": 1454.8307272199997,
+        "std_ms": 72.45539980956625,
+        "rss_mib": 97.72916666666667
+      },
+      "round10": {
+        "ms": 1440.2283107200003,
+        "std_ms": 144.6643143062282,
+        "rss_mib": 97.75520833333333
+      },
+      "delta_ms": -14.602416499999435,
+      "delta_pct": -1.0037192799675625
+    },
+    "armeabi-v7a/libgame.so": {
+      "round9": {
+        "ms": 1755.8947234333336,
+        "std_ms": 133.89364850729694,
+        "rss_mib": 15.3125
+      },
+      "round10": {
+        "ms": 3542.1277577666665,
+        "std_ms": 190.49429913424726,
+        "rss_mib": 15.7265625
+      },
+      "delta_ms": 1786.2330343333329,
+      "delta_pct": 101.72779782837311
+    },
+    "arm64-v8a/libcocos2dcpp.so": {
+      "round9": {
+        "ms": 8467.585807813333,
+        "std_ms": 117.83607274401467,
+        "rss_mib": 217.44791666666666
+      },
+      "round10": {
+        "ms": 7806.354616313332,
+        "std_ms": 75.69657887176687,
+        "rss_mib": 217.56770833333334
+      },
+      "delta_ms": -661.2311915000009,
+      "delta_pct": -7.808969480886278
+    },
+    "armeabi-v7a/libcocos2dcpp.so": {
+      "round9": {
+        "ms": 10732.264143340002,
+        "std_ms": 214.96210871580305,
+        "rss_mib": 98.09375
+      },
+      "round10": {
+        "ms": 14358.538042893335,
+        "std_ms": 371.13543573787246,
+        "rss_mib": 100.0546875
+      },
+      "delta_ms": 3626.2738995533327,
+      "delta_pct": 33.7885263642495
+    },
+    "arm64-v8a/libUE4.so": {
+      "round9": {
+        "ms": 18304.98131293333,
+        "std_ms": 386.31556003778184,
+        "rss_mib": 403.86328125
+      },
+      "round10": {
+        "ms": 17406.068983959998,
+        "std_ms": 377.69622921642485,
+        "rss_mib": 407.5833333333333
+      },
+      "delta_ms": -898.9123289733325,
+      "delta_pct": -4.910752508325199
+    },
+    "armeabi-v7a/libUE4.so": {
+      "round9": {
+        "ms": 21102.877645599998,
+        "std_ms": 992.253759827699,
+        "rss_mib": 88.3046875
+      },
+      "round10": {
+        "ms": 36853.29269178001,
+        "std_ms": 805.2627877205742,
+        "rss_mib": 90.97526041666667
+      },
+      "delta_ms": 15750.415046180009,
+      "delta_pct": 74.6363378051619
+    }
+  }
+}

@@ -1,0 +1,286 @@
+{
+  "rasm2_nop_262144_arm64": {
+    "ours": {
+      "ms": 2800.8,
+      "rss_mib": 23.5,
+      "lines": 262144,
+      "insn_per_s": 93596
+    },
+    "ref": {
+      "ms": 4336.7,
+      "rss_mib": 26.8,
+      "lines": 262144,
+      "insn_per_s": 60448
+    }
+  },
+  "rasm2_nop_262144_arm32": {
+    "ours": {
+      "ms": 1058.2,
+      "rss_mib": 23.1,
+      "lines": 262144,
+      "insn_per_s": 247726
+    },
+    "ref": {
+      "ms": 1893.9,
+      "rss_mib": 26.4,
+      "lines": 262144,
+      "insn_per_s": 138415
+    }
+  },
+  "rafind_libcocos2dcpp_arm64-v8a": {
+    "ours": {
+      "ms": 694.1,
+      "rss_mib": 59.7
+    },
+    "ref": {
+      "ms": 1183.6,
+      "rss_mib": 16.4
+    }
+  },
+  "rafind_libcocos2dcpp_armeabi-v7a": {
+    "ours": {
+      "ms": 739.8,
+      "rss_mib": 53.6
+    },
+    "ref": {
+      "ms": 810.7,
+      "rss_mib": 16.4
+    }
+  },
+  "rafind_libUE4_arm64-v8a": {
+    "ours": {
+      "ms": 290.2,
+      "rss_mib": 17.0
+    },
+    "ref": {
+      "ms": 1952.0,
+      "rss_mib": 16.5
+    }
+  },
+  "rabin2_I_libcocos2dcpp_arm64-v8a": {
+    "ours": {
+      "ms": 605.1,
+      "rss_mib": 59.7
+    },
+    "ref": {
+      "ms": 7829.6,
+      "rss_mib": 265.8
+    }
+  },
+  "rabin2_I_libUE4_arm64-v8a": {
+    "ours": {
+      "ms": 70.0,
+      "rss_mib": 14.9
+    },
+    "ref": {
+      "ms": 2711.1,
+      "rss_mib": 64.5
+    }
+  },
+  "analysis_aaa_libgame_arm64-v8a": {
+    "ours": {
+      "ms": 3041.1,
+      "rss_mib": 97.4
+    }
+  },
+  "analysis_aaa_libcocos2dcpp_arm64-v8a": {
+    "ours": {
+      "ms": 36612.1,
+      "rss_mib": 217.6
+    }
+  },
+  "analysis_aaa_libcocos2dcpp_armeabi-v7a": {
+    "ours": {
+      "ms": 23809.6,
+      "rss_mib": 211.2
+    }
+  },
+  "analysis_aaa_libUE4_arm64-v8a": {
+    "ours": {
+      "ms": 125097.1,
+      "rss_mib": 432.1
+    }
+  },
+  "analysis_aaa_libUE4_armeabi-v7a": {
+    "ours": {
+      "ms": 45452.7,
+      "rss_mib": 399.4
+    }
+  },
+  "baseline_pre_fix": {
+    "rasm2_nop_262144_arm64": {
+      "ours": {
+        "ms": 3170.7,
+        "rss_mib": 47.7,
+        "insn_per_s": 82660
+      },
+      "ref": {
+        "ms": 1909.6,
+        "rss_mib": 26.7,
+        "insn_per_s": 137274
+      }
+    },
+    "rasm2_nop_262144_arm32": {
+      "ours": {
+        "ms": 608.7,
+        "rss_mib": 47.3,
+        "insn_per_s": 430548
+      },
+      "ref": {
+        "ms": 755.3,
+        "rss_mib": 26.4,
+        "insn_per_s": 347000
+      }
+    },
+    "rafind_libcocos2dcpp_arm64-v8a": {
+      "ours": {
+        "ms": 605.8,
+        "rss_mib": 156.2
+      },
+      "ref": {
+        "ms": 426.0,
+        "rss_mib": 16.5
+      }
+    },
+    "rafind_libcocos2dcpp_armeabi-v7a": {
+      "ours": {
+        "ms": 532.9,
+        "rss_mib": 143.1
+      },
+      "ref": {
+        "ms": 385.1,
+        "rss_mib": 16.4
+      }
+    },
+    "rafind_libUE4_arm64-v8a": {
+      "ours": {
+        "ms": 370.6,
+        "rss_mib": 135.7
+      },
+      "ref": {
+        "ms": 822.2,
+        "rss_mib": 16.5
+      }
+    },
+    "rabin2_I_libUE4_arm64-v8a": {
+      "ours": {
+        "ms": 418.8,
+        "rss_mib": 135.7
+      },
+      "ref": {
+        "ms": 3061.9,
+        "rss_mib": 64.3
+      }
+    },
+    "analysis_aaa_libgame_arm64-v8a": {
+      "ours": {
+        "ms": 2999.2,
+        "rss_mib": 345.5
+      }
+    },
+    "analysis_aaa_libcocos2dcpp_arm64-v8a": {
+      "ours": {
+        "ms": 26439.5,
+        "rss_mib": 1192.5
+      }
+    },
+    "analysis_aaa_libcocos2dcpp_armeabi-v7a": {
+      "ours": {
+        "ms": 9361.0,
+        "rss_mib": 1271.4
+      }
+    },
+    "analysis_aaa_libUE4_arm64-v8a": {
+      "ours": {
+        "ms": 42989.2,
+        "rss_mib": 4481.3
+      }
+    },
+    "analysis_aaa_libUE4_armeabi-v7a": {
+      "ours": {
+        "ms": 21079.0,
+        "rss_mib": 4193.5
+      }
+    }
+  },
+  "intermediate_less_loaded": {
+    "rasm2_nop_262144_arm64": {
+      "ours": {
+        "ms": 868.7,
+        "rss_mib": 115.6,
+        "insn_per_s": 301766
+      },
+      "ref": {
+        "ms": 1479.8,
+        "rss_mib": 26.9,
+        "insn_per_s": 177148
+      }
+    },
+    "rasm2_nop_262144_arm32": {
+      "ours": {
+        "ms": 313.4,
+        "rss_mib": 115.0,
+        "insn_per_s": 836452
+      },
+      "ref": {
+        "ms": 591.9,
+        "rss_mib": 26.4,
+        "insn_per_s": 442886
+      }
+    },
+    "rafind_libcocos2dcpp_arm64-v8a": {
+      "ours": {
+        "ms": 334.1,
+        "rss_mib": 130.5
+      },
+      "ref": {
+        "ms": 338.0,
+        "rss_mib": 16.5
+      }
+    },
+    "rafind_libcocos2dcpp_armeabi-v7a": {
+      "ours": {
+        "ms": 355.8,
+        "rss_mib": 121.4
+      },
+      "ref": {
+        "ms": 360.2,
+        "rss_mib": 16.4
+      }
+    },
+    "rafind_libUE4_arm64-v8a": {
+      "ours": {
+        "ms": 199.1,
+        "rss_mib": 75.6
+      },
+      "ref": {
+        "ms": 924.6,
+        "rss_mib": 16.3
+      }
+    },
+    "analysis_aaa_libgame_arm64-v8a": {
+      "ours": {
+        "ms": 1730.4,
+        "rss_mib": 110.8
+      }
+    },
+    "analysis_aaa_libcocos2dcpp_arm64-v8a": {
+      "ours": {
+        "ms": 11785.0,
+        "rss_mib": 226.6
+      }
+    },
+    "analysis_aaa_libcocos2dcpp_armeabi-v7a": {
+      "ours": {
+        "ms": 7361.8,
+        "rss_mib": 224.8
+      }
+    },
+    "analysis_aaa_libUE4_armeabi-v7a": {
+      "ours": {
+        "ms": 19442.5,
+        "rss_mib": 401.5
+      }
+    }
+  }
+}

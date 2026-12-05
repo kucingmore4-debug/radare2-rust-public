@@ -1,0 +1,8 @@
+[package]
+name = "r2ghidra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Decompiler interface: lift disassembly to an IR and emit C-like pseudocode"
+
+[dependencies]
