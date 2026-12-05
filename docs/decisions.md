@@ -1480,3 +1480,18 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   is API-only there; xalz extraction is wired into parse_all.
   goblin's CLR-directory rejection is worked around by retrying
   PE parse with the CLR directory zeroed (pemixed native view).
+
+## Round 56 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 55, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 56 instead lands xtr_dyldcache +
+  write_pe + write_pe64 (326 -> 329/558). xtr_dyldcache keeps
+  the reference extraction quirks (LC_SEGMENT-only payload copy,
+  first-command patch offsets) and XtrData gained the reference
+  `size` field. write_pe/pe64 scn_perms+checksum live in
+  `crates/bin/src/write.rs` and are wired to `rabin2 -O`.

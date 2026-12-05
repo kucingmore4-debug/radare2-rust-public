@@ -72,11 +72,93 @@ struct Args {
     /// Force the bin plugin by name (e.g. prg, which has no magic).
     #[arg(short = 'F', long = "force")]
     force: Option<String>,
+
+    /// Write operation: p/<section>/<perms>, c, c/fix, help.
+    #[arg(short = 'O', long = "operation")]
+    operation: Option<String>,
+
+    /// Output file for write operations (default: in place).
+    #[arg(short = 'o', long = "output")]
+    output: Option<String>,
+}
+
+fn run_operation(args: &Args, op: &str) -> Result<i32> {
+    if op == "help" {
+        println!("Usage: iO [expression]:");
+        println!(" p/.data/rwx       change section permissions");
+        println!(
+            " c                 verify checksums and code signature hashes (dex, elf, pe, mach-o, snes, smd, sms)"
+        );
+        println!(" c/fix             rewrite the checksums that do not match");
+        return Ok(0);
+    }
+    let mut data = std::fs::read(&args.file)?;
+    let parts: Vec<&str> = op.split('/').collect();
+    let rc = match parts.as_slice() {
+        ["p", name, perms_str] => {
+            let mut perms = 0;
+            for c in perms_str.chars() {
+                perms |= match c {
+                    'r' => r2bin::write::PERM_R,
+                    'w' => r2bin::write::PERM_W,
+                    'x' => r2bin::write::PERM_X,
+                    's' => r2bin::write::PERM_SHAR,
+                    _ => 0,
+                };
+            }
+            let patched = r2bin::write::write_pe_scn_perms(&mut data, name, perms)
+                .or_else(|| r2bin::write::write_pe64_scn_perms(&mut data, name, perms));
+            match patched {
+                Some((newperms, patchoff)) => {
+                    println!("wx {newperms:08x} @ 0x{patchoff:x}");
+                    std::fs::write(args.output.as_deref().unwrap_or(&args.file), &data)?;
+                    0
+                }
+                None => {
+                    eprintln!(
+                        "ERROR: Cannot patch section '{name}' permissions (unsupported or not found)"
+                    );
+                    eprintln!("ERROR: Cannot perform operation");
+                    1
+                }
+            }
+        }
+        ["c"] | ["c", "fix"] => {
+            let fix = parts.len() == 2;
+            let result = r2bin::write::write_pe_checksum(&mut data, fix)
+                .or_else(|| r2bin::write::write_pe64_checksum(&mut data, fix));
+            match result {
+                Some((mismatches, report)) => {
+                    print!("{report}");
+                    if fix {
+                        std::fs::write(args.output.as_deref().unwrap_or(&args.file), &data)?;
+                        0
+                    } else if mismatches > 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                None => {
+                    eprintln!("ERROR: Cannot perform operation");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("ERROR: Unknown operation. use -O help");
+            1
+        }
+    };
+    Ok(rc)
 }
 
 fn main() -> Result<()> {
     r2cli::reset_sigpipe();
     let args = Args::parse();
+    if let Some(op) = &args.operation {
+        std::process::exit(run_operation(&args, op)?);
+    }
     let mut core = open_core(Some(&args.file), false)?;
     if let Some(name) = &args.force
         && !core.reload_bin_forced(name)

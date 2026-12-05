@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-326 / 558 done.
+329 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 81 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 84 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -248,13 +248,13 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] write_elf64
 - [ ] write_mach0
 - [ ] write_mach064
-- [ ] write_pe
-- [ ] write_pe64
+- [x] write_pe (round 56; scn_perms + checksum in crates/bin/src/write.rs, wired to `rabin2 -O p/...`/`-O c[/fix]`; diff_probe.py 22/22 with write_pe64/xtr_dyldcache)
+- [x] write_pe64 (round 56; PE32+ magic-gated twin of write_pe, same scn_perms/checksum; diff_probe.py 22/22)
 - [x] xbe (round 53; retail/debug/Chihiro XOR entry + kernel thunk symbols, sections; diff_probe.py 55/55; libs have no BinFile field)
 - [x] xcoff64 (round 18; AIX XCOFF64: big-endian headers, section VA placement, aux-symbol skip; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] xnu_kernelcache (round 23; arm64 Mach-O detection MH_FILESET / MH_PIE+prelink, kernel address undecoration, numbered sections, pa2va-gated entry; diff_probe_kc.py 22/22 vs reference rabin2; kexts not ported)
 - [ ] xtac
-- [ ] xtr_dyldcache
+- [x] xtr_dyldcache (round 56; check always fails, extract/extractall with LC_SEGMENT-only payload copy and first-command patch quirks, Mach-O arch/bits/subtype/filetype metadata; diff_probe.py 22/22)
 - [x] xtr_ftab (round 55; check always fails, GNS1-first extract/extractall with arch/bits metadata in crates/bin/src/xtr.rs; diff_probe.py 17/17 with xtr_xalz/xtr_pemixed)
 - [x] xtr_pemixed (round 55; check always fails, DOS/native-CLR-zeroed/.NET split, IL-only rejected; goblin CLR retry in parse; diff_probe.py 17/17)
 - [x] xtr_xalz (round 55; XALZ check, LZ4 payload extraction wired into parse_all, mono/assembly metadata; diff_probe.py 17/17)
