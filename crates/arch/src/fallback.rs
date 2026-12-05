@@ -17,6 +17,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Z80 => decode_z80(bytes, base),
         Arch::Bpf => decode_bpf(bytes, base),
         Arch::Java => decode_java(bytes, base),
+        Arch::Uxn => decode_uxn(bytes, base),
+        Arch::Ws => decode_ws(bytes, base),
+        Arch::Malbolge => decode_malbolge(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -4446,6 +4449,288 @@ fn java_plain_ty(op: u8) -> InsnType {
     }
 }
 
+// ---------------------------------------------------------------- Uxn / Ws / Malbolge
+//
+// Round 30 parity. Uxn: port of libr/arch/p/uxn/uxndisass.inc.c,
+// including its operand-length quirks (0x80 `lit` and 0xa0..=0xbf
+// take a 16-bit operand, 0x2c..=0x2e likewise, 0x60 `jsi` and the
+// rest of >=0x80 take one byte, `jci`/`jmi` take none; truncated
+// operands read as zero, as the reference's padded buffer does).
+// Ws: port of libr/arch/p/ws/wsdis.c, including `push` printing
+// the instruction size instead of the value. Malbolge: port of
+// libr/arch/p/malbolge/plugin.c (not registered in the installed
+// reference build, like bin_ftab in round 19; verified against
+// the source).
+
+const UXN_MNEMONICS: [&str; 256] = [
+    "brk", "inc", "pop", "nip", "swp", "rot", "dup", "ovr", "equ", "neq", "gth", "lth", "jmp",
+    "jcn", "jsr", "sth", "ldz", "stz", "ldr", "str", "lda", "sta", "dei", "deo", "add", "sub",
+    "mul", "div", "and", "ora", "eor", "sft", "jci", "inc2", "pop2", "nip2", "swp2", "rot2",
+    "dup2", "ovr2", "equ2", "neq2", "gth2", "lth2", "jmp2", "jcn2", "jsr2", "sth2", "ldz2", "stz2",
+    "ldr2", "str2", "lda2", "sta2", "dei2", "deo2", "add2", "sub2", "mul2", "div2", "and2", "ora2",
+    "eor2", "sft2", "jmi", "incr", "popr", "nipr", "swpr", "rotr", "dupr", "ovrr", "equr", "neqr",
+    "gthr", "lthr", "jmpr", "jcnr", "jsrr", "sthr", "ldzr", "stzr", "ldrr", "strr", "ldar", "star",
+    "deir", "deor", "addr", "subr", "mulr", "divr", "andr", "orar", "eorr", "sftr", "jsi", "inc2r",
+    "pop2r", "nip2r", "swp2r", "rot2r", "dup2r", "ovr2r", "equ2r", "neq2r", "gth2r", "lth2r",
+    "jmp2r", "jcn2r", "jsr2r", "sth2r", "ldz2r", "stz2r", "ldr2r", "str2r", "lda2r", "sta2r",
+    "dei2r", "deo2r", "add2r", "sub2r", "mul2r", "div2r", "and2r", "ora2r", "eor2r", "sft2r",
+    "lit", "inck", "popk", "nipk", "swpk", "rotk", "dupk", "ovrk", "equk", "neqk", "gthk", "lthk",
+    "jmpk", "jcnk", "jsrk", "sthk", "ldzk", "stzk", "ldrk", "strk", "ldak", "stak", "deik", "deok",
+    "addk", "subk", "mulk", "divk", "andk", "orak", "eork", "sftk", "lit2", "inc2k", "pop2k",
+    "nip2k", "swp2k", "rot2k", "dup2k", "ovr2k", "equ2k", "neq2k", "gth2k", "lth2k", "jmp2k",
+    "jcn2k", "jsr2k", "sth2k", "ldz2k", "stz2k", "ldr2k", "str2k", "lda2k", "sta2k", "dei2k",
+    "deo2k", "add2k", "sub2k", "mul2k", "div2k", "and2k", "ora2k", "eor2k", "sft2k", "litr",
+    "inckr", "popkr", "nipkr", "swpkr", "rotkr", "dupkr", "ovrkr", "equkr", "neqkr", "gthkr",
+    "lthkr", "jmpkr", "jcnkr", "jsrkr", "sthkr", "ldzkr", "stzkr", "ldrkr", "strkr", "ldakr",
+    "stakr", "deikr", "deokr", "addkr", "subkr", "mulkr", "divkr", "andkr", "orakr", "eorkr",
+    "sftkr", "lit2r", "inc2kr", "pop2kr", "nip2kr", "swp2kr", "rot2kr", "dup2kr", "ovr2kr",
+    "equ2kr", "neq2kr", "gth2kr", "lth2kr", "jmp2kr", "jcn2kr", "jsr2kr", "sth2kr", "ldz2kr",
+    "stz2kr", "ldr2kr", "str2kr", "lda2kr", "sta2kr", "dei2kr", "deo2kr", "add2kr", "sub2kr",
+    "mul2kr", "div2kr", "and2kr", "ora2kr", "eor2kr", "sft2kr",
+];
+
+fn split_text(base: u64, bytes: &[u8], size: usize, text: String) -> Instruction {
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    let take = size.min(bytes.len()).max(1);
+    Instruction::new(base, bytes[..take].to_vec(), mnemonic, operands)
+}
+
+fn decode_uxn(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let name = UXN_MNEMONICS[op as usize];
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let (text, size) = if op == 0x80 || (0xa0..=0xbf).contains(&op) || (0x2c..=0x2e).contains(&op) {
+        (
+            format!("{name} 0x{:04x}", ((b(1) as u16) << 8) | b(2) as u16),
+            3,
+        )
+    } else if op == 0x60 || op >= 0x80 {
+        (format!("{name} 0x{:02x}", b(1)), 2)
+    } else {
+        (name.to_string(), 1)
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+fn decode_malbolge(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let byte = get(bytes, 0)? as u64;
+    let (text, ty) = match (byte + base) % 94 {
+        4 => ("jmp [d]", InsnType::Jmp),
+        5 => ("out a", InsnType::Other),
+        23 => ("in a", InsnType::Other),
+        39 => ("rotr [d], mov a, [d]", InsnType::Other),
+        40 => ("mov d, [d]", InsnType::Load),
+        62 => ("crz [d], a, mov a, [d]", InsnType::Xor),
+        81 => ("end", InsnType::Trap),
+        _ => ("nop", InsnType::Nop),
+    };
+    let mut insn = split_text(base, bytes, 1, text.to_string());
+    insn.ty = ty;
+    Ok(insn)
+}
+
+fn ws_token(bytes: &[u8], from: usize) -> Option<usize> {
+    (from..bytes.len()).find(|&i| matches!(bytes[i], b' ' | b'\t' | 10))
+}
+
+// get_ws_val: sign token, then space/tab bits until LF.
+fn ws_val(bytes: &[u8], from: usize, len: usize) -> i32 {
+    let end = (from + len).min(bytes.len());
+    let Some(mut tok) = ws_token(&bytes[..end], from) else {
+        return 0;
+    };
+    let sig = bytes[tok] == b'\t';
+    let mut ret: i32 = 0;
+    for _ in 0..30 {
+        tok += 1;
+        let Some(next) = ws_token(&bytes[..end], tok) else {
+            return if sig { -ret } else { ret };
+        };
+        tok = next;
+        if bytes[tok] == 10 {
+            return if sig { -ret } else { ret };
+        }
+        ret = (ret << 1) + (bytes[tok] == b'\t') as i32;
+    }
+    if sig { -ret } else { ret }
+}
+
+// test_ws_token_exist: token steps until `token` (never -1).
+fn ws_steps(bytes: &[u8], from: usize, token: u8, len: usize) -> usize {
+    let end = (from + len).min(bytes.len());
+    let mut ptr = ws_token(&bytes[..end], from);
+    let mut size = 1usize;
+    while let Some(p) = ptr {
+        if bytes[p] == token {
+            break;
+        }
+        ptr = ws_token(&bytes[..end], p + 1);
+        size += 1;
+    }
+    size
+}
+
+fn decode_ws(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let first = get(bytes, 0)?;
+    let len = bytes.len();
+    let invalid = |size: usize| split_text(base, bytes, size, "invalid".to_string());
+    // Second token after the prefix token, skipping non-tokens.
+    let second = |from: usize| ws_token(bytes, from).and_then(|p| ws_token(bytes, p + 1));
+    let (text, size): (String, usize) = match first {
+        b' ' => {
+            // Stack manipulation.
+            let Some(t1) = ws_token(bytes, 1) else {
+                return Ok(invalid(1));
+            };
+            match bytes[t1] {
+                b' ' => {
+                    let n = ws_steps(bytes, 0, 10, len);
+                    (format!("push {n}"), n)
+                }
+                10 => {
+                    let Some(p) = second(t1) else {
+                        return Ok(invalid(1));
+                    };
+                    let name = match bytes[p] {
+                        b' ' => "dup",
+                        b'\t' => "swap",
+                        _ => "pop",
+                    };
+                    (name.to_string(), p + 1)
+                }
+                _ => {
+                    let Some(p) = second(t1) else {
+                        return Ok(invalid(1));
+                    };
+                    match bytes[p] {
+                        b'\t' => ("illegal_stack_t".to_string(), p + 1),
+                        c => {
+                            let name = if c == b' ' { "copy" } else { "slide" };
+                            let rest = len.saturating_sub(p + 2);
+                            let val = ws_val(bytes, p + 1, rest);
+                            let steps = ws_steps(bytes, p + 1, 10, rest);
+                            (format!("{name} {val}"), steps + p + 2)
+                        }
+                    }
+                }
+            }
+        }
+        b'\t' => {
+            // Prefixed: arith (space), heap (tab), io (LF).
+            let Some(t1) = ws_token(bytes, 1) else {
+                return Ok(invalid(1));
+            };
+            match bytes[t1] {
+                b' ' => {
+                    let Some(p) = second(t1) else {
+                        return Ok(invalid(1));
+                    };
+                    match bytes[p] {
+                        10 => ("illegal_ar".to_string(), p + 1),
+                        c => {
+                            let Some(q) = ws_token(bytes, p + 1) else {
+                                return Ok(invalid(1));
+                            };
+                            let name = match (c, bytes[q]) {
+                                (b' ', b' ') => "add",
+                                (b' ', b'\t') => "sub",
+                                (b' ', _) => "mul",
+                                (b'\t', b' ') => "div",
+                                (b'\t', b'\t') => "mod",
+                                _ => "illegal_ar_t",
+                            };
+                            (name.to_string(), q + 1)
+                        }
+                    }
+                }
+                b'\t' => {
+                    let Some(p) = second(t1) else {
+                        return Ok(invalid(1));
+                    };
+                    let name = match bytes[p] {
+                        b' ' => "store",
+                        b'\t' => "load",
+                        _ => "illegal_heap",
+                    };
+                    (name.to_string(), p + 1)
+                }
+                _ => {
+                    let Some(p) = second(t1) else {
+                        return Ok(invalid(1));
+                    };
+                    if bytes[p] == 10 {
+                        return Ok(split_text(base, bytes, p + 1, "illegal_io".to_string()));
+                    }
+                    let Some(q) = ws_token(bytes, p + 1) else {
+                        return Ok(invalid(1));
+                    };
+                    let name = match (bytes[p], bytes[q]) {
+                        (b' ', b' ') => "putc",
+                        (b' ', b'\t') => "puti",
+                        (b'\t', b' ') => "getc",
+                        (b'\t', b'\t') => "geti",
+                        _ => "illegal_io",
+                    };
+                    (name.to_string(), q + 1)
+                }
+            }
+        }
+        10 => {
+            // Flow control.
+            let Some(t1) = ws_token(bytes, 1) else {
+                return Ok(invalid(1));
+            };
+            match bytes[t1] {
+                10 => {
+                    let Some(p) = ws_token(bytes, t1 + 1) else {
+                        return Ok(invalid(1));
+                    };
+                    let name = if bytes[p] == 10 {
+                        "exit"
+                    } else {
+                        "illegal_fl_lf"
+                    };
+                    (name.to_string(), p + 1)
+                }
+                b'\t' => {
+                    let Some(p) = ws_token(bytes, t1 + 1) else {
+                        return Ok(invalid(1));
+                    };
+                    match bytes[p] {
+                        10 => ("ret".to_string(), p + 1),
+                        c => {
+                            let name = if c == b'\t' { "jn" } else { "jz" };
+                            let rest = len.saturating_sub(p + 1);
+                            let val = ws_val(bytes, p + 1, rest.saturating_sub(1));
+                            let steps = ws_steps(bytes, p + 1, 10, rest);
+                            (format!("{name} {val}"), p + 2 + steps)
+                        }
+                    }
+                }
+                _ => {
+                    let Some(p) = ws_token(bytes, t1 + 1) else {
+                        return Ok(invalid(1));
+                    };
+                    let name = match bytes[p] {
+                        10 => "jmp",
+                        b'\t' => "call",
+                        _ => "mark",
+                    };
+                    let rest = len.saturating_sub(p + 1);
+                    let val = ws_val(bytes, p + 1, rest.saturating_sub(1));
+                    let steps = ws_steps(bytes, p + 1, 10, rest);
+                    (format!("{name} {val}"), p + 2 + steps)
+                }
+            }
+        }
+        _ => ("nop".to_string(), 1),
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5124,5 +5409,54 @@ mod tests {
                 assert_eq!(i.size(), 4, "ddcb/fdcb 0x{fourth:02x}");
             }
         }
+    }
+
+    #[test]
+    fn uxn_ws_malbolge_basics() {
+        // Reference `rasm2 -a uxn -d` spellings, incl. quirks:
+        // lit (0x80) takes a 16-bit operand, jci/jmi take none.
+        let cases: &[(&[u8], &str, usize)] = &[
+            (&[0x00], "brk", 1),
+            (&[0x20], "jci", 1),
+            (&[0x60, 0x80], "jsi 0x80", 2),
+            (&[0x80, 0x01, 0x02], "lit 0x0102", 3),
+            (&[0xa0, 0x01, 0x02], "lit2 0x0102", 3),
+            (&[0x2c, 0x12, 0x34], "jmp2 0x1234", 3),
+            (&[0xff, 0x07], "sft2kr 0x07", 2),
+            (&[0x80], "lit 0x0000", 1),
+        ];
+        for (bytes, text, size) in cases {
+            let insn = decode_one(Arch::Uxn, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
+            assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
+        // Reference `rasm2 -a ws -d` spellings, incl. push printing
+        // its size and flow sizes overrunning by one byte.
+        let ws: &[(&[u8], &str, usize)] = &[
+            (b"  \t\n", "push 4", 4),
+            (b" \n ", "dup", 3),
+            (b" \n\t", "swap", 3),
+            (b" \n\n", "pop", 3),
+            (b"\t\t ", "store", 3),
+            (b"\t\t\t", "load", 3),
+            (b"\t\n  ", "putc", 4),
+            (b"\n\n\n", "exit", 3),
+            (b"a", "nop", 1),
+            (b" ", "invalid", 1),
+            (b"\n \n \na", "jmp 0", 6),
+        ];
+        for (bytes, text, size) in ws {
+            let insn = decode_one(Arch::Ws, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
+            assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
+        // Malbolge (source-only plugin): (byte + addr) % 94 selects.
+        assert_eq!(
+            decode_one(Arch::Malbolge, &[4], 0).unwrap().text(),
+            "jmp [d]"
+        );
+        assert_eq!(decode_one(Arch::Malbolge, &[81], 0).unwrap().text(), "end");
+        assert_eq!(decode_one(Arch::Malbolge, &[0], 5).unwrap().text(), "out a");
+        assert_eq!(decode_one(Arch::Malbolge, &[0], 0).unwrap().text(), "nop");
     }
 }

@@ -56,6 +56,9 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("bf" | "brainfuck", _) => Arch::Bf,
         ("java", _) => Arch::Java,
         ("none", _) => Arch::Null,
+        ("uxn", _) => Arch::Uxn,
+        ("ws" | "whitespace", _) => Arch::Ws,
+        ("malbolge", _) => Arch::Malbolge,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

@@ -118,7 +118,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "l10", "l11", "l12", "l13", "l14", "l15",
         ],
         // The null arch plugin's regs callback is compiled out.
-        Arch::Null => &[],
+        Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => &[],
     }
 }
 
@@ -142,7 +142,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Bf => "pc",
         Arch::I8080 | Arch::Gb | Arch::Z80 => "pc",
         Arch::Sh | Arch::TriCore => "pc",
-        Arch::Java | Arch::Null => "pc",
+        Arch::Java | Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => "pc",
     }
 }
 
@@ -170,6 +170,6 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::I8080 | Arch::Gb | Arch::Z80 => "sp",
         Arch::Sh => "r15",
         Arch::TriCore => "a10",
-        Arch::Java | Arch::Null => "sp",
+        Arch::Java | Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => "sp",
     }
 }

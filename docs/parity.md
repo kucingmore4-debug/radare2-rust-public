@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-253 / 558 done.
+256 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 28 / 90 done
+- Architectures: 31 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -114,7 +114,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] m680x_cs
 - [x] m68k_cs
 - [ ] m68k_gnu
-- [ ] malbolge
+- [x] malbolge (round 30; not registered in the installed reference build, like bin_ftab round 19; ported from libr/arch/p/malbolge/plugin.c, source-verified tests)
 - [ ] mcore
 - [ ] mcs96
 - [x] mips
@@ -150,12 +150,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] tms320
 - [ ] tricore
 - [x] tricore_cs
-- [ ] uxn
+- [x] uxn (round 30; 256-mnemonic table + operand-length quirks from uxndisass.inc.c; diff_probe.py 22/22 with ws)
 - [ ] v810
 - [ ] v850
 - [ ] vax
 - [x] wasm (round 27; core/misc/atomic/simd decode ported from libr/arch/p/wasm/wasm.c + plugin.c types/regs; diff_probe.py 173/173)
-- [ ] ws
+- [x] ws (round 30; wsdis.c port incl. push-prints-size and flow overrun; diff_probe.py 22/22 with uxn)
 - [x] x86
 - [ ] x86_nasm
 - [ ] x86_nz

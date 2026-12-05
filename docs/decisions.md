@@ -1126,3 +1126,15 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
 - `case.*` creation by byte-table switch pattern is
   net-negative: 552 pattern hits on arm64 libcocos, reference
   case functions for exactly one switch.
+
+## Round 30 differential decisions (2026-12-05)
+- The 7 only-ref on arm64 libgame have no prologue-scan
+  discriminator: 2 are in the ELF header area, 1 is a `b`-only
+  thunk, 4 have no direct branch or absolute-pointer refs
+  (ICOD/`aaef` reachability). Simple only-ours filters
+  (sub-sp head, prev ret/b/bl, BL-target, sub-sp+stp shape)
+  re-checked on both arm64 fixtures: no separation; do not
+  retry.
+- Malbolge arch plugin is not registered in the installed
+  reference build (like bin_ftab round 19); ported from source
+  and counted with source-verified tests.

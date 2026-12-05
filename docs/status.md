@@ -2,6 +2,33 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 30 — coordinator (2026-12-05)
+
+- Local HEAD `69dac40` (code), parity **256/558** (uxn/ws/
+  malbolge arch landed; probe 22/22 vs reference for uxn+ws,
+  malbolge source-verified as it is not registered in the
+  installed reference, see `docs/round30/parity.md`). Lib tests
+  **466 pass**, fmt clean, clippy 0 warnings.
+- Differential: local partial only; symdiff unchanged **3,397**
+  (224 / 435 / 1,299 / 1,439). No `aaa` code landed: the 7
+  only-ref on arm64 libgame classified as ELF-header/`b`-thunk/
+  ICOD-`aaef`-reachable with no branch or pointer refs, and
+  simple only-ours filters re-checked offline on both arm64
+  fixtures with no separating discriminator. Last verified full
+  headline remains **114/120** (round 26); reference `aaa` on
+  libUE4 not run locally (known timeout). See
+  `docs/round30/analysis.md`.
+- Benchmarks: ours re-measured in pinned worktree
+  `target/bench30`; ratios vs round-28 reference legs **68.0x /
+  66.4x / 49.2x / 20.7x** (libUE4 ref not run, times out),
+  within noise, RSS flat. See `docs/round30/benchmarks.md`.
+- Private repo remains unpushed; differential local only; public
+  code-only mirror synced after the round (free CI monitored).
+- Next (round 31): block-splitting claiming + AArch64 ICOD
+  follow, `aaef`, vtable `std::__func` offset, CP-resolved
+  `pd`, next parity items. Local differential only; sync public
+  mirror after.
+
 ## Round 29 — coordinator (2026-12-05)
 
 - Local HEAD `de66740` (code), parity **253/558** (null

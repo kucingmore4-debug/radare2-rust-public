@@ -37,6 +37,9 @@ pub enum Arch {
     TriCore,
     Java,
     Null,
+    Uxn,
+    Ws,
+    Malbolge,
 }
 
 impl Arch {
@@ -78,6 +81,9 @@ impl Arch {
             // The reference null arch plugin registers under the
             // arch name "none" (libr/arch/p/null/plugin.c).
             Arch::Null => "none",
+            Arch::Uxn => "uxn",
+            Arch::Ws => "ws",
+            Arch::Malbolge => "malbolge",
         }
     }
 
@@ -124,6 +130,9 @@ impl Arch {
             "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
             "none" => Arch::Null,
+            "uxn" => Arch::Uxn,
+            "ws" | "whitespace" => Arch::Ws,
+            "malbolge" => Arch::Malbolge,
             _ => return None,
         })
     }
@@ -153,7 +162,10 @@ impl Arch {
             | Arch::Bf
             | Arch::Sh
             | Arch::TriCore
-            | Arch::Java => 32,
+            | Arch::Java
+            | Arch::Uxn
+            | Arch::Ws
+            | Arch::Malbolge => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -208,6 +220,9 @@ impl Arch {
                 | Arch::Java
                 | Arch::Wasm
                 | Arch::Null
+                | Arch::Uxn
+                | Arch::Ws
+                | Arch::Malbolge
         )
     }
 
@@ -227,6 +242,9 @@ impl Arch {
                 | Arch::Java
                 | Arch::Wasm
                 | Arch::Null
+                | Arch::Uxn
+                | Arch::Ws
+                | Arch::Malbolge
         )
     }
 
@@ -264,6 +282,9 @@ impl Arch {
             Arch::Z80,
             Arch::Java,
             Arch::Null,
+            Arch::Uxn,
+            Arch::Ws,
+            Arch::Malbolge,
         ]
     }
 }
