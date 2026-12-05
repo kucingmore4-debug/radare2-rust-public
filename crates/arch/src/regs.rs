@@ -118,7 +118,22 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "l10", "l11", "l12", "l13", "l14", "l15",
         ],
         // The null arch plugin's regs callback is compiled out.
-        Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge | Arch::Jdh8 | Arch::Propeller => &[],
+        Arch::Null
+        | Arch::Uxn
+        | Arch::Ws
+        | Arch::Malbolge
+        | Arch::Jdh8
+        | Arch::Propeller
+        | Arch::Fslsp => &[],
+        // mcs96/mcore plugin regs callbacks.
+        Arch::Mcs96 => &["pc", "psw", "int_mask", "int_mask1"],
+        Arch::Mcore => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "psr", "vbr", "epsr", "fpsr", "epc", "fpc", "ss0", "ss1", "ss2", "ss3",
+            "ss4", "gcr", "gsr", "cpidr", "dcsr", "cwr", "cr16", "cfr", "ccr", "capr", "pacr",
+            "prsr", "cr22", "cr23", "cr24", "cr25", "cr26", "cr27", "cr28", "cr29", "cr30", "cr31",
+            "pc",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -153,7 +168,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Malbolge
         | Arch::Jdh8
         | Arch::Propeller
-        | Arch::Sm5xx => "pc",
+        | Arch::Sm5xx
+        | Arch::Fslsp
+        | Arch::Mcs96
+        | Arch::Mcore => "pc",
     }
 }
 
@@ -188,6 +206,9 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Malbolge
         | Arch::Jdh8
         | Arch::Propeller
-        | Arch::Sm5xx => "sp",
+        | Arch::Sm5xx
+        | Arch::Fslsp => "sp",
+        Arch::Mcs96 => "r3",
+        Arch::Mcore => "r1",
     }
 }

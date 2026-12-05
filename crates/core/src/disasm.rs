@@ -62,6 +62,9 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("jdh8", _) => Arch::Jdh8,
         ("propeller", _) => Arch::Propeller,
         ("sm5xx", _) => Arch::Sm5xx,
+        ("fslsp", _) => Arch::Fslsp,
+        ("mcs96", _) => Arch::Mcs96,
+        ("mcore", _) => Arch::Mcore,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

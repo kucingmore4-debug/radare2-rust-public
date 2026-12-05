@@ -1148,3 +1148,14 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   (whole-buffer jdh8 size; propeller clkset/(null)/subx; sm5xx
   SM500-only with the second byte never read) rather than
   "fixing" them, matching the ws/malbolge precedent.
+
+## Round 32 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 31, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- fslsp/mcs96/mcore arch ports preserve reference bugs
+  (fslsp little-endian words and 64-byte size cap; mcs96 FE
+  3B_OR_4B length keyed on buf[1]; mcore little-endian word
+  despite big-endian plugin, first-mask-wins table, lrw/jsri
+  and LOAD/STORE arg printing) rather than "fixing" them.

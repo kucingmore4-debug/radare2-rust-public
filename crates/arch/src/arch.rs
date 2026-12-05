@@ -43,6 +43,9 @@ pub enum Arch {
     Jdh8,
     Propeller,
     Sm5xx,
+    Fslsp,
+    Mcs96,
+    Mcore,
 }
 
 impl Arch {
@@ -90,6 +93,9 @@ impl Arch {
             Arch::Jdh8 => "jdh8",
             Arch::Propeller => "propeller",
             Arch::Sm5xx => "sm5xx",
+            Arch::Fslsp => "fslsp",
+            Arch::Mcs96 => "mcs96",
+            Arch::Mcore => "mcore",
         }
     }
 
@@ -142,6 +148,9 @@ impl Arch {
             "jdh8" => Arch::Jdh8,
             "propeller" => Arch::Propeller,
             "sm5xx" => Arch::Sm5xx,
+            "fslsp" => Arch::Fslsp,
+            "mcs96" => Arch::Mcs96,
+            "mcore" => Arch::Mcore,
             _ => return None,
         })
     }
@@ -149,7 +158,7 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx => 4,
-            Arch::I8080 | Arch::Gb | Arch::Z80 | Arch::Jdh8 => 16,
+            Arch::I8080 | Arch::Gb | Arch::Z80 | Arch::Jdh8 | Arch::Mcs96 => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -176,7 +185,9 @@ impl Arch {
             | Arch::Uxn
             | Arch::Ws
             | Arch::Malbolge
-            | Arch::Propeller => 32,
+            | Arch::Propeller
+            | Arch::Fslsp
+            | Arch::Mcore => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -204,7 +215,8 @@ impl Arch {
             | Arch::XCore
             | Arch::M680x
             | Arch::Tms320
-            | Arch::M68000 => Endian::Big,
+            | Arch::M68000
+            | Arch::Mcore => Endian::Big,
             _ => Endian::Little,
         }
     }
@@ -237,6 +249,9 @@ impl Arch {
                 | Arch::Jdh8
                 | Arch::Propeller
                 | Arch::Sm5xx
+                | Arch::Fslsp
+                | Arch::Mcs96
+                | Arch::Mcore
         )
     }
 
@@ -262,6 +277,9 @@ impl Arch {
                 | Arch::Jdh8
                 | Arch::Propeller
                 | Arch::Sm5xx
+                | Arch::Fslsp
+                | Arch::Mcs96
+                | Arch::Mcore
         )
     }
 
@@ -305,6 +323,9 @@ impl Arch {
             Arch::Jdh8,
             Arch::Propeller,
             Arch::Sm5xx,
+            Arch::Fslsp,
+            Arch::Mcs96,
+            Arch::Mcore,
         ]
     }
 }

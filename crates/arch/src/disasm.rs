@@ -770,7 +770,13 @@ impl Disassembler {
             // linear in the input length.
             // Wasm instructions (v128.const) run to 18+ bytes; the
             // reference decodes from a 64-byte window.
-            let window = if self.arch == Arch::Wasm { 64 } else { 16 };
+            // Fslsp commands run to 136 bytes; the reference caps
+            // the reported size at its 64-byte decode window.
+            let window = if matches!(self.arch, Arch::Wasm | Arch::Fslsp) {
+                64
+            } else {
+                16
+            };
             let end = (offset + window).min(bytes.len());
             match self.disassemble_one(&bytes[offset..end], base + offset as u64) {
                 Ok(Some(insn)) if insn.size() != 0 => {

@@ -23,6 +23,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Jdh8 => decode_jdh8(bytes, base),
         Arch::Propeller => decode_propeller(bytes, base),
         Arch::Sm5xx => decode_sm5xx(bytes, base),
+        Arch::Fslsp => decode_fslsp(bytes, base),
+        Arch::Mcs96 => decode_mcs96(bytes, base),
+        Arch::Mcore => decode_mcore(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -4969,6 +4972,709 @@ fn decode_sm5xx(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(split_text(base, bytes, size, text))
 }
 
+// Round 32 parity. Fslsp: port of libr/arch/p/fslsp/plugin.c
+// (little-endian words; reads past the buffer are
+// zero-padded, as in the reference rasm2 buffer). Mcs96: port of
+// libr/arch/p/mcs96/{plugin.c,mcs96.h} including the FE-prefix
+// 3B_OR_4B length bug (keyed on buf[1], not buf[2]). Mcore: port
+// of libr/arch/p/mcore/{plugin.c,mcore.c}; the word is read
+// little-endian despite the plugin declaring big-endian, the
+// first table entry whose mask covers the word wins, `lrw` with
+// register field 0xf becomes `jsri`, and LOAD/STORE printing
+// (including `lrw`) uses args[2]/args[0]/args[1]<<shift[args[3]].
+
+fn decode_fslsp(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let w = |i: usize| -> u32 {
+        let b = |j: usize| bytes.get(i + j).copied().unwrap_or(0) as u32;
+        b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
+    };
+    let word = w(0);
+    let header = (word >> 24) as u8;
+    let invalid = || split_text(base, bytes, 1, "invalid".to_string());
+    let (text, size): (String, usize) = if header == 0x80 {
+        let cmd = ((word >> 16) & 0xff) as u8;
+        match cmd {
+            0x00 => (
+                format!(
+                    "Block Copy src 0x{:x}, from 0x{:x}, to 0x{:x}, size 0x{:x}",
+                    word & 0xffff,
+                    w(4),
+                    w(8),
+                    w(12)
+                ),
+                16,
+            ),
+            0x02 => (
+                format!(
+                    "CCSR Write from Address word type {}, from 0x{:x}, to 0x{:x}, size 0x{:x}",
+                    word & 3,
+                    w(4),
+                    w(8),
+                    w(12)
+                ),
+                16,
+            ),
+            0x10 => ("Load RCW with Checksum".into(), 136),
+            0x11 => ("Load RCW w/o Checksum".into(), 136),
+            0x12 => (
+                format!("Load Alternate Config Window {}", (word >> 1) & 0x3fff),
+                4,
+            ),
+            0x14 => (
+                format!("Load Condition from 0x{:x}, mask 0x{:x}", w(4), w(8)),
+                12,
+            ),
+            0x20 => ("Load Security Header".into(), 84),
+            0x22 => (format!("Load Boot 1 CSF Header Ptr {:08x}", w(4)), 8),
+            0x42 => (
+                format!(
+                    "CCSR Read, Modify and Write from Address ops type {}, mask type {}, CCSR 0x{:x}, mask 0x{:x}, data 0x{:x}",
+                    (word >> 2) & 3,
+                    word & 3,
+                    w(4),
+                    w(8),
+                    w(12)
+                ),
+                16,
+            ),
+            0x80 | 0x81 => (
+                format!(
+                    "Poll {} addr 0x{:x}, mask 0x{:x}, condition 0x{:x}",
+                    if cmd == 0x80 { "Short" } else { "Long" },
+                    w(4),
+                    w(8),
+                    w(12)
+                ),
+                16,
+            ),
+            0x82 => (format!("Wait {} cycles", word & 0xffff), 4),
+            0x84 => (format!("Jump offset 0x{:x}", w(4)), 8),
+            0x85 => (
+                format!("Jump Conditional offset 0x{:x}, condition {:x}", w(4), w(8)),
+                12,
+            ),
+            0x8f => (format!("CRC and Stop crc 0x{:x}", w(4)), 8),
+            0xff => ("Stop".into(), 8),
+            _ => return Ok(invalid()),
+        }
+    } else if header & 0xc0 == 0 {
+        let mask = match (header >> 4) & 3 {
+            1 => 0xff,
+            3 => 0xffff_ffff,
+            _ => return Ok(invalid()),
+        };
+        (
+            format!(
+                "CCSR Write sys_addr 0x{:07x}, data 0x{:x}",
+                word & 0xfff_ffff,
+                w(4) & mask
+            ),
+            8,
+        )
+    } else if header & 0xc0 == 0x80 && header & 0x3c != 0 {
+        ("Alternate Configuration Write".into(), 8)
+    } else {
+        return Ok(invalid());
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+const MCS96_OP: [(&str, u32); 256] = [
+    ("skip", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("shr", 0x4),
+    ("shl", 0x4),
+    ("shra", 0x4),
+    ("invalid", 0x1),
+    ("shrl", 0x4),
+    ("shll", 0x4),
+    ("shral", 0x4),
+    ("norml", 0x4),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("shrb", 0x4),
+    ("shlb", 0x4),
+    ("shrab", 0x4),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("sjmp", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("scall", 0x4002),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbc", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("jbs", 0x4),
+    ("and", 0x208),
+    ("and", 0x210),
+    ("and", 0x208),
+    ("and", 0x280),
+    ("add", 0x208),
+    ("add", 0x210),
+    ("add", 0x208),
+    ("add", 0x280),
+    ("sub", 0x208),
+    ("sub", 0x210),
+    ("sub", 0x208),
+    ("sub", 0x280),
+    ("mulu", 0x2208),
+    ("mulu", 0x2210),
+    ("mulu", 0x2208),
+    ("mulu", 0x2280),
+    ("andb", 0x1208),
+    ("andb", 0x208),
+    ("andb", 0x208),
+    ("andb", 0x280),
+    ("addb", 0x208),
+    ("addb", 0x208),
+    ("addb", 0x208),
+    ("addb", 0x280),
+    ("subb", 0x208),
+    ("subb", 0x208),
+    ("subb", 0x208),
+    ("subb", 0x280),
+    ("mulub", 0x2208),
+    ("mulub", 0x2208),
+    ("mulub", 0x2208),
+    ("mulub", 0x2280),
+    ("and", 0x104),
+    ("and", 0x108),
+    ("and", 0x104),
+    ("and", 0x140),
+    ("add", 0x104),
+    ("add", 0x108),
+    ("add", 0x104),
+    ("add", 0x140),
+    ("sub", 0x104),
+    ("sub", 0x108),
+    ("sub", 0x104),
+    ("sub", 0x140),
+    ("mulu", 0x2104),
+    ("mulu", 0x2108),
+    ("mulu", 0x2104),
+    ("mulu", 0x2140),
+    ("andb", 0x1104),
+    ("andb", 0x104),
+    ("andb", 0x104),
+    ("andb", 0x140),
+    ("addb", 0x1104),
+    ("addb", 0x104),
+    ("addb", 0x104),
+    ("addb", 0x140),
+    ("subb", 0x1104),
+    ("subb", 0x104),
+    ("subb", 0x104),
+    ("subb", 0x140),
+    ("mulub", 0x3104),
+    ("mulub", 0x2104),
+    ("mulub", 0x2104),
+    ("mulub", 0x2140),
+    ("or", 0x104),
+    ("or", 0x108),
+    ("or", 0x104),
+    ("or", 0x140),
+    ("xor", 0x104),
+    ("xor", 0x108),
+    ("xor", 0x104),
+    ("xor", 0x140),
+    ("cmp", 0x104),
+    ("cmp", 0x108),
+    ("cmp", 0x104),
+    ("cmp", 0x140),
+    ("divu", 0x2104),
+    ("divu", 0x2108),
+    ("divu", 0x2104),
+    ("divu", 0x2140),
+    ("orb", 0x1104),
+    ("orb", 0x104),
+    ("orb", 0x104),
+    ("orb", 0x140),
+    ("xorb", 0x1104),
+    ("xorb", 0x104),
+    ("xorb", 0x104),
+    ("xorb", 0x140),
+    ("cmpb", 0x1104),
+    ("cmpb", 0x104),
+    ("cmpb", 0x104),
+    ("cmpb", 0x140),
+    ("divub", 0x3104),
+    ("divub", 0x2104),
+    ("divub", 0x2104),
+    ("divub", 0x2140),
+    ("ld", 0x104),
+    ("ld", 0x108),
+    ("ld", 0x104),
+    ("ld", 0x140),
+    ("addc", 0x104),
+    ("addc", 0x108),
+    ("addc", 0x104),
+    ("addc", 0x140),
+    ("subc", 0x104),
+    ("subc", 0x108),
+    ("subc", 0x104),
+    ("subc", 0x140),
+    ("lbsze", 0x104),
+    ("lbsze", 0x104),
+    ("lbsze", 0x104),
+    ("lbsze", 0x140),
+    ("ldb", 0x1104),
+    ("ldb", 0x104),
+    ("ldb", 0x104),
+    ("ldb", 0x140),
+    ("addcb", 0x1104),
+    ("addcb", 0x104),
+    ("addcb", 0x104),
+    ("addcb", 0x140),
+    ("subcb", 0x1104),
+    ("subcb", 0x104),
+    ("subcb", 0x104),
+    ("subcb", 0x140),
+    ("ldbse", 0x1104),
+    ("ldbse", 0x104),
+    ("ldbse", 0x104),
+    ("ldbse", 0x140),
+    ("st", 0x104),
+    ("invalid", 0x1),
+    ("st", 0x104),
+    ("st", 0x140),
+    ("stb", 0x104),
+    ("invalid", 0x1),
+    ("stb", 0x104),
+    ("stb", 0x140),
+    ("push", 0x2),
+    ("push", 0x4),
+    ("push", 0x2),
+    ("push", 0x20),
+    ("pop", 0x2),
+    ("invalid", 0x1),
+    ("pop", 0x2),
+    ("pop", 0x20),
+    ("jnst", 0x8002),
+    ("jnh", 0x8002),
+    ("jgt", 0x8002),
+    ("jnc", 0x8002),
+    ("jnvt", 0x8002),
+    ("jnv", 0x8002),
+    ("jge", 0x8002),
+    ("jne", 0x8002),
+    ("jst", 0x8002),
+    ("jh", 0x8002),
+    ("jle", 0x8002),
+    ("jc", 0x8002),
+    ("jvt", 0x8002),
+    ("jv", 0x8002),
+    ("jlt", 0x8002),
+    ("je", 0x8002),
+    ("djnz", 0x4),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("br", 0x2),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("ljmp", 0x10004),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("lcall", 0x10004),
+    ("ret", 0x1),
+    ("invalid", 0x1),
+    ("pushf", 0x1),
+    ("popf", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("invalid", 0x1),
+    ("trap", 0x1),
+    ("clrc", 0x1),
+    ("setc", 0x1),
+    ("di", 0x1),
+    ("ei", 0x1),
+    ("clrvt", 0x1),
+    ("nop", 0x1),
+    ("invalid", 0x1),
+    ("rst", 0x1),
+];
+
+fn decode_mcs96(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let b0 = get(bytes, 0)?;
+    let b = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let invalid = || split_text(base, bytes, 1, "invalid".to_string());
+    // Sequential length assignment, in reference order (later wins).
+    let len_of = |ty: u32, fe: bool| -> Option<usize> {
+        let mut ret = 1usize;
+        if ty & 0x80 != 0 {
+            if bytes.len() < if fe { 3 } else { 2 } {
+                return None;
+            }
+            ret = (if fe { 6 } else { 5 }) + (b(if fe { 2 } else { 1 }) & 1) as usize;
+        }
+        if ty & 0x40 != 0 {
+            if bytes.len() < if fe { 3 } else { 2 } {
+                return None;
+            }
+            ret = (if fe { 5 } else { 4 }) + (b(if fe { 2 } else { 1 }) & 1) as usize;
+        }
+        if ty & 0x20 != 0 {
+            if bytes.len() < if fe { 3 } else { 2 } {
+                return None;
+            }
+            ret = (if fe { 4 } else { 3 }) + (b(1) & 1) as usize;
+        }
+        if ty & 0x10 != 0 {
+            ret = if fe { 6 } else { 5 };
+        }
+        if ty & 0x08 != 0 {
+            ret = if fe { 5 } else { 4 };
+        }
+        if ty & 0x04 != 0 {
+            ret = if fe { 4 } else { 3 };
+        }
+        if ty & 0x02 != 0 {
+            ret = if fe { 3 } else { 2 };
+        }
+        Some(ret)
+    };
+    if b0 == 0xfe && bytes.len() >= 2 && MCS96_OP[b(1) as usize].1 & 0x2000 != 0 {
+        let ty = MCS96_OP[b(1) as usize].1;
+        let Some(ret) = len_of(ty, true) else {
+            return Ok(invalid());
+        };
+        if ret > bytes.len() {
+            return Ok(invalid());
+        }
+        const FE_OP: [&str; 8] = [
+            "mul", "mulb", "mul", "mulb", "div", "divb", "invalid", "invalid",
+        ];
+        let name = FE_OP[(((b(1) & 0x70) >> 4) ^ 4) as usize];
+        let text = if ty & 0x1100 == 0x1100 && b(2) > 0x19 && b(3) > 0x19 {
+            format!("{name} rb{:02x}, rb{:02x}", b(2) - 0x1a, b(3) - 0x1a)
+        } else {
+            name.to_string()
+        };
+        return Ok(split_text(base, bytes, ret, text));
+    }
+    let (name, ty) = MCS96_OP[b0 as usize];
+    let Some(ret) = len_of(ty, false) else {
+        return Ok(invalid());
+    };
+    if ret > bytes.len() {
+        return Ok(invalid());
+    }
+    let text = if b0 == 0xf0 {
+        name.to_string()
+    } else if ty & 0x1100 == 0x1100 && b(1) > 0x19 && b(2) > 0x19 {
+        format!("{name} rb{:02x}, rb{:02x}", b(1) - 0x1a, b(2) - 0x1a)
+    } else if ty & 0x02 != 0 {
+        if ty & 0x4000 != 0 {
+            let rela = (((b0 & 7) as u64) << 8) | b(1) as u64;
+            format!(
+                "{name} 0x{:04x}",
+                base.wrapping_add(2)
+                    .wrapping_sub(rela & 0x400)
+                    .wrapping_add(rela & 0x3ff)
+            )
+        } else if ty & 0x8000 != 0 {
+            format!(
+                "{name} 0x{:04x}",
+                base.wrapping_add(2)
+                    .wrapping_sub((b(1) & 0x80) as u64)
+                    .wrapping_add((b(1) & 0x7f) as u64)
+            )
+        } else {
+            name.to_string()
+        }
+    } else if ty & 0x04 != 0 && ty & 0x1_0000 != 0 {
+        let rela = ((b(2) as u64) << 8) | b(1) as u64;
+        format!(
+            "{name} 0x{:04x}",
+            base.wrapping_add(3)
+                .wrapping_sub(rela & 0x8000)
+                .wrapping_add(rela & 0x7fff)
+        )
+    } else {
+        name.to_string()
+    };
+    Ok(split_text(base, bytes, ret, text))
+}
+
+// (name, mask, load/store, n_args, [(mask, shift, type)])
+const MCORE_OP: &[(&str, u16, u8, u8, &[(u16, u8, u8)])] = &[
+    ("bkpt", 0x0, 0, 0, &[]),
+    ("sync", 0x1, 0, 0, &[]),
+    ("rte", 0x2, 0, 0, &[]),
+    ("rfi", 0x3, 0, 0, &[]),
+    ("stop", 0x4, 0, 0, &[]),
+    ("wait", 0x5, 0, 0, &[]),
+    ("doze", 0x6, 0, 0, &[]),
+    ("idly4", 0x7, 0, 0, &[]),
+    ("trap", 0xb, 0, 1, &[(0x3, 0, 2)]),
+    ("mvtc", 0xc, 0, 0, &[]),
+    ("cprc", 0xd, 0, 0, &[]),
+    ("cpseti", 0x1f, 0, 1, &[(0xf, 0, 2)]),
+    ("mvc", 0x2f, 0, 1, &[(0xf, 0, 1)]),
+    ("mvcv", 0x3f, 0, 1, &[(0xf, 0, 1)]),
+    ("ldq", 0x4f, 0, 1, &[(0xf, 0, 1)]),
+    ("stq", 0x5f, 0, 1, &[(0xf, 0, 1)]),
+    ("ldm", 0x6f, 0, 1, &[(0xf, 0, 1)]),
+    ("stm", 0x7f, 0, 1, &[(0xf, 0, 1)]),
+    ("dect", 0x8f, 0, 1, &[(0xf, 0, 1)]),
+    ("decf", 0x9f, 0, 1, &[(0xf, 0, 1)]),
+    ("inct", 0xaf, 0, 1, &[(0xf, 0, 1)]),
+    ("incf", 0xbf, 0, 1, &[(0xf, 0, 1)]),
+    ("jmp", 0xcf, 0, 1, &[(0xf, 0, 1)]),
+    ("jsr", 0xdf, 0, 1, &[(0xf, 0, 1)]),
+    ("ff1", 0xef, 0, 1, &[(0xf, 0, 1)]),
+    ("brev", 0xff, 0, 1, &[(0xf, 0, 1)]),
+    ("xtrb3", 0x10f, 0, 1, &[(0xf, 0, 1)]),
+    ("xtrb2", 0x11f, 0, 1, &[(0xf, 0, 1)]),
+    ("xtrb1", 0x12f, 0, 1, &[(0xf, 0, 1)]),
+    ("xtrb0", 0x13f, 0, 1, &[(0xf, 0, 1)]),
+    ("zextb", 0x14f, 0, 2, &[(0xf, 0, 1), (0xf, 0, 1)]),
+    ("sextb", 0x15f, 0, 2, &[(0xf, 0, 1), (0xf, 0, 1)]),
+    ("zexth", 0x16f, 0, 2, &[(0xf, 0, 1), (0xf, 0, 1)]),
+    ("sexth", 0x17f, 0, 2, &[(0xf, 0, 1), (0xf, 0, 1)]),
+    ("declt", 0x18f, 0, 1, &[(0xf, 0, 1)]),
+    ("declt", 0x19f, 0, 1, &[(0xf, 0, 1)]),
+    ("decgt", 0x1af, 0, 1, &[(0xf, 0, 1)]),
+    ("decne", 0x1bf, 0, 1, &[(0xf, 0, 1)]),
+    ("clrt", 0x1cf, 0, 1, &[(0xf, 0, 1)]),
+    ("clrf", 0x1df, 0, 1, &[(0xf, 0, 1)]),
+    ("abs", 0x1ef, 0, 1, &[(0xf, 0, 1)]),
+    ("not", 0x1ff, 0, 1, &[(0xf, 0, 1)]),
+    ("movt", 0x2ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("mult", 0x3ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("subu", 0x5ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("addc", 0x6ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("subc", 0x7ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("cprgr", 0x9ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 1)]),
+    ("movf", 0xaff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("lsr", 0xbff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("cmphs", 0xbff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("cmplt", 0xdff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("tst", 0xeff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("cmpne", 0xfff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("mfcr", 0x11ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 6)]),
+    ("psrclr", 0x11f7, 0, 1, &[(0x7, 0, 1)]),
+    ("psrset", 0x11ff, 0, 1, &[(0x7, 0, 1)]),
+    ("mov", 0x12ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("bgenr", 0x13ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("rsub", 0x14ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("lxw", 0x15ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("and", 0x16ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("xor", 0x17ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("mtcr", 0x11ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 6)]),
+    ("asr", 0x1aff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("lsl", 0x1bff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("addu", 0x1cff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("lxh", 0x1dff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("or", 0x1eff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    ("andn", 0x1fff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 1)]),
+    (
+        "addi",
+        0x21ff,
+        0,
+        3,
+        &[(0xf, 0, 1), (0xf, 0, 1), (0x1f0, 4, 2)],
+    ),
+    ("cmplti", 0x23ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("subi", 0x25ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("cpwgr", 0x27ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 6)]),
+    ("rsubi", 0x29ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("cmpnei", 0x2bff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("bmaski", 0x2c0f, 0, 1, &[(0xf, 0, 1)]),
+    ("divu", 0x2c1f, 0, 1, &[(0xf, 0, 1)]),
+    ("mflos", 0x2c2f, 0, 1, &[(0xf, 0, 1)]),
+    ("mfhis", 0x2c2f, 0, 1, &[(0xf, 0, 1)]),
+    ("mtlo", 0x2c4f, 0, 1, &[(0xf, 0, 1)]),
+    ("mthi", 0x2c5f, 0, 1, &[(0xf, 0, 1)]),
+    ("mtlo", 0x2c6f, 0, 1, &[(0xf, 0, 1)]),
+    ("mthi", 0x2c7f, 0, 1, &[(0xf, 0, 1)]),
+    ("bmaski", 0x2cff, 0, 2, &[(0xf, 0, 1), (0x70, 4, 2)]),
+    ("bmaski", 0x2dff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 2)]),
+    ("andi", 0x2fff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("bclri", 0x31ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("cpwir", 0x320f, 0, 1, &[(0xf, 0, 1)]),
+    ("divs", 0x321f, 0, 1, &[(0xf, 0, 1)]),
+    ("cprsr", 0x322f, 0, 1, &[(0xf, 0, 1)]),
+    ("cpwsr", 0x323f, 0, 1, &[(0xf, 0, 1)]),
+    ("bgeni", 0x327f, 0, 1, &[(0xf, 0, 1)]),
+    ("bgeni", 0x32ff, 0, 2, &[(0xf, 0, 1), (0x70, 4, 2)]),
+    ("bgeni", 0x33ff, 0, 2, &[(0xf, 0, 1), (0xf0, 4, 2)]),
+    ("bgeni", 0x35ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("btsti", 0x37ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("xsr", 0x380f, 0, 1, &[(0xf, 0, 1)]),
+    ("rotli", 0x39ff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("asrc", 0x3a0f, 0, 1, &[(0xf, 0, 1)]),
+    ("asri", 0x3bff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("lslc", 0x3c0f, 0, 1, &[(0xf, 0, 1)]),
+    ("lsli", 0x3dff, 0, 2, &[(0xf, 0, 1), (0x1f0, 4, 2)]),
+    ("movi", 0x67ff, 0, 2, &[(0xf, 0, 1), (0x7f0, 4, 2)]),
+    ("cpwcr", 0x6fff, 0, 2, &[(0x7, 0, 1), (0xf8, 4, 2)]),
+    ("jmpi", 0x70ff, 0, 2, &[(0xff, 0, 4)]),
+    ("lrw", 0x7fff, 1, 2, &[(0xff, 0, 3), (0xf00, 8, 1)]),
+    ("jsri", 0x7fff, 0, 1, &[(0xff, 0, 5)]),
+    (
+        "ld.w",
+        0x8fff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    (
+        "st.w",
+        0x9fff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    (
+        "ld.b",
+        0xafff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    (
+        "st.b",
+        0xbfff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    (
+        "ld.h",
+        0xcfff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    (
+        "st.h",
+        0xdfff,
+        1,
+        4,
+        &[(0xf, 0, 0), (0xf0, 4, 0), (0xf00, 8, 0), (0x6000, 13, 0)],
+    ),
+    ("bt", 0xe7ff, 0, 1, &[(0x7ff, 0, 4)]),
+    ("bf", 0xefff, 0, 1, &[(0x7ff, 0, 4)]),
+    ("br", 0xf7ff, 0, 1, &[(0x7ff, 0, 4)]),
+    ("bsr", 0xffff, 0, 1, &[(0x7ff, 0, 4)]),
+];
+
+fn decode_mcore(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    if bytes.len() < 2 {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let data = (bytes[0] as u16) | ((bytes[1] as u16) << 8);
+    let mut idx = 0usize;
+    if data != 0 {
+        idx = MCORE_OP.len();
+        for (i, op) in MCORE_OP.iter().enumerate().skip(1) {
+            if data & op.1 == data {
+                idx = i;
+                break;
+            }
+        }
+        if idx == MCORE_OP.len() {
+            return Ok(split_text(base, bytes, 2, "illegal".to_string()));
+        }
+    }
+    if MCORE_OP[idx].0 == "lrw" && data & 0xf00 == 0xf00 && idx + 1 < 265 {
+        idx += 1;
+    }
+    let (name, _, load_store, n_args, args) = MCORE_OP[idx];
+    let val = |i: usize| -> u32 {
+        args.get(i)
+            .map(|a| ((data & a.0) >> a.1) as u32)
+            .unwrap_or(0)
+    };
+    let text = if load_store != 0 {
+        const SHIFT: [u32; 4] = [2, 0, 1, 0];
+        let imm = val(1) << SHIFT[(val(3) & 3) as usize];
+        format!("{name} r{}, (r{}, 0x{:x})", val(2), val(0), imm)
+    } else if n_args == 0 {
+        name.to_string()
+    } else {
+        const CTRL: [&str; 33] = [
+            "psr", "vbr", "epsr", "fpsr", "epc", "fpc", "ss0", "ss1", "ss2", "ss3", "ss4", "gcr",
+            "gsr", "cpidr", "dcsr", "cwr", "cr16", "cfr", "ccr", "capr", "pacr", "prsr", "cr22",
+            "cr23", "cr24", "cr25", "cr26", "cr27", "cr28", "cr29", "cr30", "cr31", "unknown",
+        ];
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < n_args as usize {
+            let ty = args.get(i).map(|a| a.2).unwrap_or(0);
+            match ty {
+                1 => parts.push(format!("r{}", val(i))),
+                2 => parts.push(format!("0x{:x}", val(i))),
+                3 => {
+                    parts.push(format!("0x{:x}(r{})", val(i + 1), val(i)));
+                    i += 1;
+                }
+                5 => parts.push(format!(
+                    "[0x{:x}]",
+                    base.wrapping_add(((val(i) << 2) & 0xffff_fffc) as u64)
+                )),
+                4 => parts.push(format!("0x{:x}", base.wrapping_add(val(i) as u64 + 1))),
+                6 => parts.push(CTRL[(val(i) as usize).min(32)].to_string()),
+                _ => {}
+            }
+            i += 1;
+        }
+        if parts.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {}", parts.join(", "))
+        }
+    };
+    Ok(split_text(base, bytes, 2, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5753,6 +6459,48 @@ mod tests {
             let insn = decode_one(Arch::Sm5xx, bytes, 0).unwrap();
             assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
             assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn fslsp_mcs96_mcore_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (
+                Arch::Fslsp,
+                &[0, 0, 0, 0x10, 1, 2, 3, 4],
+                "CCSR Write sys_addr 0x0000000, data 0x1",
+                8,
+            ),
+            (
+                Arch::Fslsp,
+                &[0x84, 0, 0, 0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                "Block Copy src 0x84, from 0x4030201, to 0x8070605, size 0xc0b0a09",
+                16,
+            ),
+            (
+                Arch::Fslsp,
+                &[0, 0, 0x84, 0x80, 1, 2, 3, 4],
+                "Jump offset 0x4030201",
+                8,
+            ),
+            (Arch::Fslsp, &[0, 0, 0, 0], "invalid", 1),
+            (Arch::Mcs96, &[0x00], "skip", 1),
+            (Arch::Mcs96, &[0x70, 0x20, 0x21], "andb rb06, rb07", 3),
+            (Arch::Mcs96, &[0x20, 0xff], "sjmp 0x0101", 2),
+            (Arch::Mcs96, &[0xd0, 0xff], "jnst 0x0001", 2),
+            (Arch::Mcs96, &[0xfe, 0x4c, 0x20, 0x21, 0x22, 0x23], "mul", 5),
+            (Arch::Mcs96, &[0x40], "invalid", 1),
+            (Arch::Mcore, &[0, 0], "bkpt", 2),
+            (Arch::Mcore, &[0x01, 0x02], "movt r1, r0", 2),
+            (Arch::Mcore, &[0xff, 0xff], "bsr 0x800", 2),
+            (Arch::Mcore, &[0x00, 0x7f], "jsri [0x0]", 2),
+            (Arch::Mcore, &[0x00, 0x3e], "lrw r0, (r0, 0x38)", 2),
+            (Arch::Mcore, &[0x01], "invalid", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
         }
     }
 }

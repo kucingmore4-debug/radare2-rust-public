@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-259 / 558 done.
+262 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 34 / 90 done
+- Architectures: 37 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -97,7 +97,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] e0c62
 - [ ] ebc
 - [x] evm
-- [ ] fslsp
+- [x] fslsp
 - [x] gb
 - [ ] h8300
 - [ ] hppa
@@ -115,8 +115,8 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] m68k_cs
 - [ ] m68k_gnu
 - [x] malbolge (round 30; not registered in the installed reference build, like bin_ftab round 19; ported from libr/arch/p/malbolge/plugin.c, source-verified tests)
-- [ ] mcore
-- [ ] mcs96
+- [x] mcore
+- [x] mcs96
 - [x] mips
 - [ ] mips_gnu
 - [ ] msp430
