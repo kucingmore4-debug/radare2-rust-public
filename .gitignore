@@ -18,5 +18,6 @@ fuzz/corpus/pe/*
 .DS_Store
 __pycache__/
 
-# Game binary fixtures are proprietary and never published.
-tests/fixtures/
+# Proprietary game binary fixtures are never published.
+tests/fixtures/arm64-v8a/
+tests/fixtures/armeabi-v7a/
