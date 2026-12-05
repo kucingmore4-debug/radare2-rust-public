@@ -216,6 +216,11 @@ pub struct BinInfo {
     /// Procedure-linkage-table layout, when the file has a `.plt`
     /// with jump-slot relocations.
     pub plt: Option<PltLayout>,
+    /// `(slot, target)` pairs from RELATIVE relocations in
+    /// `.data.rel.ro`: the targets seed vtable-slot functions the
+    /// prologue scan misses (see `seed_reloc_prologue_functions`
+    /// in core). Pairs, not full relocations, to keep RSS flat.
+    pub reloc_slots: Vec<(u64, u64)>,
 }
 
 /// Layout of the procedure linkage table: the resolver stub at its
@@ -454,6 +459,12 @@ impl BinInfo {
                 .collect(),
             thumb: info.thumb,
             entries: bin.entries.clone(),
+            reloc_slots: bin
+                .relocations
+                .iter()
+                .filter(|r| r.symbol.is_none())
+                .filter_map(|r| r.addend.map(|a| (r.addr, a as u64)))
+                .collect(),
         };
         out.symbols = Self::map_symbols(&bin, info.arch, out.plt.as_ref());
         out

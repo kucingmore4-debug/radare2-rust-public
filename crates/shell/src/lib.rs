@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod error;
 pub mod help;
+pub mod java;
 pub mod parser;
 pub mod repl;
 

@@ -2,6 +2,30 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 28 — coordinator (2026-12-05)
+
+- Local HEAD `a86b665` (code), parity **250/558** (`core_java`
+  landed; probe 84/84 vs reference, see `docs/round28/parity.md`).
+  Lib tests **463 pass**, fmt clean, clippy 0 warnings.
+- Differential: local partial only (strategy reversal stands);
+  symdiff **3,481 -> 3,397** (224 / 435 / 1,299 / 1,439) from two
+  additive AArch64 fixes — callee-saved `str` pre-index prologue
+  head and `.data.rel.ro` reloc-slot prologue seeding. Reloc-
+  applied vtable scan measured and rejected (3,418 -> 8,820).
+  Last verified full headline remains **114/120** (round 26);
+  reference `aaa` on libUE4 not run locally (known timeout). See
+  `docs/round28/analysis.md`.
+- Benchmarks: headline `aaa` ratios **61.5x / 65.4x / 48.1x /
+  22.9x** (libUE4 ref not run, times out), ours within noise of
+  round 27, RSS flat. Pinned worktree `target/bench28` via
+  `scripts/rerun28_aaa.py`; see `docs/round28/benchmarks.md`.
+- Private repo remains unpushed; differential local only; public
+  code-only mirror synced after the round (free CI monitored).
+- Next (round 29): block-splitting claiming + AArch64 ICOD follow,
+  `aaef`, `case.*` switch targets, vtable `std::__func` offset,
+  CP-resolved `pd`, next parity items. Local differential only;
+  sync public mirror after.
+
 ## Round 27 — coordinator (2026-12-05)
 
 - Local HEAD `9818e03` (code `5e39b01`), parity **249/558**

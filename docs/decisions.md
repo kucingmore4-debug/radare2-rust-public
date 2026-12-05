@@ -1103,3 +1103,12 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   once to update the public mirror.
 - Public-mirror CI is free/unlimited and may be monitored. Carry
   this arrangement in every future round brief.
+
+## Round 28 differential decisions (2026-12-05)
+- Reloc-applied vtable scan rejected: applying RELATIVE addends to
+  the vtable-name scan regressed symdiff 3,418 -> 8,820; do not
+  retry without modeling the reference's RTTI vtable discovery.
+- Narrow reloc-slot prologue seeding landed instead (symdiff
+  3,481 -> 3,397 with the `str` prologue head). Only
+  `.data.rel.ro` RELATIVE slots are retained, as `(slot, target)`
+  pairs, to keep RSS flat.

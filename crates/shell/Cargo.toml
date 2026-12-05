@@ -6,6 +6,7 @@ license.workspace = true
 description = "Command shell for the radare2 Rust rewrite: parser, dispatch, help, REPL"
 
 [dependencies]
+r2bin.workspace = true
 r2core.workspace = true
 r2crypto.workspace = true
 r2util.workspace = true

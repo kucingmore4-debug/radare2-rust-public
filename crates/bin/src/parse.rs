@@ -3206,24 +3206,38 @@ fn from_elf(elf: &goblin::elf::Elf<'_>, data: &[u8], extract: bool) -> BinFile {
         .map(|s| strtab_get(&elf.dynstrtab, s.st_name))
         .collect();
     // The light parse feeds the session view, which reads relocations
-    // only to map imported names to procedure-linkage-table stubs:
-    // only jump-slot relocations are ever read there. A large file
-    // carries over a million relocations, each cloning its symbol
-    // name, so the light parse keeps just the jump-slot ones. The
-    // full parse keeps them all.
-    let jump_slot = match elf.header.e_machine {
-        183 => Some(1026u32),
-        40 => Some(22u32),
-        62 | 3 => Some(7u32),
-        _ => None,
+    // to map imported names to procedure-linkage-table stubs
+    // (jump-slot) and to seed vtable-slot functions from RELATIVE
+    // addends. A large file carries over a million relocations,
+    // each cloning its symbol name, so the light parse keeps just
+    // those two kinds; RELATIVE entries have no symbol to clone.
+    // The full parse keeps them all.
+    let (jump_slot, relative) = match elf.header.e_machine {
+        183 => (Some(1026u32), Some(1027u32)),
+        40 => (Some(22u32), Some(23u32)),
+        62 | 3 => (Some(7u32), Some(8u32)),
+        _ => (None, None),
     };
+    // RELATIVE entries are kept only for `.data.rel.ro` slots
+    // (the vtable-slot seeding reads those); keeping every
+    // RELATIVE relocation of a large file cost ~50 MiB RSS.
+    let rel_ro: Vec<(u64, u64)> = out
+        .sections
+        .iter()
+        .filter(|s| s.name == ".data.rel.ro" || s.name == ".data.rel.ro.local")
+        .map(|s| (s.vaddr, s.vaddr + s.size))
+        .collect();
     let push_relocs = |rels: &goblin::elf::RelocSection<'_>, out: &mut BinFile| {
         for r in rels.iter() {
-            if !extract
-                && let Some(kind) = jump_slot
-                && r.r_type != kind
-            {
-                continue;
+            if !extract && jump_slot.is_some() {
+                let keep = Some(r.r_type) == jump_slot
+                    || (Some(r.r_type) == relative
+                        && rel_ro
+                            .iter()
+                            .any(|(lo, hi)| r.r_offset >= *lo && r.r_offset < *hi));
+                if !keep {
+                    continue;
+                }
             }
             out.relocations.push(Reloc {
                 addr: r.r_offset,
@@ -11767,6 +11781,8 @@ struct JavaCp {
 }
 
 struct JavaClass {
+    access_flags: u16,
+    attrs_count: u16,
     cp: Vec<Option<JavaCp>>,
     cp_size: u64,
     this_class: u16,
@@ -11788,6 +11804,11 @@ struct JavaClass {
 #[derive(Debug, Clone)]
 struct JavaMember {
     flags: u16,
+    name_idx: u16,
+    desc_idx: u16,
+    descriptor: String,
+    attr_count: u16,
+    attrs: Vec<(String, u64, u64)>,
     name: String,
     file_offset: u64,
     attr_offset: u64,
@@ -11962,6 +11983,8 @@ fn java_parse_members(
         }
         let flags = java_u16(data, start).unwrap_or(0);
         let name_idx = java_u16(data, start + 2).unwrap_or(0);
+        let desc_idx = java_u16(data, start + 4).unwrap_or(0);
+        let descriptor = cp.utf8(desc_idx).unwrap_or("").to_string();
         let attr_count = java_u16(data, start + 6).unwrap_or(0);
         // The reference falls back to `sym.method_%08x` /
         // `sym.field_%08x` when the name does not resolve, and to
@@ -12001,6 +12024,11 @@ fn java_parse_members(
         }
         out.push(JavaMember {
             flags,
+            name_idx,
+            desc_idx,
+            descriptor,
+            attr_count,
+            attrs: attrs.clone(),
             name,
             file_offset: start,
             attr_offset: attr_off,
@@ -12013,7 +12041,7 @@ fn java_parse_members(
     (adv, out)
 }
 
-fn from_java(data: &[u8], extract: bool) -> Result<BinFile> {
+fn parse_java_class(data: &[u8]) -> Result<JavaClass> {
     let len = data.len() as u64;
     if len < 10 || !data.starts_with(b"\xca\xfe\xba\xbe") {
         return Err(Error::Parse("java: bad magic".into()));
@@ -12024,6 +12052,8 @@ fn from_java(data: &[u8], extract: bool) -> Result<BinFile> {
     }
     let (cp, cp_size) = java_parse_cp(data)?;
     let mut cls = JavaClass {
+        access_flags: 0,
+        attrs_count: 0,
         cp,
         cp_size,
         this_class: 0,
@@ -12045,7 +12075,7 @@ fn from_java(data: &[u8], extract: bool) -> Result<BinFile> {
     let Some(flags) = java_u16(data, pos) else {
         return Err(Error::Parse("java: truncated class header".into()));
     };
-    let _ = flags;
+    cls.access_flags = flags;
     cls.this_class = java_u16(data, pos + 2).unwrap_or(0);
     cls.super_class = java_u16(data, pos + 4).unwrap_or(0);
     pos += 6;
@@ -12090,9 +12120,164 @@ fn from_java(data: &[u8], extract: bool) -> Result<BinFile> {
         && let Some(acount) = java_u16(data, pos)
         && acount <= 4096
     {
+        cls.attrs_count = acount;
         let (aadv, _) = java_parse_attrs(data, pos, &cls);
         cls.attrs_size = aadv;
     }
+    Ok(cls)
+}
+
+/// Public view of a parsed JVM class file for the `java` core
+/// plugin commands (`libr/core/p/core_java.c`, round 28). The
+/// session re-parses the class bytes on demand instead of carrying
+/// the constant pool in `BinInfo`.
+#[derive(Debug, Clone)]
+pub struct JavaCpInfo {
+    pub tag: u8,
+    pub offset: u64,
+    pub a: u16,
+    pub b: u16,
+    pub text: Option<String>,
+    /// Raw big-endian payload word(s) for numeric entries
+    /// (Integer/Float in `a`-sized form is not kept; this holds
+    /// the 4- or 8-byte value bits).
+    pub bits: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct JavaMemberInfo {
+    pub flags: u16,
+    pub name: String,
+    pub name_idx: u16,
+    pub desc_idx: u16,
+    pub descriptor: String,
+    pub file_offset: u64,
+    pub code_offset: u64,
+    pub code_size: u64,
+    pub attr_count: u16,
+    pub attrs: Vec<(String, u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JavaClassInfo {
+    pub access_flags: u16,
+    pub name: String,
+    pub super_name: String,
+    pub interfaces: Vec<String>,
+    pub cp: Vec<Option<JavaCpInfo>>,
+    pub cp_size: u64,
+    pub fields: Vec<JavaMemberInfo>,
+    pub methods: Vec<JavaMemberInfo>,
+    pub fields_size: u64,
+    pub methods_size: u64,
+    pub attrs_size: u64,
+    pub attrs_count: u16,
+    pub interfaces_size: u64,
+    /// Dotted class names the reference lists as imports: the CP
+    /// Class entries in constant-pool order, deduplicated.
+    pub imports: Vec<String>,
+}
+
+impl JavaClassInfo {
+    pub fn utf8(&self, idx: u16) -> Option<&str> {
+        match self.cp.get(idx as usize)?.as_ref()? {
+            JavaCpInfo {
+                tag: 1,
+                text: Some(t),
+                ..
+            } => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn class_name(&self, idx: u16) -> Option<String> {
+        match self.cp.get(idx as usize)?.as_ref()? {
+            JavaCpInfo { tag: 7, a, .. } => self.utf8(*a).map(str::to_string),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `data` as a JVM class file for the `java` commands;
+/// `None` when it is not one.
+pub fn java_class_info(data: &[u8]) -> Option<JavaClassInfo> {
+    if !is_java(data) {
+        return None;
+    }
+    let cls = parse_java_class(data).ok()?;
+    let member = |m: &JavaMember| JavaMemberInfo {
+        flags: m.flags,
+        name: m.name.clone(),
+        name_idx: m.name_idx,
+        desc_idx: m.desc_idx,
+        descriptor: m.descriptor.clone(),
+        file_offset: m.file_offset,
+        code_offset: m.code_offset,
+        code_size: m.code_size,
+        attr_count: m.attr_count,
+        attrs: m.attrs.clone(),
+    };
+    // Imports are the CP Class entries in constant-pool order,
+    // deduplicated, with `/` dotted.
+    let mut imports: Vec<String> = Vec::new();
+    for e in cls.cp.iter().flatten() {
+        if e.tag == 7
+            && let Some(n) = cls.utf8(e.a)
+        {
+            let dotted = n.replace('/', ".");
+            if !dotted.is_empty() && !imports.contains(&dotted) {
+                imports.push(dotted);
+            }
+        }
+    }
+    Some(JavaClassInfo {
+        access_flags: cls.access_flags,
+        name: cls.class_name(cls.this_class).unwrap_or_default(),
+        super_name: cls.class_name(cls.super_class).unwrap_or_default(),
+        interfaces: cls
+            .interfaces
+            .iter()
+            .filter_map(|i| cls.class_name(*i))
+            .collect(),
+        cp: cls
+            .cp
+            .iter()
+            .map(|e| {
+                e.as_ref().map(|e| {
+                    let bits = match e.tag {
+                        3 | 4 => java_u32(data, e.offset + 1).unwrap_or(0) as u64,
+                        5 | 6 => {
+                            let hi = java_u32(data, e.offset + 1).unwrap_or(0) as u64;
+                            let lo = java_u32(data, e.offset + 5).unwrap_or(0) as u64;
+                            (hi << 32) | lo
+                        }
+                        _ => 0,
+                    };
+                    JavaCpInfo {
+                        tag: e.tag,
+                        offset: e.offset,
+                        a: e.a,
+                        b: e.b,
+                        text: e.text.clone(),
+                        bits,
+                    }
+                })
+            })
+            .collect(),
+        cp_size: cls.cp_size,
+        fields: cls.fields.iter().map(member).collect(),
+        methods: cls.methods.iter().map(member).collect(),
+        fields_size: cls.fields_size,
+        methods_size: cls.methods_size,
+        attrs_size: cls.attrs_size,
+        attrs_count: cls.attrs_count,
+        interfaces_size: cls.interfaces_size,
+        imports,
+    })
+}
+
+fn from_java(data: &[u8], extract: bool) -> Result<BinFile> {
+    let cls = parse_java_class(data)?;
     // Sections, in the reference's order. Every section's vaddr is
     // its paddr, as the reference reports; only the constant pool
     // is scanned for strings.

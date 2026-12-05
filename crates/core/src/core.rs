@@ -995,6 +995,9 @@ impl Core {
         // `aar`-time hint map, which `aac` does not change.
         let xref_targets = self.arm_xref_targets(&arm_hints);
         self.name_vtables(&call_targets, &xref_targets);
+        if arch == r2arch::Arch::Aarch64 {
+            self.seed_reloc_prologue_functions();
+        }
         // Estimate sizes from the next function's address, where the
         // analysis did not already measure one. A walked function
         // reports its tight measured extent instead: the last
@@ -2488,6 +2491,57 @@ impl Core {
         }
     }
 
+    /// Seed functions reached only through a `.data.rel.ro`
+    /// pointer slot: in a shared library the slot is zero in the
+    /// file and the target lives in the RELATIVE relocation's
+    /// addend, so neither the prologue scan (the start is not
+    /// after a terminator and nothing calls it) nor the vtable
+    /// name scan (which reads file bytes) sees it. The reference
+    /// reaches these through `avrr` + `af @@ method.*`. Applying
+    /// relocations to the whole vtable scan was measured and
+    /// rejected (round 28: symdiff 3,418 -> 8,820 — our vtable
+    /// heuristic accepts far more runs than the reference's RTTI
+    /// recovery); the narrow form that matches is a slot target
+    /// that itself opens with a strong prologue (`stp x29, x30`,
+    /// `sub sp`, callee-saved `str` pre-index): 22/22 reference
+    /// functions on arm64 libgame, 7 of 10 on arm64 libcocos.
+    fn seed_reloc_prologue_functions(&mut self) {
+        let Some(bin) = &self.bin else {
+            return;
+        };
+        let slots: Vec<u64> = bin
+            .reloc_slots
+            .iter()
+            .map(|(_, target)| *target)
+            .filter(|target| target.is_multiple_of(4))
+            .collect();
+        for target in slots {
+            if !self.is_code_addr(target)
+                || self
+                    .functions
+                    .binary_search_by_key(&target, |f| f.addr)
+                    .is_ok()
+            {
+                continue;
+            }
+            let Some(bytes) = self.bytes_at_vaddr(target, 4) else {
+                continue;
+            };
+            if bytes.len() < 4 {
+                continue;
+            }
+            let w = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let stp29 = (w & 0xffc0_7fff) == 0xa980_7bfd || (w & 0xffc0_03ff) == 0xa900_03fd;
+            let sub_sp = (w & 0xff00_03ff) == 0xd100_03ff;
+            let str_pre = (w & 0xffc0_0c00) == 0xf800_0c00
+                && (w >> 5) & 0x1f == 31
+                && (19..=28).contains(&(w & 0x1f));
+            if stp29 || sub_sp || str_pre {
+                self.add_function(target, None);
+            }
+        }
+    }
+
     fn vtable_name_pairs(&self, xrefs: &std::collections::HashSet<u64>) -> Vec<(u64, String)> {
         let Some(bin) = &self.bin else {
             return Vec::new();
@@ -2958,6 +3012,7 @@ mod tests {
                 entry,
                 stubs,
             }),
+            reloc_slots: vec![],
         });
         c
     }
@@ -3063,6 +3118,7 @@ mod tests {
             entries: vec![],
             segments: vec![],
             plt: None,
+            reloc_slots: vec![],
         });
         c
     }

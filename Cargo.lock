@@ -914,6 +914,7 @@ dependencies = [
 name = "r2shell"
 version = "0.1.0"
 dependencies = [
+ "r2bin",
  "r2core",
  "r2crypto",
  "r2util",

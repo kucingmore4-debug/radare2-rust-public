@@ -95,6 +95,26 @@ fn is_callee_saved_stp_word(arch: Arch, word: u32) -> bool {
     rn == 31 && (19..=28).contains(&rt) && (19..=28).contains(&rt2)
 }
 
+/// AArch64 `str` of a callee-saved register (`x19`..`x28`) with
+/// pre-index writeback off the stack pointer (`str x25, [sp,
+/// #-0x40]!`): the single-register head of a split prologue whose
+/// pair saves follow at `[sp, #0x10]` etc. Without it the scan
+/// starts such functions 4 bytes late, at the first `stp`
+/// (round 28: 26 such starts on arm64 libcocos, all reference
+/// functions, each paired with an only-ours start 4 bytes later).
+fn is_callee_saved_str_word(arch: Arch, word: u32) -> bool {
+    if arch != Arch::Aarch64 {
+        return false;
+    }
+    // STR Xt, [Xn, #imm]! : 1111 1000 000 imm9 11 Rn Rt.
+    if (word & 0xffc0_0c00) != 0xf800_0c00 {
+        return false;
+    }
+    let rn = (word >> 5) & 0x1f;
+    let rt = word & 0x1f;
+    rn == 31 && (19..=28).contains(&rt)
+}
+
 /// Whether `insn` can open a prologue sequence: a weak prologue
 /// (`sub sp`, `stp x29, x30`, `addiu sp`) or, on ARM/Thumb, a
 /// PC-relative load that precedes the frame save (`ldr Rd, [pc,
@@ -120,6 +140,7 @@ fn is_prologue_prefix_short(arch: Arch, insn: &r2arch::ShortInsn, word: Option<u
             // LDR Rt, [pc, #imm]: 01001 Rt imm8.
             (w & 0xf800) == 0x4800
         }
+        Arch::Aarch64 => is_callee_saved_str_word(arch, w),
         _ => false,
     }
 }
@@ -130,7 +151,19 @@ fn is_prologue_prefix_full(insn: &Instruction) -> bool {
     if is_prologue(std::slice::from_ref(insn)) {
         return true;
     }
-    insn.mnemonic == "ldr" && insn.operands.contains("[pc")
+    (insn.mnemonic == "ldr" && insn.operands.contains("[pc")) || is_callee_saved_str_full(insn)
+}
+
+/// Whether a full instruction is an AArch64 callee-saved
+/// pre-index `str` (see `is_callee_saved_str_word`).
+fn is_callee_saved_str_full(insn: &Instruction) -> bool {
+    if insn.mnemonic != "str" || !insn.operands.contains("[sp, #-") || !insn.operands.ends_with('!')
+    {
+        return false;
+    }
+    let reg = insn.operands.split(',').next().map(str::trim);
+    matches!(reg.and_then(|r| r.strip_prefix('x')).and_then(|r| r.parse::<u32>().ok()),
+        Some(r) if (19..=28).contains(&r))
 }
 
 /// Whether the bytes of the instruction at `addr` are all zero:
@@ -2374,7 +2407,9 @@ fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch:
         insns
             .binary_search_by_key(&addr, |i| i.address)
             .map(|idx| {
-                insns[idx].prologue || is_callee_saved_stp_word(arch, word(addr).unwrap_or(0))
+                insns[idx].prologue
+                    || is_callee_saved_stp_word(arch, word(addr).unwrap_or(0))
+                    || is_callee_saved_str_word(arch, word(addr).unwrap_or(0))
             })
             .unwrap_or(false)
     };
@@ -2402,7 +2437,9 @@ fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch:
             let end = (i + 13).min(insns.len());
             let mut found = None;
             for (j, next) in insns[i + 1..end].iter().enumerate() {
-                if next.prologue || is_callee_saved_stp_word(arch, word(next.address).unwrap_or(0))
+                if next.prologue
+                    || is_callee_saved_stp_word(arch, word(next.address).unwrap_or(0))
+                    || is_callee_saved_str_word(arch, word(next.address).unwrap_or(0))
                 {
                     found = Some(i + 1 + j);
                     break;
@@ -2448,7 +2485,11 @@ fn find_starts(insns: &[Instruction], bytes: &[u8], base: u64) -> Vec<u64> {
     let at_prologue = |addr: u64| {
         by_addr
             .get(&addr)
-            .map(|i| is_prologue(std::slice::from_ref(i)) || is_callee_saved_stp_full(i))
+            .map(|i| {
+                is_prologue(std::slice::from_ref(i))
+                    || is_callee_saved_stp_full(i)
+                    || is_callee_saved_str_full(i)
+            })
             .unwrap_or(false)
     };
     for (i, insn) in insns.iter().enumerate() {
@@ -2475,7 +2516,10 @@ fn find_starts(insns: &[Instruction], bytes: &[u8], base: u64) -> Vec<u64> {
             let end = (i + 13).min(insns.len());
             let mut found = None;
             for (j, next) in insns[i + 1..end].iter().enumerate() {
-                if is_prologue(std::slice::from_ref(next)) || is_callee_saved_stp_full(next) {
+                if is_prologue(std::slice::from_ref(next))
+                    || is_callee_saved_stp_full(next)
+                    || is_callee_saved_str_full(next)
+                {
                     found = Some(i + 1 + j);
                     break;
                 }
@@ -2645,6 +2689,25 @@ mod tests {
         let fns = analyze_insns(&insns, &[0x1000]);
         assert_eq!(fns.len(), 1);
         assert!(fns[0].blocks.len() >= 2);
+    }
+
+    #[test]
+    fn aarch64_str_preindex_prologue_starts_at_str() {
+        // ret; str x25, [sp, #-0x40]!; stp x24, x23, [sp, #0x10];
+        // stp x22, x21, [sp, #0x20]; ret
+        let words: [u32; 5] = [
+            0xd65f_03c0,
+            0xf81c_0ff9,
+            0xa901_5ff8,
+            0xa902_57f6,
+            0xd65f_03c0,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (fns, _) =
+            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000).unwrap();
+        let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
+        assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
+        assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
     }
 
     #[test]

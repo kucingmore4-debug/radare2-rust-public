@@ -4,7 +4,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-249 / 558 done.
+250 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
@@ -18,7 +18,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - Egg plugins: 0 / 6 done
 - Breakpoint plugins: 9 / 9 done
 - Analysis plugins: 0 / 14 done
-- Core plugins: 0 / 5 done
+- Core plugins: 1 / 5 done
 - ESIL plugins: 3 / 3 done
 - Hash / transform plugins: 51 / 51 done
 - Top-level command letters: 22 / 53 done
@@ -464,7 +464,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Core plugins (`libr/core/p/`, 5)
 - [ ] core_agD
-- [ ] core_java
+- [x] core_java (round 28; `java` command suite in r2shell: help/summary/prototypes a,c,m,f,i,j/resolve_cp s,t,c,a,e/calc_flags/flags_str/flags_str_at/m_info c,n,s/f_info c,n,s/find_cp_value/exc; diff_probe.py 84/84 vs reference on game/minimal/noattr.class; mutating handlers set_flags/replace_*/reload_bin/i_mref/yc_w_refs not ported)
 - [ ] core_prj
 - [ ] core_test
 - [ ] core_writedwarf

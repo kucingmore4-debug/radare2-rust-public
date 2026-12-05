@@ -11,7 +11,10 @@ pub mod strings;
 pub mod types;
 
 pub use error::{Error, Result};
-pub use parse::{BinFile, parse, parse_all, parse_light};
+pub use parse::{
+    BinFile, JavaClassInfo, JavaCpInfo, JavaMemberInfo, java_class_info, parse, parse_all,
+    parse_light,
+};
 pub use strings::extract_strings;
 pub use types::{
     Arch, BinFormat, BinInfo, BinString, Entry, EntryKind, Export, Import, Reloc, Section, Symbol,

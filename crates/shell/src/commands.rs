@@ -198,6 +198,7 @@ fn dispatch_parsed(core: &mut Core, p: &Parsed) -> Result<Outcome> {
         "p8" => cmd_hex(core, &args),
         "ps" => cmd_string(core, &args),
         "aaa" => cmd_analyze(core),
+        "java" => crate::java::cmd_java(core, &p.args),
         "afl" => cmd_functions(core, p.json),
         "af" => cmd_add_function(core, &args),
         "afn" => cmd_rename_function(core, &args),
