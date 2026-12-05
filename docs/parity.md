@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-256 / 558 done.
+259 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 31 / 90 done
+- Architectures: 34 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -104,7 +104,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] i4004
 - [x] i8080
 - [x] java (round 25; Arch::Java, 32-bit, regs pc/sp/bp/r0 + l0-l15, fallback decoder over the 256-entry reference opcode table; rasm2 -a java -d battery + pd mnemonic/size exact vs reference, see docs/round25/parity.md)
-- [ ] jdh8
+- [x] jdh8 (round 31; jdh8dis.c port incl. whole-buffer size and truncated-invalid; diff_probe.py 64/64 with propeller/sm5xx)
 - [ ] kvx
 - [ ] lanai
 - [ ] lh5801
@@ -130,7 +130,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] ppc
 - [x] ppc_cs
 - [ ] ppc_nz
-- [ ] propeller
+- [x] propeller (round 31; propeller_disas.c port incl. clkset/(null)/subx bugs and con-0 nop; diff_probe.py 64/64)
 - [ ] ptx
 - [ ] pyc
 - [x] riscv
@@ -142,7 +142,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] sbpf_cs
 - [ ] sh
 - [x] sh_cs
-- [ ] sm5xx
+- [x] sm5xx (round 31; SM500-only decode as in plugin, second byte never read, regs; diff_probe.py 64/64)
 - [ ] snes
 - [x] sparc
 - [x] sparc_cs

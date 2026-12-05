@@ -1138,3 +1138,13 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
 - Malbolge arch plugin is not registered in the installed
   reference build (like bin_ftab round 19); ported from source
   and counted with source-verified tests.
+
+## Round 31 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 30, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- jdh8/propeller/sm5xx arch ports preserve reference bugs
+  (whole-buffer jdh8 size; propeller clkset/(null)/subx; sm5xx
+  SM500-only with the second byte never read) rather than
+  "fixing" them, matching the ws/malbolge precedent.

@@ -118,7 +118,11 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "l10", "l11", "l12", "l13", "l14", "l15",
         ],
         // The null arch plugin's regs callback is compiled out.
-        Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => &[],
+        Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge | Arch::Jdh8 | Arch::Propeller => &[],
+        // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
+        Arch::Sm5xx => &[
+            "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
+        ],
     }
 }
 
@@ -142,7 +146,14 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Bf => "pc",
         Arch::I8080 | Arch::Gb | Arch::Z80 => "pc",
         Arch::Sh | Arch::TriCore => "pc",
-        Arch::Java | Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => "pc",
+        Arch::Java
+        | Arch::Null
+        | Arch::Uxn
+        | Arch::Ws
+        | Arch::Malbolge
+        | Arch::Jdh8
+        | Arch::Propeller
+        | Arch::Sm5xx => "pc",
     }
 }
 
@@ -170,6 +181,13 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::I8080 | Arch::Gb | Arch::Z80 => "sp",
         Arch::Sh => "r15",
         Arch::TriCore => "a10",
-        Arch::Java | Arch::Null | Arch::Uxn | Arch::Ws | Arch::Malbolge => "sp",
+        Arch::Java
+        | Arch::Null
+        | Arch::Uxn
+        | Arch::Ws
+        | Arch::Malbolge
+        | Arch::Jdh8
+        | Arch::Propeller
+        | Arch::Sm5xx => "sp",
     }
 }

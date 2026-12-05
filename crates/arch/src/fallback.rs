@@ -20,6 +20,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::Uxn => decode_uxn(bytes, base),
         Arch::Ws => decode_ws(bytes, base),
         Arch::Malbolge => decode_malbolge(bytes, base),
+        Arch::Jdh8 => decode_jdh8(bytes, base),
+        Arch::Propeller => decode_propeller(bytes, base),
+        Arch::Sm5xx => decode_sm5xx(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -4731,6 +4734,241 @@ fn decode_ws(bytes: &[u8], base: u64) -> Result<Instruction> {
     Ok(split_text(base, bytes, size, text))
 }
 
+// ---------------------------------------------------------------- Jdh8 / Propeller / Sm5xx
+//
+// Round 31 parity. Jdh8: port of libr/arch/p/jdh8/jdh8dis.c. The
+// reference reports the whole input buffer length as the
+// instruction size (`*dlen = len`), so one decode consumes the
+// buffer; a truncated instruction (computed length over the
+// buffer) decodes as one-byte `invalid`. Propeller: port of
+// libr/arch/p/propeller/propeller_disas.c including its bugs:
+// hubop always prints `clkset` (ext table indexed by the constant
+// PROP_CLKSET), waitpeq/waitpne have no table entry and print
+// `(null)`, opcode 0x33 always prints `subx` and 0x21 always
+// `cmp` (the 0x08000000 test is fixed by the opcode bits), and
+// condition 0 decodes as `nop`. Sm5xx: the plugin always decodes
+// as CPU_SM500 at pc 0 (libr/arch/p/sm5xx/{plugin,sm5xx}.c); the
+// second byte of a two-byte opcode is never read (the parameter
+// fetch is commented out), so `lbl` always prints `0x00` and the
+// extended opcode 0x5e always resolves to `cend`.
+
+fn decode_jdh8(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let (high, low) = (op >> 4, op & 0xf);
+    const LEN: [usize; 16] = [2, 3, 3, 1, 1, 3, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+    let ilen = match LEN[high as usize] {
+        3 if low & 8 != 0 => 2,
+        1 if low & 8 == 0 => 2,
+        n => n,
+    };
+    if ilen > bytes.len() {
+        return Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    }
+    let reg = |r: u8| -> char {
+        const REG: [char; 6] = ['A', 'B', 'C', 'D', 'L', 'H'];
+        REG.get(r as usize).copied().unwrap_or('?')
+    };
+    let (r, b1) = (reg(low & 7), bytes.get(1).copied().unwrap_or(0));
+    let text = match high {
+        0 if low & 8 != 0 => format!("mw {r}, {}", reg(b1)),
+        0 => format!("mw {r}, 0x{b1:02x}"),
+        1 if ilen == 2 => format!("lw {r}, {}", reg(b1)),
+        1 => format!("lw {r}, 0x{b1:02x}"),
+        2 if ilen == 2 => format!("sw {r}, {}", reg(b1)),
+        2 => format!(
+            "sw 0x{:04x}, {r}",
+            ((b1 as u16) << 8) | bytes.get(2).copied().unwrap_or(0) as u16
+        ),
+        3 if ilen == 1 => format!("push {r}"),
+        3 => format!("push 0x{b1:02x}"),
+        4 => format!("pop {r}"),
+        5 => format!(
+            "lda 0x{:03x}",
+            ((b1 as u16) << 8) | bytes.get(2).copied().unwrap_or(0) as u16
+        ),
+        6 if ilen == 1 => format!("jnz {r}"),
+        6 => format!("jnz 0x{b1:02x}"),
+        _ => {
+            let name = [
+                "inb", "outb", "add", "adc", "and", "or", "nor", "cmp", "sbb",
+            ][(high - 7) as usize];
+            if low & 8 != 0 {
+                format!("{name} {r}, {}", reg(b1))
+            } else {
+                format!("{name} {r}, 0x{b1:02x}")
+            }
+        }
+    };
+    // Reference size is the whole buffer length, not `ilen`.
+    Ok(split_text(base, bytes, bytes.len(), text))
+}
+
+fn decode_propeller(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let invalid = || split_text(base, bytes, 1, "invalid".to_string());
+    if bytes.len() < 4 {
+        return Ok(invalid());
+    }
+    let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let opcode = (v >> 26) as usize;
+    let con = (v >> 18) & 0xf;
+    if con == 0 {
+        return Ok(split_text(base, bytes, 4, "nop".to_string()));
+    }
+    const CONDS: [&str; 16] = [
+        "",
+        "if_a",
+        "if_nc_and_z",
+        "if_ae",
+        "if_c_and_nz",
+        "if_ne",
+        "if_c_ne_z",
+        "if_nc_or_nz",
+        "if_c_and_z",
+        "if_c_eq_z",
+        "if_e",
+        "if_z_or_c",
+        "if_b",
+        "if_nz_or_c",
+        "if_be",
+        "",
+    ];
+    // instrs[] from propeller_disas.c; empty = no entry (`(null)`),
+    // except opcodes the switch does not handle at all (invalid).
+    const INSTRS: [&str; 64] = [
+        "rdbyte", "rdword", "rdlong", "hubop", "", "", "", "", "ror", "rol", "shr", "shl", "rcr",
+        "rcl", "sar", "rev", "mins", "maxs", "min", "max", "movs", "movd", "movi", "call", "and",
+        "andn", "or", "xor", "muxc", "muxnc", "muxz", "muxnz", "add", "cmp", "addabs", "subabs",
+        "sumc", "sumnc", "sumz", "sumnz", "mov", "neg", "abs", "absneg", "negc", "negnc", "negz",
+        "negnz", "cmps", "cmpsx", "addx", "cmpx", "adds", "subs", "addsx", "subsx", "cmpsub",
+        "djnz", "", "tjz", "", "", "waitcnt", "waitvid",
+    ];
+    let src = v & 0x1ff;
+    let dst = ((v >> 9) & 0x1ff) << 2;
+    let zcri = (v >> 22) & 0xf;
+    let imm = v & 0x0040_0000 != 0;
+    let (instr, operands): (String, String) = match opcode {
+        // Hubop: ext decode always yields `clkset <dst>`.
+        0x03 => ("clkset".to_string(), format!("{dst}")),
+        // Jmp/jmpret share opcode 0x17.
+        0x17 if zcri & 0x2 != 0 => {
+            if zcri & 1 != 0 {
+                ("jmpret".into(), format!("0x{dst:x}, #0x{:x}", src << 2))
+            } else {
+                ("jmpret".into(), format!("0x{dst:x}, 0x{:x}", src << 2))
+            }
+        }
+        0x17 => {
+            if zcri & 1 != 0 {
+                ("jmp".into(), format!("#0x{:x}", src << 2))
+            } else {
+                ("jmp".into(), format!("0x{:x}", src << 2))
+            }
+        }
+        0x04..=0x07 | 0x3a => return Ok(invalid()),
+        _ => {
+            let mut name = INSTRS[opcode].to_string();
+            if name.is_empty() {
+                name = "(null)".to_string();
+            }
+            if opcode <= 0x02 && zcri & 0x2 == 0 {
+                name.replace_range(..2, "wr");
+            }
+            if opcode == 0x21 && v & 0x0800_0000 != 0 {
+                name = "sub".to_string();
+            } else if opcode == 0x33 && v & 0x0800_0000 != 0 {
+                name = "subx".to_string();
+            }
+            let operands = if imm {
+                format!("0x{dst:x}, #{src}")
+            } else {
+                format!("0x{dst:x}, 0x{:x}", src << 2)
+            };
+            (name, operands)
+        }
+    };
+    let prefix = CONDS[con as usize];
+    let text = if prefix.is_empty() {
+        format!("{instr} {operands}")
+    } else {
+        format!("{prefix} {instr} {operands}")
+    };
+    Ok(split_text(base, bytes, 4, text))
+}
+
+fn decode_sm5xx(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    // SM500 table collapsed to (mnemonic, parameter bits) runs;
+    // 0x5e is the extended opcode, always resolving to `cend`.
+    let (name, bits): (&str, u32) = match op {
+        0x00 => ("skip", 0),
+        0x01 => ("atr", 0),
+        0x02 => ("exksa", 0),
+        0x03 => ("atbp", 0),
+        0x04..=0x07 => ("rm", 2),
+        0x08 => ("add", 0),
+        0x09 => ("addc", 0),
+        0x0a => ("coma", 0),
+        0x0b => ("exbla", 0),
+        0x0c..=0x0f => ("sm", 2),
+        0x10..=0x13 => ("exc", 2),
+        0x14..=0x17 => ("exci", 2),
+        0x18..=0x1b => ("lda", 2),
+        0x1c..=0x1f => ("excd", 2),
+        0x20..=0x2f => ("lax", 4),
+        0x30 => ("ats", 0),
+        0x31..=0x3f => ("adx", 4),
+        0x40..=0x4f => ("lb", 4),
+        0x50 => ("ta", 0),
+        0x51 => ("tb", 0),
+        0x52 => ("tc", 0),
+        0x53 => ("tam", 0),
+        0x54..=0x57 => ("tm", 2),
+        0x58 => ("tg", 0),
+        0x59 => ("ptw", 0),
+        0x5a => ("ta0", 0),
+        0x5b => ("tabl", 0),
+        0x5c => ("tw", 0),
+        0x5d => ("dtw", 0),
+        0x5e => ("cend", 8),
+        0x5f => ("lbl", 8),
+        0x60 => ("comcn", 0),
+        0x61 => ("pdtw", 0),
+        0x62 => ("wr", 0),
+        0x63 => ("ws", 0),
+        0x64 => ("incb", 0),
+        0x65 => ("idiv", 0),
+        0x66 => ("rc", 0),
+        0x67 => ("sc", 0),
+        0x68 => ("rmf", 0),
+        0x69 => ("smf", 0),
+        0x6a => ("kta", 0),
+        0x6b => ("exkfa", 0),
+        0x6c => ("decb", 0),
+        0x6d => ("comcb", 0),
+        0x6e => ("rtn", 0),
+        0x6f => ("rtns", 0),
+        0x70..=0x7f => ("ssr", 4),
+        0x80..=0xbf => ("tr", 6),
+        0xc0..=0xff => ("trs", 6),
+    };
+    let param = (op as u32) & ((1u32 << (bits & 7)) - 1);
+    let size = if bits >= 8 { 2 } else { 1 };
+    let text = if bits == 0 || op == 0x5e {
+        name.to_string()
+    } else if bits <= 4 {
+        if param < 10 {
+            format!("{name} {param}")
+        } else {
+            format!("{name} 0x{param:x}")
+        }
+    } else {
+        // bits 6 (tr/trs) and 8 (lbl, param always 0).
+        format!("{name} 0x{param:02x}")
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5458,5 +5696,63 @@ mod tests {
         assert_eq!(decode_one(Arch::Malbolge, &[81], 0).unwrap().text(), "end");
         assert_eq!(decode_one(Arch::Malbolge, &[0], 5).unwrap().text(), "out a");
         assert_eq!(decode_one(Arch::Malbolge, &[0], 0).unwrap().text(), "nop");
+    }
+
+    #[test]
+    fn jdh8_propeller_sm5xx_basics() {
+        // jdh8: size is the whole buffer (reference `*dlen = len`);
+        // truncated forms are one-byte invalid.
+        let jdh8: &[(&[u8], &str, usize)] = &[
+            (&[0x00, 0x01], "mw A, 0x01", 2),
+            (&[0x08, 0x02], "mw A, C", 2),
+            (&[0x10, 0x03], "invalid", 1),
+            (&[0x18, 0x01], "lw A, B", 2),
+            (&[0x20, 0x01, 0x02], "sw 0x0102, A", 3),
+            (&[0x38, 0x01], "push A", 2),
+            (&[0x50, 0x01, 0x02, 0x03], "lda 0x102", 4),
+            (&[0xf8, 0x01], "sbb A, B", 2),
+        ];
+        for (bytes, text, size) in jdh8 {
+            let insn = decode_one(Arch::Jdh8, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
+            assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
+        // propeller: clkset/(null)/subx bugs, con 0 is nop,
+        // unhandled opcodes are one-byte invalid.
+        let prop: &[(&[u8], &str, usize)] = &[
+            (&[0x00, 0x00, 0x00, 0x00], "nop", 4),
+            (&[0xff, 0xff, 0xff, 0xff], "waitvid 0x7fc, #511", 4),
+            (&[0x00, 0x3c, 0x02, 0x02], "wrbyte 0x4, 0x8", 4),
+            (&[0x00, 0xfc, 0x02, 0x02], "rdbyte 0x4, #2", 4),
+            (&[0x0c, 0x3c, 0x02, 0x02], "clkset 4", 4),
+            (&[0x10, 0x3c, 0x02, 0x02], "invalid", 1),
+            (&[0x5c, 0x3c, 0x02, 0x02], "jmp 0x8", 4),
+            (&[0x5c, 0xfc, 0x02, 0x02], "jmpret 0x4, #0x8", 4),
+            (&[0xcc, 0x3c, 0x02, 0x02], "subx 0x4, 0x8", 4),
+            (&[0xf0, 0x3c, 0x02, 0x02], "(null) 0x4, 0x8", 4),
+            (&[0x00, 0x28, 0x02, 0x02], "if_e wrbyte 0x4, 0x8", 4),
+        ];
+        for (bytes, text, size) in prop {
+            let insn = decode_one(Arch::Propeller, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
+            assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
+        // sm5xx: always SM500; second byte never read.
+        let sm: &[(&[u8], &str, usize)] = &[
+            (&[0x00], "skip", 1),
+            (&[0x2a], "lax 0xa", 1),
+            (&[0x4f], "lb 0xf", 1),
+            (&[0x5e, 0x00], "cend", 2),
+            (&[0x5f, 0x01], "lbl 0x00", 2),
+            (&[0x70], "ssr 0", 1),
+            (&[0x80], "tr 0x00", 1),
+            (&[0xbf], "tr 0x3f", 1),
+            (&[0xc0], "trs 0x00", 1),
+        ];
+        for (bytes, text, size) in sm {
+            let insn = decode_one(Arch::Sm5xx, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "bytes {bytes:x?}");
+            assert_eq!(insn.size(), *size, "bytes {bytes:x?}");
+        }
     }
 }

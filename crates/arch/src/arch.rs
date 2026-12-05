@@ -40,6 +40,9 @@ pub enum Arch {
     Uxn,
     Ws,
     Malbolge,
+    Jdh8,
+    Propeller,
+    Sm5xx,
 }
 
 impl Arch {
@@ -84,6 +87,9 @@ impl Arch {
             Arch::Uxn => "uxn",
             Arch::Ws => "ws",
             Arch::Malbolge => "malbolge",
+            Arch::Jdh8 => "jdh8",
+            Arch::Propeller => "propeller",
+            Arch::Sm5xx => "sm5xx",
         }
     }
 
@@ -133,13 +139,17 @@ impl Arch {
             "uxn" => Arch::Uxn,
             "ws" | "whitespace" => Arch::Ws,
             "malbolge" => Arch::Malbolge,
+            "jdh8" => Arch::Jdh8,
+            "propeller" => Arch::Propeller,
+            "sm5xx" => Arch::Sm5xx,
             _ => return None,
         })
     }
 
     pub fn bits(self) -> u8 {
         match self {
-            Arch::I8080 | Arch::Gb | Arch::Z80 => 16,
+            Arch::Sm5xx => 4,
+            Arch::I8080 | Arch::Gb | Arch::Z80 | Arch::Jdh8 => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -165,7 +175,8 @@ impl Arch {
             | Arch::Java
             | Arch::Uxn
             | Arch::Ws
-            | Arch::Malbolge => 32,
+            | Arch::Malbolge
+            | Arch::Propeller => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -223,6 +234,9 @@ impl Arch {
                 | Arch::Uxn
                 | Arch::Ws
                 | Arch::Malbolge
+                | Arch::Jdh8
+                | Arch::Propeller
+                | Arch::Sm5xx
         )
     }
 
@@ -245,6 +259,9 @@ impl Arch {
                 | Arch::Uxn
                 | Arch::Ws
                 | Arch::Malbolge
+                | Arch::Jdh8
+                | Arch::Propeller
+                | Arch::Sm5xx
         )
     }
 
@@ -285,6 +302,9 @@ impl Arch {
             Arch::Uxn,
             Arch::Ws,
             Arch::Malbolge,
+            Arch::Jdh8,
+            Arch::Propeller,
+            Arch::Sm5xx,
         ]
     }
 }
