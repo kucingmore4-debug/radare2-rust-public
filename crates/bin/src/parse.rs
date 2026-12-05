@@ -95,6 +95,9 @@ pub fn parse_forced(data: &[u8], name: &str) -> Result<BinFile> {
         "vsf" => from_vsf(data).ok_or_else(|| Error::Unsupported("not a vsf file".into()))?,
         "lua" => from_lua(data).ok_or_else(|| Error::Unsupported("not a lua file".into()))?,
         "xbe" => from_xbe(data).ok_or_else(|| Error::Unsupported("not a xbe file".into()))?,
+        "qnx" => from_qnx(data).ok_or_else(|| Error::Unsupported("not a qnx file".into()))?,
+        "fs" => from_fs(data).ok_or_else(|| Error::Unsupported("not a fs file".into()))?,
+        "io" => from_io(data),
         _ => return parse_light(data),
     };
     fill_entries(&mut bin);
@@ -2219,6 +2222,281 @@ fn from_xbe(data: &[u8]) -> Option<BinFile> {
     Some(out)
 }
 
+/// QNX LMF executable (`libr/bin/p/bin_qnx.c`): 6-byte records
+/// (type, reserved, data_nbytes u16, spare u16) after a 48-byte
+/// header record. Load/resource records become sections (perm
+/// none, like the reference), fixup records relocations of kind
+/// 'f'/'F'; the walk must reach an image-end record. Header
+/// fields, resources and the rw-end signature have no `BinFile`
+/// field and are not retained. The entry vaddr is the header
+/// code_offset with baddr image_base, as the reference displays.
+fn is_qnx(data: &[u8]) -> bool {
+    data.len() >= 6
+        && data[0] == 0
+        && data[1] == 0
+        && rd16le0(data, 4) == 0
+        && (rd16le0(data, 2) as usize) >= 48
+        && (rd16le0(data, 2) as usize) <= data.len() - 6
+}
+
+fn from_qnx(data: &[u8]) -> Option<BinFile> {
+    if data.len() < 6 {
+        return None;
+    }
+    let (code_offset, image_base) = if data.len() >= 54 {
+        (rd32le0(data, 30) as u64, rd32le0(data, 42) as u64)
+    } else {
+        (0, 0)
+    };
+    let mut out = BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Qnx,
+            arch: Arch::X86,
+            bits: 64,
+            endian: Endian::Little,
+            entry: code_offset,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: None,
+        }),
+        ..Default::default()
+    };
+    out.entries.push(Entry {
+        baddr: image_base,
+        ..Entry::program(code_offset, code_offset)
+    });
+    let mut offset = 6 + rd16le0(data, 2) as usize;
+    loop {
+        if offset + 6 > data.len() {
+            return None;
+        }
+        let rec_type = data[offset];
+        let nbytes = rd16le0(data, offset + 2) as usize;
+        offset += 6;
+        match rec_type {
+            5 => break,
+            6 => {
+                if nbytes < 8 || offset + 8 > data.len() {
+                    return None;
+                }
+                let size = (nbytes - 8) as u64;
+                out.sections.push(Section {
+                    name: "LMF_RESOURCE".to_string(),
+                    vaddr: 0,
+                    paddr: (offset + 8) as u64,
+                    size,
+                    vsize: size,
+                    perm: Perm(0),
+                    flags: 0,
+                    is_segment: false,
+                    is_data: false,
+                });
+            }
+            2 => {
+                if offset + 6 > data.len() || nbytes < 6 {
+                    return None;
+                }
+                let size = (nbytes - 6) as u64;
+                out.sections.push(Section {
+                    name: "LMF_LOAD".to_string(),
+                    vaddr: rd32le0(data, offset + 2) as u64,
+                    paddr: offset as u64,
+                    size,
+                    vsize: size,
+                    perm: Perm(0),
+                    flags: 0,
+                    is_segment: false,
+                    is_data: false,
+                });
+            }
+            3 | 4 => {
+                if offset + 6 > data.len() {
+                    return None;
+                }
+                out.relocations.push(Reloc {
+                    addr: rd32le0(data, offset + 2) as u64,
+                    kind: if rec_type == 3 {
+                        b'f' as u32
+                    } else {
+                        b'F' as u32
+                    },
+                    symbol: None,
+                    addend: None,
+                });
+            }
+            _ => {}
+        }
+        offset += nbytes;
+    }
+    Some(out)
+}
+
+/// FAT boot-sector geometry check (`libr/fs/p/fs_fat.h`), boolean
+/// part only: `bin_fs` uses it to claim a file as "fat" before
+/// the generic filesystem magic table.
+fn fat_geometry_ok(b: &[u8]) -> bool {
+    if rd16le0(b, 510) != 0xaa55 {
+        return false;
+    }
+    let sector_size = rd16le0(b, 11) as u64;
+    let spc = b[13] as u64;
+    if !(512..=4096).contains(&sector_size)
+        || sector_size & (sector_size - 1) != 0
+        || spc == 0
+        || spc > 128
+        || spc & (spc - 1) != 0
+    {
+        return false;
+    }
+    let reserved = rd16le0(b, 14) as u64;
+    let fats = b[16] as u64;
+    let root_entries = rd16le0(b, 17) as u64;
+    let mut sectors = rd16le0(b, 19) as u64;
+    if sectors == 0 {
+        sectors = rd32le0(b, 32) as u64;
+    }
+    let fat16 = rd16le0(b, 22) as u64;
+    let fat_sectors = if fat16 != 0 {
+        fat16
+    } else {
+        rd32le0(b, 36) as u64
+    };
+    let root_sectors = (root_entries * 32).div_ceil(sector_size);
+    let overhead = reserved + fats * fat_sectors + root_sectors;
+    if reserved == 0 || fats == 0 || fat_sectors == 0 || overhead >= sectors {
+        return false;
+    }
+    let clusters = (sectors - overhead) / spc;
+    let bits: u64 = if clusters < 4085 {
+        12
+    } else if clusters < 65525 {
+        16
+    } else {
+        32
+    };
+    if clusters == 0
+        || clusters >= 0x0fff_fff0
+        || (clusters + 2) * bits > fat_sectors * sector_size * 8
+    {
+        return false;
+    }
+    if bits == 32 {
+        let root_cluster = (rd32le0(b, 44) & 0x0fff_ffff) as u64;
+        let flags = rd16le0(b, 40);
+        let active = if flags & 0x80 != 0 { flags & 15 } else { 0 } as u64;
+        if fat16 != 0
+            || root_entries != 0
+            || rd16le0(b, 42) != 0
+            || active >= fats
+            || root_cluster < 2
+            || root_cluster >= clusters + 2
+        {
+            return false;
+        }
+    } else if fat16 == 0 || root_entries == 0 {
+        return false;
+    }
+    true
+}
+
+/// Filesystem autodetect (`libr/bin/p/bin_fs.c` + the `fstypes`
+/// table in `libr/fs/fs.c`; tar/cpio/zip rows are AUTOZIP-gated
+/// and absent from the reference build). The reference loop
+/// breaks, not continues, when a 1024-byte read at a type's
+/// magic offset runs past EOF, so types after fossil are only
+/// reachable in files of at least 0x20400 bytes.
+fn fs_name(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 512 && fat_geometry_ok(&data[..512]) {
+        return Some("fat");
+    }
+    const TYPES: &[(usize, &[u8], &str)] = &[
+        (0x400, b"BD", "hfs"),
+        (0x400, b"H+", "hfsplus"),
+        (0x400, b"HX", "hfsplus"),
+        (0x0, b"\x31\x18", "ubifs"),
+        (0x36, b"FAT12", "fat"),
+        (0x36, b"FAT16", "fat"),
+        (0x52, b"FAT32", "fat"),
+        (0x20000, b"\x37\x76\xae\x89", "fossil"),
+        (0x438, b"\x53\xef", "ext2"),
+        (0x10040, b"_BHRfS_M", "btrfs"),
+        (0x8000, b"\x01CD0", "iso9660"),
+        (0x5020, b"NXSB", "apfs"),
+        (0x3, b"NTFS    ", "ntfs"),
+        (0x410, b"\x7f\x13", "minix"),
+        (0x8000, b"JFS1", "jfs"),
+        (0x10034, b"ReIsEr", "reiserfs"),
+        (0x0, b"hsqs", "squashfs"),
+        (0x0, b"XFSB", "xfs"),
+        (0x8000, b"BEA01", "udf"),
+        (0x0, b"DOS", "affs"),
+        (544, b"\x31\x53\x46\x42", "bfs"),
+        (544, b"\x31\x53\x42\x4f", "bfs"),
+    ];
+    for &(off, magic, name) in TYPES {
+        if data.len() < off + 1024 {
+            break;
+        }
+        if &data[off..off + magic.len()] == magic {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn from_fs(data: &[u8]) -> Option<BinFile> {
+    let name = fs_name(data)?;
+    Some(BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Fs,
+            arch: Arch::Any,
+            bits: 32,
+            endian: Endian::Little,
+            entry: 0,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: Some(name.to_string()),
+        }),
+        ..Default::default()
+    })
+}
+
+/// IO-plugin bin (`libr/bin/p/bin_io.c`): check always fails, so
+/// only forcing loads it; load always succeeds. Info is fixed
+/// (arm/64/big-endian) with the class taken from bytes at 0x100;
+/// sections/symbols/entries come from IO commands and are empty
+/// without a live IO backend, like the reference under rabin2.
+fn from_io(data: &[u8]) -> BinFile {
+    let raw = data.get(0x100..0x120).unwrap_or(&[]);
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let class: String = raw[..end]
+        .iter()
+        .map(|&b| {
+            if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    BinFile {
+        info: Some(BinInfo {
+            format: BinFormat::Io,
+            arch: Arch::Arm,
+            bits: 64,
+            endian: Endian::Big,
+            entry: 0,
+            is_lib: false,
+            thumb: false,
+            machine: 0,
+            name: if class.is_empty() { None } else { Some(class) },
+        }),
+        ..Default::default()
+    }
+}
+
 /// Virtual address to file offset through the section table, or
 /// `None` when no section holds the address.
 fn v2p(sections: &[Section], vaddr: u64) -> Option<u64> {
@@ -2310,6 +2588,11 @@ fn fill_entries(bin: &mut BinFile) {
             // root function fails to parse).
             | BinFormat::Lua
             | BinFormat::Xbe
+            // QNX entries are explicit; FS/IO have no entries
+            // callback (IO entries come from the IO backend).
+            | BinFormat::Qnx
+            | BinFormat::Fs
+            | BinFormat::Io
     ) {
         return;
     }
@@ -2638,6 +2921,18 @@ fn parse_all_depth(data: &[u8], depth: u32, extract: bool) -> Result<Vec<BinFile
     // Python bytecode: the first word is a known CPython magic.
     if is_pyc(data) {
         return Ok(vec![crate::pyc::parse(data, extract)?]);
+    }
+    // QNX LMF (weak_guess in the reference) and filesystem
+    // images (bin_fs): strong header/magic checks, tried after
+    // the executable formats and before goblin. A QNX check
+    // match whose record walk fails falls through.
+    if is_qnx(data)
+        && let Some(f) = from_qnx(data)
+    {
+        return Ok(vec![f]);
+    }
+    if let Some(f) = from_fs(data) {
+        return Ok(vec![f]);
     }
     // goblin can panic on hostile input; turn that into an error.
     let object = std::panic::catch_unwind(|| Object::parse(data))
@@ -15606,6 +15901,67 @@ mod tests {
             parse(&pet).ok().and_then(|b| b.format()),
             Some(BinFormat::Vsf)
         );
+    }
+
+    #[test]
+    fn qnx_fs_io() {
+        fn rec(t: u8, payload: &[u8]) -> Vec<u8> {
+            let mut r = vec![t, 0];
+            r.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            r.extend_from_slice(&[0, 0]);
+            r.extend_from_slice(payload);
+            r
+        }
+        let mut hdr = vec![0u8; 48];
+        hdr[24..28].copy_from_slice(&0x10u32.to_le_bytes());
+        hdr[36..40].copy_from_slice(&0x10000u32.to_le_bytes());
+        let mut qnx = rec(0, &hdr);
+        let mut load = vec![1, 0];
+        load.extend_from_slice(&0x10000u32.to_le_bytes());
+        load.extend_from_slice(&[0x90; 16]);
+        qnx.extend(rec(2, &load));
+        let mut fix = vec![1, 0];
+        fix.extend_from_slice(&0x10004u32.to_le_bytes());
+        qnx.extend(rec(3, &fix));
+        qnx.extend(rec(5, &[]));
+        let bin = parse(&qnx).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Qnx));
+        assert_eq!(bin.sections[0].name, "LMF_LOAD");
+        assert_eq!(bin.sections[0].vaddr, 0x10000);
+        assert_eq!(bin.relocations[0].addr, 0x10004);
+        assert_eq!(bin.relocations[0].kind, b'f' as u32);
+        assert_eq!(
+            (bin.entries[0].vaddr, bin.entries[0].baddr),
+            (0x10, 0x10000)
+        );
+        // No image-end record: not claimed.
+        assert_ne!(
+            parse(&qnx[..qnx.len() - 6]).ok().and_then(|b| b.format()),
+            Some(BinFormat::Qnx)
+        );
+        // FS: squashfs magic is only reached in a large file (the
+        // reference loop breaks at the fossil offset on small ones).
+        let mut small = vec![0u8; 8192];
+        small[..4].copy_from_slice(b"hsqs");
+        assert_ne!(
+            parse(&small).ok().and_then(|b| b.format()),
+            Some(BinFormat::Fs)
+        );
+        let mut big = vec![0u8; 0x21000];
+        big[..4].copy_from_slice(b"hsqs");
+        let bin = parse(&big).unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Fs));
+        assert_eq!(bin.info.unwrap().name.as_deref(), Some("squashfs"));
+        // IO: forced only, fixed info.
+        let bin = parse_forced(b"hello", "io").unwrap();
+        assert_eq!(bin.format(), Some(BinFormat::Io));
+        let info = bin.info.unwrap();
+        assert_eq!(
+            (info.arch, info.bits, info.endian),
+            (Arch::Arm, 64, Endian::Big)
+        );
+        assert!(bin.entries.is_empty());
+        assert!(parse_forced(b"hello", "fs").is_err());
     }
 
     #[test]

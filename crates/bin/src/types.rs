@@ -71,6 +71,9 @@ pub enum BinFormat {
     Vsf,
     Lua,
     Xbe,
+    Qnx,
+    Fs,
+    Io,
     Null,
 }
 
@@ -144,6 +147,9 @@ impl BinFormat {
             BinFormat::Vsf => "vsf",
             BinFormat::Lua => "lua",
             BinFormat::Xbe => "xbe",
+            BinFormat::Qnx => "qnx",
+            BinFormat::Fs => "fs",
+            BinFormat::Io => "io",
             BinFormat::Null => "null",
         }
     }
@@ -160,6 +166,7 @@ impl BinFormat {
             BinFormat::Vsf => 8,
             BinFormat::Lua => 32,
             BinFormat::Xbe => 32,
+            BinFormat::Fs => 32,
             BinFormat::Bios => 16,
             BinFormat::Sfc => 16,
             BinFormat::Tic => 16,

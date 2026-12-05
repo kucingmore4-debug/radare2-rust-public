@@ -1447,3 +1447,19 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   symbols; a valid Lua header loads even if the root function
   then fails. XBE library versions have no field in our
   BinFile (like SOM libs).
+
+## Round 54 differential decisions (2026-12-06)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 53, so
+  symdiff stays 3,397 and the headline stays 114/120 (reference
+  libUE4 `aaa` not run locally, known timeout). Block-splitting
+  claiming + AArch64 ICOD follow remain the prerequisites; no
+  proven-negative approach was retried.
+- Remaining arch (arc/mips_gnu/x86_nz/xtensa) are each large
+  GNU/handmade ports; round 54 instead lands bin_qnx + bin_fs +
+  bin_io (320 -> 323/558). bin_fs reproduces the reference
+  loop-break at the fossil magic offset (small squashfs/xfs
+  images are not claimed) and excludes the AUTOZIP-gated
+  tar/cpio/zip rows absent from the reference build. QNX
+  resources/header/signature and the fs/io class strings have
+  no dedicated BinFile field (class kept in BinInfo.name).

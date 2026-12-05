@@ -4,12 +4,12 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-320 / 558 done.
+323 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 86 / 90 done
-- Binary formats: 75 / 95 done (includes 9 demanglers and 8 writers/extractors)
+- Binary formats: 78 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
 - Filesystem plugins: 0 / 31 done
@@ -189,11 +189,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] dyldcache (round 22; subcache header walk, maps, images -> Mach-O sub-binaries with indexed section names, LC_SYMTAB + local symbols, single entry, baddr 0x180000000; diff_probe_dyldcache.py 14/14 vs reference dsc://; reference bintype is "ios" (rclass), ours "dyldcache"; export-trie/function-starts symbols, ObjC classes and -A sub-binary list not ported)
 - [x] elf
 - [x] elf64
-- [ ] fs
+- [x] fs (round 54; FAT geometry + fstypes magic table with reference loop-break at fossil offset, info-only, class in BinInfo.name; diff_probe.py 51/51 with qnx/io)
 - [x] ftab (round 19; NO live reference plugin — the installed 6.2.7 never registered bin_ftab, see docs/round19/parity.md; verified by repo tests transcribed from bin_ftab.c: sections, entries, arch/bits from GNS1 or ARM hints)
 - [x] gns1 (round 19; bare table + FTAB-wrapped; diff vs reference rabin2 -I/-S/-s/-e: arch arc/16, sections, 2/1 entries; reference bintype is "firmware" (rclass), ours "gns1")
 - [x] hunk
-- [ ] io
+- [x] io (round 54; check always fails, forced load always succeeds, arm/64/big-endian info, class from 0x100, empty sections/symbols/entries without IO backend; diff_probe.py 51/51)
 - [x] java (round 25; JVM .class parser: constant pool (incl. double-slot Long/Double), interfaces, fields, methods, class attributes; sections/symbols/imports/entries/strings verified vs reference rabin2 on game/minimal/noattr fixtures; diff_probe.py 89/89)
 - [ ] ldr_linux
 - [x] le (round 20; LX/LE + MZ-wrapped LX, 176-byte header, legal + iterated page sections, resident + non-resident symbols, 6 fixup shapes; diff_probe.py 30/30 across game.le/game2.le/game3.le; reference has no bintype for LE)
@@ -230,7 +230,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] prj (round 50; RPRJ magic >= 8 bytes, info-only, no sections/entries/strings, bits 64; diff_probe.py 43/43)
 - [x] psxexe
 - [x] pyc
-- [ ] qnx
+- [x] qnx (round 54; LMF record walk, LMF_LOAD/LMF_RESOURCE sections perm none, 'f'/'F' fixup relocs, entry code_offset/baddr image_base; resources/header/signature have no BinFile field; diff_probe.py 51/51)
 - [x] rel (round 19; Wii REL v1 + v3; diff vs reference rabin2 -I/-S/-s/-e/-z/-R: sections at vaddr paddr-1, header symbols, ADDR32/REL24/ADDR16 relocs; overlapping imp tables in game2.rel)
 - [x] s390 (round 18; load-module record walk, EBCDIC37 symbols, each symbol reported twice like the reference; diff_bin.py 94/94 across all round-18 fixtures)
 - [x] sfc

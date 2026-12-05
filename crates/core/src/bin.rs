@@ -66,6 +66,9 @@ pub enum FileFormat {
     Vsf,
     Lua,
     Xbe,
+    Qnx,
+    Fs,
+    Io,
     Null,
     #[default]
     Unknown,
@@ -136,6 +139,9 @@ impl std::fmt::Display for FileFormat {
             FileFormat::Vsf => "vsf",
             FileFormat::Lua => "lua",
             FileFormat::Xbe => "xbe",
+            FileFormat::Qnx => "qnx",
+            FileFormat::Fs => "fs",
+            FileFormat::Io => "io",
             FileFormat::Null => "null",
             FileFormat::Unknown => "unknown",
         };
@@ -352,6 +358,9 @@ impl BinInfo {
                 r2bin::BinFormat::Vsf => FileFormat::Vsf,
                 r2bin::BinFormat::Lua => FileFormat::Lua,
                 r2bin::BinFormat::Xbe => FileFormat::Xbe,
+                r2bin::BinFormat::Qnx => FileFormat::Qnx,
+                r2bin::BinFormat::Fs => FileFormat::Fs,
+                r2bin::BinFormat::Io => FileFormat::Io,
                 r2bin::BinFormat::Coff => FileFormat::Unknown,
                 r2bin::BinFormat::Null => FileFormat::Null,
             },
@@ -470,6 +479,9 @@ impl BinInfo {
                 r2bin::BinFormat::Xbe => "xbox".into(),
                 r2bin::BinFormat::Som => "hpux".into(),
                 r2bin::BinFormat::Vsf => "C64".into(),
+                r2bin::BinFormat::Qnx => "any".into(),
+                r2bin::BinFormat::Fs => "any".into(),
+                r2bin::BinFormat::Io => "io".into(),
                 _ => "darwin".into(),
             },
             entry: info.entry,
@@ -521,7 +533,10 @@ impl BinInfo {
                 .filter_map(|r| r.addend.map(|a| (r.addr, a as u64)))
                 .collect(),
         };
-        if matches!(info.format, r2bin::BinFormat::Prj | r2bin::BinFormat::Pcap) {
+        if matches!(
+            info.format,
+            r2bin::BinFormat::Prj | r2bin::BinFormat::Pcap | r2bin::BinFormat::Fs
+        ) {
             out.arch = String::new();
         }
         out.symbols = Self::map_symbols(&bin, info.arch, out.plt.as_ref());
