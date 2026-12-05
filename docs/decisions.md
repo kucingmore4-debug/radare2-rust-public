@@ -1380,3 +1380,15 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   without a bin code object). kvx probe uses reference `r2 pD`
   because reference rasm2 advances two bytes past a failed
   bundle decode, unlike pd.
+
+## Round 49 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 48, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- m68k.gnu/tricore arch ports preserve reference behavior
+  (m68k.gnu default cpu ColdFire ISA a/b/c only and 4-byte
+  plugin read limit; tricore default cpu v2, hash-bucket
+  reverse scan, movh.a/lea state thread-local, plain `tricore`
+  is GNU while `tricore.cs` stays capstone). The stale parity
+  summary arch count (82) was corrected on the way to 86/90.

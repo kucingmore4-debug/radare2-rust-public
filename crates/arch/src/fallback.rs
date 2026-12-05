@@ -76,6 +76,8 @@ pub fn decode_one_endian(
         Arch::V850 => decode_v850(bytes, base),
         Arch::Nds32 => decode_nds32(bytes, base),
         Arch::Kvx => decode_kvx(bytes, base),
+        Arch::M68kGnu => decode_m68k_gnu(bytes, base),
+        Arch::TriCoreGnu => decode_tricore_gnu(bytes, base),
         // pyc decode requires a pyc bin object/code object in the
         // reference (plugin.c get_func); without one it returns
         // false for every byte, so rasm2 prints one-byte invalid.
@@ -32876,6 +32878,5327 @@ static KVX_OPC: &[KvxOpc] = &[
 ("xorw","%s = %s, %s",2,[0xff030000,0x60000000,0],[0xfc000000,0x00000000,0],[0,1,8,-1]),
 ];
 
+// ---- m68k.gnu (libr/arch/p/m68k_gnu/{plugin,m68k-dis,m68k-opc}.c) ----
+// The plugin's read_memory only serves the first four bytes
+// (delta + length <= 4) from a zero-padded 8-byte buffer, so any
+// operand fetch past byte 4 is a memory error: match_insn returns
+// -1, the plugin size is -1, and rasm2 prints one-byte `invalid`.
+// The default cpu is detect_cpu(NULL) = mcfisa_a|mcfisa_b|mcfisa_c
+// (ColdFire ISA only); config endian is ignored by m68k-dis.c.
+const M68K_GNU_REG: [&str; 18] = [
+    "%d0", "%d1", "%d2", "%d3", "%d4", "%d5", "%d6", "%d7", "%a0", "%a1", "%a2", "%a3", "%a4",
+    "%a5", "%fp", "%sp", "%ps", "%pc",
+];
+const M68K_GNU_REG_HALF: [&str; 18] = [
+    "%d0", "%d1", "%d2", "%d3", "%d4", "%d5", "%d6", "%d7", "%a0", "%a1", "%a2", "%a3", "%a4",
+    "%a5", "%a6", "%a7", "%ps", "%pc",
+];
+const M68K_GNU_FPCR: [&str; 8] = [
+    "",
+    "%fpiar",
+    "%fpsr",
+    "%fpiar/%fpsr",
+    "%fpcr",
+    "%fpiar/%fpcr",
+    "%fpsr/%fpcr",
+    "%fpiar/%fpsr/%fpcr",
+];
+const M68K_GNU_ARCH_MASK: u32 = 0x4000 | 0x10000 | 0x20000; // mcfisa_a|b|c
+const M68K_ERR_INVALID: i32 = -1;
+const M68K_ERR_TABLE: i32 = -2;
+const M68K_ERR_MEMORY: i32 = -3;
+
+struct M68kGnu {
+    buf: [u8; 22],
+    max_fetched: usize,
+    input: [u8; 8],
+}
+impl M68kGnu {
+    fn fetch(&mut self, addr: usize) -> bool {
+        if addr <= self.max_fetched {
+            return true;
+        }
+        // plugin read_memory: delta = max_fetched, length =
+        // addr - max_fetched; served only when delta+length <= 4.
+        if addr > 4 {
+            return false;
+        }
+        self.buf[self.max_fetched..addr].copy_from_slice(&self.input[self.max_fetched..addr]);
+        self.max_fetched = addr;
+        true
+    }
+    fn fetch_arg(&mut self, code: u8, bits: u32) -> i32 {
+        let b = self.buf;
+        let w = |i: usize| ((b[i] as i32) << 8) + b[i + 1] as i32;
+        let val: i32 = match code {
+            b'/' => (b[3] >> 5) as i32,
+            b'G' => (((b[3] >> 3) & 0x2) | ((!b[1] >> 7) & 0x1)) as i32,
+            b'H' => (((b[3] >> 3) & 0x2) | ((b[1] >> 7) & 0x1)) as i32,
+            b']' => (b[0] >> 2) as i32,
+            b'I' => (b[2] >> 1) as i32,
+            b'F' => (b[0] >> 1) as i32,
+            b'f' | b's' => b[1] as i32,
+            b'd' => w(0) >> 9,
+            b'x' => w(0) >> 6,
+            b'k' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                (self.buf[3] >> 4) as i32
+            }
+            b'C' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                self.buf[3] as i32
+            }
+            b'1' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                ((self.buf[2] as i32) << 8 | self.buf[3] as i32) >> 12
+            }
+            b'2' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                ((self.buf[2] as i32) << 8 | self.buf[3] as i32) >> 6
+            }
+            b'3' | b'j' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                (self.buf[2] as i32) << 8 | self.buf[3] as i32
+            }
+            b'4' => {
+                if !self.fetch(5) {
+                    return -1;
+                }
+                ((self.buf[4] as i32) << 8 | self.buf[5] as i32) >> 12
+            }
+            b'5' => {
+                if !self.fetch(5) {
+                    return -1;
+                }
+                ((self.buf[4] as i32) << 8 | self.buf[5] as i32) >> 6
+            }
+            b'6' => {
+                if !self.fetch(5) {
+                    return -1;
+                }
+                (self.buf[4] as i32) << 8 | self.buf[5] as i32
+            }
+            b'7' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                ((self.buf[2] as i32) << 8 | self.buf[3] as i32) >> 7
+            }
+            b'8' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                ((self.buf[2] as i32) << 8 | self.buf[3] as i32) >> 10
+            }
+            b'9' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                ((self.buf[2] as i32) << 8 | self.buf[3] as i32) >> 5
+            }
+            b'e' => (b[1] >> 6) as i32,
+            b'E' => {
+                if !self.fetch(3) {
+                    return -1;
+                }
+                (self.buf[2] >> 1) as i32
+            }
+            b'm' => {
+                (if b[1] & 0x40 != 0 { 0x8 } else { 0 })
+                    | ((b[0] >> 1) & 0x7) as i32
+                    | (if b[3] & 0x80 != 0 { 0x10 } else { 0 })
+            }
+            b'n' => (if b[1] & 0x40 != 0 { 0x8 } else { 0 }) | ((b[0] >> 1) & 0x7) as i32,
+            b'o' => (b[2] >> 4) as i32 | (if b[3] & 0x80 != 0 { 0x10 } else { 0 }),
+            b'M' => (b[1] & 0xf) as i32 | (if b[3] & 0x40 != 0 { 0x10 } else { 0 }),
+            b'N' => (b[3] & 0xf) as i32 | (if b[3] & 0x40 != 0 { 0x10 } else { 0 }),
+            b'h' => (b[2] >> 2) as i32,
+            _ => return -1,
+        };
+        val & ((1i32 << bits) - 1)
+    }
+    fn fetch_arg_e(&mut self, code: u8, bits: u32) -> std::result::Result<i32, i32> {
+        let v = self.fetch_arg(code, bits);
+        if v < 0 { Err(M68K_ERR_MEMORY) } else { Ok(v) }
+    }
+    fn next_byte(&mut self, p: &mut usize) -> std::result::Result<i32, i32> {
+        *p += 2;
+        if !self.fetch(*p) {
+            return Err(M68K_ERR_MEMORY);
+        }
+        Ok(self.buf[*p - 1] as i8 as i32)
+    }
+    fn next_word(&mut self, p: &mut usize) -> std::result::Result<i32, i32> {
+        *p += 2;
+        if !self.fetch(*p) {
+            return Err(M68K_ERR_MEMORY);
+        }
+        let v = ((self.buf[*p - 2] as i32) << 8) + self.buf[*p - 1] as i32;
+        Ok((v ^ 0x8000) - 0x8000)
+    }
+    fn next_long(&mut self, p: &mut usize) -> std::result::Result<i64, i32> {
+        *p += 4;
+        if !self.fetch(*p) {
+            return Err(M68K_ERR_MEMORY);
+        }
+        let v = u32::from_be_bytes([
+            self.buf[*p - 4],
+            self.buf[*p - 3],
+            self.buf[*p - 2],
+            self.buf[*p - 1],
+        ]);
+        Ok(v as i32 as i64)
+    }
+    fn next_ulong(&mut self, p: &mut usize) -> std::result::Result<u32, i32> {
+        *p += 4;
+        if !self.fetch(*p) {
+            return Err(M68K_ERR_MEMORY);
+        }
+        Ok(u32::from_be_bytes([
+            self.buf[*p - 4],
+            self.buf[*p - 3],
+            self.buf[*p - 2],
+            self.buf[*p - 1],
+        ]))
+    }
+    fn print_base(&self, regno: i32, disp: u64, out: &mut String) {
+        if regno == -1 {
+            out.push_str(&format!("%pc@(0x{disp:08x}"));
+        } else if regno == -2 {
+            out.push_str(&format!("@({disp:016x}"));
+        } else if regno == -3 {
+            out.push_str(&format!("%zpc@({disp:016x}"));
+        } else {
+            out.push_str(&format!("{}@({disp:016x}", M68K_GNU_REG[regno as usize]));
+        }
+    }
+    fn print_indexed(
+        &mut self,
+        mut basereg: i32,
+        p0: usize,
+        addr: u64,
+        out: &mut String,
+    ) -> std::result::Result<usize, i32> {
+        let mut p = p0;
+        let word = self.next_word(&mut p)?;
+        let scales = ["", ":2", ":4", ":8"];
+        let mut idx = format!(
+            "{}:{}{}",
+            M68K_GNU_REG[((word >> 12) & 0xf) as usize],
+            if word & 0x800 != 0 { 'l' } else { 'w' },
+            scales[((word >> 9) & 3) as usize]
+        );
+        if word & 0x100 == 0 {
+            let mut base_disp = (word & 0xff) as i64;
+            if base_disp & 0x80 != 0 {
+                base_disp -= 0x100;
+            }
+            let disp = if basereg == -1 {
+                addr.wrapping_add(base_disp as u64)
+            } else {
+                base_disp as u64
+            };
+            self.print_base(basereg, disp, out);
+            out.push_str(&format!(",{idx})"));
+            return Ok(p);
+        }
+        if word & 0o200 != 0 {
+            basereg = if basereg == -1 { -3 } else { -2 };
+        }
+        if word & 0o100 != 0 {
+            idx.clear();
+        }
+        let mut base_disp: i64 = 0;
+        match (word >> 4) & 3 {
+            2 => base_disp = self.next_word(&mut p)? as i64,
+            3 => base_disp = self.next_long(&mut p)?,
+            _ => {}
+        }
+        let disp = if basereg == -1 {
+            addr.wrapping_add(base_disp as u64)
+        } else {
+            base_disp as u64
+        };
+        if word & 7 == 0 {
+            self.print_base(basereg, disp, out);
+            if !idx.is_empty() {
+                out.push_str(&format!(",{idx}"));
+            }
+            out.push(')');
+            return Ok(p);
+        }
+        let mut outer_disp: i64 = 0;
+        match word & 3 {
+            2 => outer_disp = self.next_word(&mut p)? as i64,
+            3 => outer_disp = self.next_long(&mut p)?,
+            _ => {}
+        }
+        self.print_base(basereg, disp, out);
+        if word & 4 == 0 && !idx.is_empty() {
+            out.push_str(&format!(",{idx}"));
+            idx.clear();
+        }
+        out.push_str(&format!(")@({:016x}", outer_disp as u64));
+        if !idx.is_empty() {
+            out.push_str(&format!(",{idx}"));
+        }
+        out.push(')');
+        Ok(p)
+    }
+    fn print_arg(
+        &mut self,
+        d: &[u8],
+        p0: usize,
+        addr: u64,
+        out: &mut String,
+    ) -> std::result::Result<usize, i32> {
+        let mut place = d[1];
+        let mut p = p0;
+        match d[0] {
+            b'c' => {
+                let val = self.fetch_arg_e(place, 2)?;
+                out.push_str(["nc", "dc", "ic", "bc"][val as usize]);
+            }
+            b'a' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("{}@", M68K_GNU_REG[val as usize + 8]));
+            }
+            b'_' => {
+                let uval = self.next_ulong(&mut p)?;
+                out.push_str(&format!("0x{uval:08x}"));
+            }
+            b'C' => out.push_str("%ccr"),
+            b'S' => out.push_str("%sr"),
+            b'U' => out.push_str("%usp"),
+            b'E' => out.push_str("%acc"),
+            b'G' => out.push_str("%macsr"),
+            b'H' => out.push_str("%mask"),
+            b'J' => {
+                const NAMES: &[(&str, i32)] = &[
+                    ("%sfc", 0x000),
+                    ("%dfc", 0x001),
+                    ("%cacr", 0x002),
+                    ("%tc", 0x003),
+                    ("%itt0", 0x004),
+                    ("%itt1", 0x005),
+                    ("%dtt0", 0x006),
+                    ("%dtt1", 0x007),
+                    ("%buscr", 0x008),
+                    ("%rgpiobar", 0x009),
+                    ("%acr4", 0x00c),
+                    ("%acr5", 0x00d),
+                    ("%acr6", 0x00e),
+                    ("%acr7", 0x00f),
+                    ("%usp", 0x800),
+                    ("%vbr", 0x801),
+                    ("%caar", 0x802),
+                    ("%msp", 0x803),
+                    ("%isp", 0x804),
+                    ("%pc", 0x80f),
+                    ("%rambar0", 0xc04),
+                    ("%rambar1", 0xc05),
+                    ("%mbar0", 0xc0e),
+                    ("%mbar1", 0xc0f),
+                    ("%mmusr", 0x805),
+                    ("%urp", 0x806),
+                    ("%srp", 0x807),
+                    ("%pcr", 0x808),
+                    ("%cac", 0xffe),
+                    ("%mbo", 0xfff),
+                ];
+                const NAMES_V4E: &[(&str, i32)] = &[
+                    ("%asid", 0x003),
+                    ("%acr0", 0x004),
+                    ("%acr1", 0x005),
+                    ("%acr2", 0x006),
+                    ("%acr3", 0x007),
+                    ("%mmubar", 0x008),
+                ];
+                let val = self.fetch_arg_e(place, 12)?;
+                // arch_mask always has mcfisa_b|mcfisa_c set.
+                if let Some((name, _)) = NAMES_V4E.iter().rev().find(|(_, v)| *v == val) {
+                    out.push_str(name);
+                } else if let Some((name, _)) = NAMES.iter().rev().find(|(_, v)| *v == val) {
+                    out.push_str(name);
+                } else {
+                    out.push_str(&format!("0x{val:x}"));
+                }
+            }
+            b'Q' => {
+                let mut val = self.fetch_arg_e(place, 3)?;
+                if val == 0 && place != b's' {
+                    val = 8;
+                }
+                out.push_str(&format!("#{val}"));
+            }
+            b'x' => {
+                let mut val = self.fetch_arg_e(place, 3)?;
+                if val == 0 {
+                    val = -1;
+                }
+                out.push_str(&format!("#{val}"));
+            }
+            b'j' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("#{}", val + 1));
+            }
+            b'K' => {
+                let val = self.fetch_arg_e(place, 9)?;
+                out.push_str(&format!("#{val}"));
+            }
+            b'M' => {
+                if place == b'h' {
+                    let val = self.fetch_arg_e(place, 1)?;
+                    out.push_str(["<<", ">>"][val as usize]);
+                } else {
+                    let mut val = self.fetch_arg_e(place, 8)?;
+                    if val & 0x80 != 0 {
+                        val -= 0x100;
+                    }
+                    out.push_str(&format!("#{val}"));
+                }
+            }
+            b'T' => {
+                let val = self.fetch_arg_e(place, 4)?;
+                out.push_str(&format!("#{val}"));
+            }
+            b'D' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(M68K_GNU_REG[val as usize]);
+            }
+            b'A' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(M68K_GNU_REG[val as usize + 8]);
+            }
+            b'R' => {
+                let val = self.fetch_arg_e(place, 4)?;
+                out.push_str(M68K_GNU_REG[val as usize]);
+            }
+            b'r' => {
+                let regno = self.fetch_arg_e(place, 4)?;
+                if regno > 7 {
+                    out.push_str(&format!("{}@", M68K_GNU_REG[regno as usize]));
+                } else {
+                    out.push_str(&format!("@({})", M68K_GNU_REG[regno as usize]));
+                }
+            }
+            b'F' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("%fp{val}"));
+            }
+            b'O' => {
+                let val = self.fetch_arg_e(place, 6)?;
+                if val & 0x20 != 0 {
+                    out.push_str(M68K_GNU_REG[(val & 7) as usize]);
+                } else {
+                    out.push_str(&format!("{val}"));
+                }
+            }
+            b'+' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("{}@+", M68K_GNU_REG[val as usize + 8]));
+            }
+            b'-' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("{}@-", M68K_GNU_REG[val as usize + 8]));
+            }
+            b'k' => {
+                if place == b'k' {
+                    let val = self.fetch_arg_e(place, 3)?;
+                    out.push_str(&format!("{{{}}}", M68K_GNU_REG[val as usize]));
+                } else if place == b'C' {
+                    let mut val = self.fetch_arg_e(place, 7)?;
+                    if val > 63 {
+                        val -= 128;
+                    }
+                    out.push_str(&format!("{{#{val}}}"));
+                } else {
+                    return Err(M68K_ERR_INVALID);
+                }
+            }
+            b'#' | b'^' => {
+                let mut p1 = if d[0] == b'#' { 2 } else { 4 };
+                let val: i64 = match place {
+                    b's' => self.fetch_arg_e(place, 4)? as i64,
+                    b'C' => self.fetch_arg_e(place, 7)? as i64,
+                    b'8' => self.fetch_arg_e(place, 3)? as i64,
+                    b'3' => self.fetch_arg_e(place, 8)? as i64,
+                    b'b' => self.next_byte(&mut p1)? as i64,
+                    b'w' | b'W' => self.next_word(&mut p1)? as i64,
+                    b'l' => self.next_long(&mut p1)?,
+                    _ => return Err(M68K_ERR_TABLE),
+                };
+                out.push_str(&format!("#{val}"));
+            }
+            b'B' => {
+                let disp: i64 = match place {
+                    b'b' => self.next_byte(&mut p)? as i64,
+                    b'B' => self.buf[1] as i8 as i64,
+                    b'w' | b'W' => self.next_word(&mut p)? as i64,
+                    b'l' | b'L' | b'C' => self.next_long(&mut p)?,
+                    b'g' => {
+                        let mut q = 0usize;
+                        let d0 = self.next_byte(&mut q)?;
+                        if d0 == 0 {
+                            self.next_word(&mut p)? as i64
+                        } else if d0 == -1 {
+                            self.next_long(&mut p)?
+                        } else {
+                            d0 as i64
+                        }
+                    }
+                    b'c' => {
+                        if self.buf[1] & 0x40 != 0 {
+                            self.next_long(&mut p)?
+                        } else {
+                            self.next_word(&mut p)? as i64
+                        }
+                    }
+                    _ => return Err(M68K_ERR_TABLE),
+                };
+                out.push_str(&format!("0x{:08x}", addr.wrapping_add(disp as u64)));
+            }
+            b'd' => {
+                let val = self.next_word(&mut p)?;
+                let val1 = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("{}@({val})", M68K_GNU_REG[val1 as usize + 8]));
+            }
+            b's' => {
+                let val = self.fetch_arg_e(place, 3)?;
+                out.push_str(M68K_GNU_FPCR[val as usize]);
+            }
+            b'e' => {
+                let val = self.fetch_arg_e(place, 2)?;
+                out.push_str(&format!("%acc{val}"));
+            }
+            b'g' => {
+                let val = self.fetch_arg_e(place, 1)?;
+                out.push_str(if val == 0 { "%accext01" } else { "%accext23" });
+            }
+            b'i' => {
+                let val = self.fetch_arg_e(place, 2)?;
+                match val {
+                    1 => out.push_str("<<"),
+                    3 => out.push_str(">>"),
+                    _ => return Err(M68K_ERR_INVALID),
+                }
+            }
+            b'I' => {
+                let val = self.fetch_arg(b'd', 3);
+                if val < 0 {
+                    return Err(M68K_ERR_MEMORY);
+                }
+                if val != 1 {
+                    out.push_str(&format!("(cpid={val}) "));
+                }
+            }
+            b'4' | b'*' | b'~' | b'%' | b';' | b'@' | b'!' | b'$' | b'?' | b'/' | b'&' | b'|'
+            | b'<' | b'>' | b'm' | b'n' | b'o' | b'p' | b'q' | b'v' | b'b' | b'w' | b'y' | b'z' => {
+                let mut val = if place == b'd' {
+                    let v = self.fetch_arg(b'x', 6);
+                    if v < 0 {
+                        return Err(M68K_ERR_MEMORY);
+                    }
+                    ((v & 7) << 3) + ((v >> 3) & 7)
+                } else {
+                    let v = self.fetch_arg(b's', 6);
+                    if v < 0 {
+                        return Err(M68K_ERR_MEMORY);
+                    }
+                    v
+                };
+                if !m68k_gnu_valid_ea(d[0], val) {
+                    return Err(M68K_ERR_INVALID);
+                }
+                let regno = (val & 7) + 8;
+                let regname = M68K_GNU_REG[regno as usize];
+                match val >> 3 {
+                    0 => out.push_str(M68K_GNU_REG[val as usize]),
+                    1 => out.push_str(regname),
+                    2 => out.push_str(&format!("{regname}@")),
+                    3 => out.push_str(&format!("{regname}@+")),
+                    4 => out.push_str(&format!("{regname}@-")),
+                    5 => {
+                        val = self.next_word(&mut p)?;
+                        out.push_str(&format!("{regname}@({val})"));
+                    }
+                    6 => {
+                        p = self.print_indexed(regno, p, addr, out)?;
+                    }
+                    7 => match val & 7 {
+                        0 => {
+                            val = self.next_word(&mut p)?;
+                            out.push_str(&format!("0x{:08x}", val as i64 as u64));
+                        }
+                        1 => {
+                            let uval = self.next_ulong(&mut p)?;
+                            out.push_str(&format!("0x{uval:08x}"));
+                        }
+                        2 => {
+                            val = self.next_word(&mut p)?;
+                            out.push_str(&format!(
+                                "%pc@(0x{:08x})",
+                                addr.wrapping_add(val as i64 as u64)
+                            ));
+                        }
+                        3 => {
+                            p = self.print_indexed(-1, p, addr, out)?;
+                        }
+                        4 => {
+                            // Float immediates fetch 4/8/12 bytes
+                            // past p >= 2, always past the plugin's
+                            // 4-byte read limit: memory error.
+                            let (val, flt): (i64, bool) = match place {
+                                b'b' => (self.next_byte(&mut p)? as i64, false),
+                                b'w' => (self.next_word(&mut p)? as i64, false),
+                                b'l' => (self.next_long(&mut p)?, false),
+                                b'f' | b'F' | b'x' | b'p' => {
+                                    let n = match place {
+                                        b'f' => 4,
+                                        b'F' => 8,
+                                        _ => 12,
+                                    };
+                                    p += n;
+                                    if !self.fetch(p) {
+                                        return Err(M68K_ERR_MEMORY);
+                                    }
+                                    (0, true)
+                                }
+                                _ => return Err(M68K_ERR_INVALID),
+                            };
+                            if flt {
+                                out.push_str("#0e0");
+                            } else {
+                                out.push_str(&format!("#{val}"));
+                            }
+                        }
+                        _ => return Err(M68K_ERR_INVALID),
+                    },
+                    _ => unreachable!(),
+                }
+                if place == b'/' {
+                    let v = self.fetch_arg_e(place, 1)?;
+                    if v != 0 {
+                        out.push('&');
+                    }
+                }
+            }
+            b'L' | b'l' => {
+                if place == b'w' {
+                    let mut p1 = 2usize;
+                    let mut val = self.next_word(&mut p1)? & 0xffff;
+                    if p1 > p {
+                        p = p1;
+                    }
+                    if val == 0 {
+                        out.push_str("#0");
+                    } else {
+                        if d[0] == b'l' {
+                            let mut newval = 0;
+                            for regno in 0..16 {
+                                if val & (0x8000 >> regno) != 0 {
+                                    newval |= 1 << regno;
+                                }
+                            }
+                            val = newval;
+                        }
+                        val &= 0xffff;
+                        let mut doneany = false;
+                        let mut regno = 0i32;
+                        while regno < 16 {
+                            if val & (1 << regno) != 0 {
+                                if doneany {
+                                    out.push('/');
+                                }
+                                doneany = true;
+                                out.push_str(M68K_GNU_REG[regno as usize]);
+                                let first = regno;
+                                while val & (1 << (regno + 1)) != 0 {
+                                    regno += 1;
+                                }
+                                if regno > first {
+                                    out.push_str(&format!("-{}", M68K_GNU_REG[regno as usize]));
+                                }
+                            }
+                            regno += 1;
+                        }
+                    }
+                } else if place == b'3' {
+                    let mut val = self.fetch_arg_e(place, 8)?;
+                    if val == 0 {
+                        out.push_str("#0");
+                    } else {
+                        if d[0] == b'l' {
+                            let mut newval = 0;
+                            for regno in 0..8 {
+                                if val & (0x80 >> regno) != 0 {
+                                    newval |= 1 << regno;
+                                }
+                            }
+                            val = newval;
+                        }
+                        val &= 0xff;
+                        let mut doneany = false;
+                        let mut regno = 0i32;
+                        while regno < 8 {
+                            if val & (1 << regno) != 0 {
+                                if doneany {
+                                    out.push('/');
+                                }
+                                doneany = true;
+                                out.push_str(&format!("%fp{regno}"));
+                                let first = regno;
+                                while val & (1 << (regno + 1)) != 0 {
+                                    regno += 1;
+                                }
+                                if regno > first {
+                                    out.push_str(&format!("-%fp{regno}"));
+                                }
+                            }
+                            regno += 1;
+                        }
+                    }
+                } else if place == b'8' {
+                    let val = self.fetch_arg_e(place, 3)?;
+                    out.push_str(M68K_GNU_FPCR[val as usize]);
+                } else {
+                    return Err(M68K_ERR_TABLE);
+                }
+            }
+            b'X' | b'Y' | b'Z' | b'W' | b'0' | b'1' | b'2' | b'3' => {
+                if d[0] == b'X' {
+                    place = b'8';
+                }
+                let val = self.fetch_arg_e(place, 5)?;
+                let name = match val {
+                    2 => Some("%tt0"),
+                    3 => Some("%tt1"),
+                    0x10 => Some("%tc"),
+                    0x11 => Some("%drp"),
+                    0x12 => Some("%srp"),
+                    0x13 => Some("%crp"),
+                    0x14 => Some("%cal"),
+                    0x15 => Some("%val"),
+                    0x16 => Some("%scc"),
+                    0x17 => Some("%ac"),
+                    0x18 => Some("%psr"),
+                    0x19 => Some("%pcsr"),
+                    0x1c | 0x1d => {
+                        let break_reg = (self.buf[3] >> 2) & 7;
+                        out.push_str(&format!(
+                            "{}{break_reg}",
+                            if val == 0x1c { "%bad" } else { "%bac" }
+                        ));
+                        None
+                    }
+                    _ => {
+                        out.push_str(&format!("<mmu register {val}>"));
+                        None
+                    }
+                };
+                if let Some(name) = name {
+                    out.push_str(name);
+                }
+            }
+            b'f' => {
+                let fc = self.fetch_arg_e(place, 5)?;
+                match fc {
+                    1 => out.push_str("%dfc"),
+                    0 => out.push_str("%sfc"),
+                    _ => out.push_str(&format!("<function code {fc}>")),
+                }
+            }
+            b'V' => out.push_str("%val"),
+            b't' => {
+                let level = self.fetch_arg_e(place, 3)?;
+                out.push_str(&format!("{level}"));
+            }
+            b'u' => {
+                let mut reg = self.fetch_arg_e(place, 5)?;
+                let mut upper = false;
+                if reg & 0x10 != 0 {
+                    upper = true;
+                    reg &= 0xf;
+                }
+                out.push_str(&format!(
+                    "{}{}",
+                    M68K_GNU_REG_HALF[reg as usize],
+                    if upper { "u" } else { "l" }
+                ));
+            }
+            _ => return Err(M68K_ERR_TABLE),
+        }
+        Ok(p - p0)
+    }
+    fn match_insn(
+        &mut self,
+        base: u64,
+        opc: &(&str, u32, u32, &str, u32),
+    ) -> std::result::Result<Option<(String, usize)>, i32> {
+        let args = opc.3.strip_prefix('.').unwrap_or(opc.3);
+        let ab = args.as_bytes();
+        let mut p = 2usize;
+        for d in ab.chunks(2) {
+            if d[0] == b'#' {
+                if d[1] == b'l' && p < 6 {
+                    p = 6;
+                } else if p < 4 && d[1] != b'C' && d[1] != b'8' {
+                    p = 4;
+                }
+            }
+            if (d[0] == b'L' || d[0] == b'l') && d[1] == b'w' && p < 4 {
+                p = 4;
+            }
+            match d[1] {
+                b'1' | b'2' | b'3' | b'7' | b'8' | b'9' | b'i' => {
+                    if p < 4 {
+                        p = 4;
+                    }
+                }
+                b'4' | b'5' | b'6' if p < 6 => {
+                    p = 6;
+                }
+                _ => {}
+            }
+        }
+        if p < 4 && opc.2 & 0xffff != 0 {
+            p = 4;
+        }
+        if p < 6 && opc.2 & 0xffff == 0xffff && ab.len() >= 2 && ab[0] == b'#' && ab[1] == b'w' {
+            p = 6;
+            if !self.fetch(p) {
+                return Err(-1);
+            }
+            self.buf[2] = self.buf[4];
+            self.buf[3] = self.buf[5];
+        }
+        if !self.fetch(p) {
+            return Err(-1);
+        }
+        let save_p = p;
+        let mut sink = String::new();
+        for d in ab.chunks(2) {
+            match self.print_arg(d, p, base.wrapping_add(p as u64), &mut sink) {
+                Ok(eaten) => p += eaten,
+                Err(M68K_ERR_INVALID) => return Ok(None),
+                Err(M68K_ERR_MEMORY) => return Err(-1),
+                Err(_) => {
+                    return Ok(Some((
+                        format!("<internal error in opcode table: {} {}>\n", opc.0, opc.3),
+                        2,
+                    )));
+                }
+            }
+        }
+        p = save_p;
+        let mut out = String::from(opc.0);
+        if !ab.is_empty() {
+            out.push(' ');
+        }
+        for (i, d) in ab.chunks(2).enumerate() {
+            let eaten = self
+                .print_arg(d, p, base.wrapping_add(p as u64), &mut out)
+                .unwrap_or(0);
+            p += eaten;
+            let next = ab.get((i + 1) * 2);
+            if let Some(&next0) = next
+                && d[0] != b'I'
+                && next0 != b'k'
+            {
+                out.push(',');
+            }
+        }
+        Ok(Some((out, p)))
+    }
+}
+fn m68k_gnu_valid_ea(code: u8, val: i32) -> bool {
+    // mask bits in m68k_valid_ea order: modes 0..6, 7.0..7.4
+    let mask: u32 = match code {
+        b'*' => 0b111111111111,
+        b'~' => 0b000111111100,
+        b'%' => 0b000111111111,
+        b';' => 0b111111111101,
+        b'@' => 0b011111111101,
+        b'!' => 0b011111100100,
+        b'&' => 0b000111100100,
+        b'$' => 0b000111111101,
+        b'?' => 0b000111100101,
+        b'/' => 0b011111100101,
+        b'|' => 0b011111100100,
+        b'>' => 0b000111110100,
+        b'<' => 0b011111101100,
+        b'm' => 0b000000011111,
+        b'n' => 0b001000100000,
+        b'o' => 0b110111000000,
+        b'p' => 0b000000111111,
+        b'q' => 0b000000111101,
+        b'v' => 0b000110111101,
+        b'b' => 0b001000111101,
+        b'w' => 0b001000111100,
+        b'y' => 0b000000100100,
+        b'z' => 0b001000100100,
+        b'4' => 0b000000111100,
+        _ => return false,
+    };
+    let mut mode = (val >> 3) & 7;
+    if mode == 7 {
+        mode += val & 7;
+    }
+    mask & (1 << mode) != 0
+}
+fn decode_m68k_gnu(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let mut input = [0u8; 8];
+    let n = bytes.len().min(8);
+    input[..n].copy_from_slice(&bytes[..n]);
+    let mut st = M68kGnu {
+        buf: [0; 22],
+        max_fetched: 0,
+        input,
+    };
+    // FETCH_DATA(buffer + 2) always succeeds (zero-padded input).
+    st.fetch(2);
+    let major = (st.buf[0] >> 4) & 15;
+    let mut result: Option<(String, usize)> = None;
+    for opc in M68K_GNU_OPC.iter() {
+        if (opc.1 >> 28) & 15 != major as u32 {
+            continue;
+        }
+        let (opcode, mask) = (opc.1, opc.2);
+        let args = opc.3.strip_prefix('.').unwrap_or(opc.3);
+        let ab = args.as_bytes();
+        let matched = (st.buf[0] & (mask >> 24) as u8) == (opcode >> 24) as u8
+            && (st.buf[1] & (mask >> 16) as u8) == (opcode >> 16) as u8
+            && (mask & 0xffff == 0
+                || (st.fetch(4)
+                    && (st.buf[2] & (mask >> 8) as u8) == (opcode >> 8) as u8
+                    && (st.buf[3] & mask as u8) == opcode as u8))
+            && opc.4 & M68K_GNU_ARCH_MASK != 0;
+        if !matched {
+            continue;
+        }
+        if ab.chunks(2).any(|d| d[1] == b'D') {
+            continue;
+        }
+        if ab.chunks(2).any(|d| d[1] == b't') {
+            continue;
+        }
+        let mut skip = false;
+        for d in ab.chunks(2) {
+            if d[0] == b's' && d[1] == b'8' {
+                let val = st.fetch_arg(d[1], 3);
+                if val < 0 {
+                    // scan returns 0: .short
+                    return Ok(m68k_gnu_short(bytes, base, &st));
+                }
+                if val & (val - 1) != 0 {
+                    skip = true;
+                    break;
+                }
+            }
+        }
+        if skip {
+            continue;
+        }
+        for d in ab.chunks(2) {
+            if d[0] == b'I' && st.fetch_arg(b'd', 3) != 1 {
+                skip = true;
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
+        match st.match_insn(base, opc) {
+            Ok(Some(r)) => {
+                result = Some(r);
+                break;
+            }
+            Ok(None) => continue,
+            Err(_) => {
+                return Ok(Instruction::new(base, bytes[..1].to_vec(), "invalid", ""));
+            }
+        }
+    }
+    let (text, size) = match result {
+        Some(r) => r,
+        None => {
+            return Ok(m68k_gnu_short(bytes, base, &st));
+        }
+    };
+    // Plugin: all-0xff input (over min(len, size)) is `breakpoint`.
+    let left = bytes.len().min(size);
+    if left > 0 && bytes[..left].iter().all(|&b| b == 0xff) {
+        return Ok(Instruction::new(
+            base,
+            m68k_gnu_raw(bytes, size),
+            "breakpoint",
+            "",
+        ));
+    }
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) => (m.to_string(), o.to_string()),
+        None => (text, String::new()),
+    };
+    Ok(Instruction::new(
+        base,
+        m68k_gnu_raw(bytes, size),
+        mnemonic,
+        operands,
+    ))
+}
+fn m68k_gnu_raw(bytes: &[u8], size: usize) -> Vec<u8> {
+    let mut raw = bytes[..size.min(bytes.len())].to_vec();
+    raw.resize(size, 0);
+    raw
+}
+fn m68k_gnu_short(bytes: &[u8], base: u64, st: &M68kGnu) -> Instruction {
+    let left = bytes.len().min(2);
+    if left > 0 && bytes[..left].iter().all(|&b| b == 0xff) {
+        return Instruction::new(base, m68k_gnu_raw(bytes, 2), "breakpoint", "");
+    }
+    Instruction::new(
+        base,
+        m68k_gnu_raw(bytes, 2),
+        ".short",
+        format!("0x{:04x}", ((st.buf[0] as u16) << 8) + st.buf[1] as u16),
+    )
+}
+type M68kGnuOpc = (&'static str, u32, u32, &'static str, u32);
+static M68K_GNU_OPC: &[M68kGnuOpc] = &[
+    ("abcd", 0xc1000000, 0xf1f80000, "DsDd", 0x33f),
+    ("abcd", 0xc1080000, 0xf1f80000, "-s-d", 0x33f),
+    ("addaw", 0xd0c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("addal", 0xd1c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("addib", 0x06000000, 0xffc00000, "#b$s", 0x33f),
+    ("addiw", 0x06400000, 0xffc00000, "#w$s", 0x33f),
+    ("addil", 0x06800000, 0xffc00000, "#l$s", 0x33f),
+    ("addil", 0x06800000, 0xffc00000, "#lDs", 0x4000),
+    ("addqb", 0x50000000, 0xf1c00000, "Qd$b", 0x33f),
+    ("addqw", 0x50400000, 0xf1c00000, "Qd%w", 0x33f),
+    ("addql", 0x50800000, 0xf1c00000, "Qd%l", 0x433f),
+    ("addb", 0x50000000, 0xf1c00000, "Qd$b", 0x33f),
+    ("addb", 0x06000000, 0xffc00000, "#b$s", 0x33f),
+    ("addb", 0xd0000000, 0xf1c00000, ";bDd", 0x33f),
+    ("addb", 0xd1000000, 0xf1c00000, "Dd~b", 0x33f),
+    ("addw", 0x50400000, 0xf1c00000, "Qd%w", 0x33f),
+    ("addw", 0xd0c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("addw", 0x06400000, 0xffc00000, "#w$s", 0x33f),
+    ("addw", 0xd0400000, 0xf1c00000, "*wDd", 0x33f),
+    ("addw", 0xd1400000, 0xf1c00000, "Dd~w", 0x33f),
+    ("addl", 0x50800000, 0xf1c00000, "Qd%l", 0x433f),
+    ("addl", 0x06800000, 0xffc00000, "#l$s", 0x33f),
+    ("addl", 0x06800000, 0xffc00000, "#lDs", 0x4000),
+    ("addl", 0xd1c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("addl", 0xd0800000, 0xf1c00000, "*lDd", 0x433f),
+    ("addl", 0xd1800000, 0xf1c00000, "Dd~l", 0x433f),
+    ("addxb", 0xd1000000, 0xf1f80000, "DsDd", 0x33f),
+    ("addxb", 0xd1080000, 0xf1f80000, "-s-d", 0x33f),
+    ("addxw", 0xd1400000, 0xf1f80000, "DsDd", 0x33f),
+    ("addxw", 0xd1480000, 0xf1f80000, "-s-d", 0x33f),
+    ("addxl", 0xd1800000, 0xf1f80000, "DsDd", 0x433f),
+    ("addxl", 0xd1880000, 0xf1f80000, "-s-d", 0x33f),
+    ("andib", 0x02000000, 0xffc00000, "#b$s", 0x33f),
+    ("andib", 0x023c0000, 0xffff0000, "#bCs", 0x33f),
+    ("andiw", 0x02400000, 0xffc00000, "#w$s", 0x33f),
+    ("andiw", 0x027c0000, 0xffff0000, "#wSs", 0x33f),
+    ("andil", 0x02800000, 0xffc00000, "#l$s", 0x33f),
+    ("andil", 0x02800000, 0xffc00000, "#lDs", 0x4000),
+    ("andi", 0x02400000, 0xffc00000, "#w$s", 0x33f),
+    ("andi", 0x023c0000, 0xffff0000, "#bCs", 0x33f),
+    ("andi", 0x027c0000, 0xffff0000, "#wSs", 0x33f),
+    ("andb", 0x02000000, 0xffc00000, "#b$s", 0x33f),
+    ("andb", 0x023c0000, 0xffff0000, "#bCs", 0x33f),
+    ("andb", 0xc0000000, 0xf1c00000, ";bDd", 0x33f),
+    ("andb", 0xc1000000, 0xf1c00000, "Dd~b", 0x33f),
+    ("andw", 0x02400000, 0xffc00000, "#w$s", 0x33f),
+    ("andw", 0x027c0000, 0xffff0000, "#wSs", 0x33f),
+    ("andw", 0xc0400000, 0xf1c00000, ";wDd", 0x33f),
+    ("andw", 0xc1400000, 0xf1c00000, "Dd~w", 0x33f),
+    ("andl", 0x02800000, 0xffc00000, "#l$s", 0x33f),
+    ("andl", 0x02800000, 0xffc00000, "#lDs", 0x4000),
+    ("andl", 0xc0800000, 0xf1c00000, ";lDd", 0x433f),
+    ("andl", 0xc1800000, 0xf1c00000, "Dd~l", 0x433f),
+    ("and", 0x02400000, 0xffc00000, "#w$w", 0x33f),
+    ("and", 0x023c0000, 0xffff0000, "#bCs", 0x33f),
+    ("and", 0x027c0000, 0xffff0000, "#wSs", 0x33f),
+    ("and", 0xc0400000, 0xf1c00000, ";wDd", 0x33f),
+    ("and", 0xc1400000, 0xf1c00000, "Dd~w", 0x33f),
+    ("aslb", 0xe1000000, 0xf1f80000, "QdDs", 0x33f),
+    ("aslb", 0xe1200000, 0xf1f80000, "DdDs", 0x33f),
+    ("aslw", 0xe1400000, 0xf1f80000, "QdDs", 0x33f),
+    ("aslw", 0xe1600000, 0xf1f80000, "DdDs", 0x33f),
+    ("aslw", 0xe1c00000, 0xffc00000, "~s", 0x33f),
+    ("asll", 0xe1800000, 0xf1f80000, "QdDs", 0x433f),
+    ("asll", 0xe1a00000, 0xf1f80000, "DdDs", 0x433f),
+    ("asrb", 0xe0000000, 0xf1f80000, "QdDs", 0x33f),
+    ("asrb", 0xe0200000, 0xf1f80000, "DdDs", 0x33f),
+    ("asrw", 0xe0400000, 0xf1f80000, "QdDs", 0x33f),
+    ("asrw", 0xe0600000, 0xf1f80000, "DdDs", 0x33f),
+    ("asrw", 0xe0c00000, 0xffc00000, "~s", 0x33f),
+    ("asrl", 0xe0800000, 0xf1f80000, "QdDs", 0x433f),
+    ("asrl", 0xe0a00000, 0xf1f80000, "DdDs", 0x433f),
+    ("bhiw", 0x62000000, 0xffff0000, "BW", 0x433f),
+    ("blsw", 0x63000000, 0xffff0000, "BW", 0x433f),
+    ("bccw", 0x64000000, 0xffff0000, "BW", 0x433f),
+    ("bcsw", 0x65000000, 0xffff0000, "BW", 0x433f),
+    ("bnew", 0x66000000, 0xffff0000, "BW", 0x433f),
+    ("beqw", 0x67000000, 0xffff0000, "BW", 0x433f),
+    ("bvcw", 0x68000000, 0xffff0000, "BW", 0x433f),
+    ("bvsw", 0x69000000, 0xffff0000, "BW", 0x433f),
+    ("bplw", 0x6a000000, 0xffff0000, "BW", 0x433f),
+    ("bmiw", 0x6b000000, 0xffff0000, "BW", 0x433f),
+    ("bgew", 0x6c000000, 0xffff0000, "BW", 0x433f),
+    ("bltw", 0x6d000000, 0xffff0000, "BW", 0x433f),
+    ("bgtw", 0x6e000000, 0xffff0000, "BW", 0x433f),
+    ("blew", 0x6f000000, 0xffff0000, "BW", 0x433f),
+    ("bhil", 0x62ff0000, 0xffff0000, "BL", 0x3033c),
+    ("blsl", 0x63ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bccl", 0x64ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bcsl", 0x65ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bnel", 0x66ff0000, 0xffff0000, "BL", 0x3033c),
+    ("beql", 0x67ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bvcl", 0x68ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bvsl", 0x69ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bpll", 0x6aff0000, 0xffff0000, "BL", 0x3033c),
+    ("bmil", 0x6bff0000, 0xffff0000, "BL", 0x3033c),
+    ("bgel", 0x6cff0000, 0xffff0000, "BL", 0x3033c),
+    ("bltl", 0x6dff0000, 0xffff0000, "BL", 0x3033c),
+    ("bgtl", 0x6eff0000, 0xffff0000, "BL", 0x3033c),
+    ("blel", 0x6fff0000, 0xffff0000, "BL", 0x3033c),
+    ("bhis", 0x62000000, 0xff000000, "BB", 0x433f),
+    ("blss", 0x63000000, 0xff000000, "BB", 0x433f),
+    ("bccs", 0x64000000, 0xff000000, "BB", 0x433f),
+    ("bcss", 0x65000000, 0xff000000, "BB", 0x433f),
+    ("bnes", 0x66000000, 0xff000000, "BB", 0x433f),
+    ("beqs", 0x67000000, 0xff000000, "BB", 0x433f),
+    ("bvcs", 0x68000000, 0xff000000, "BB", 0x433f),
+    ("bvss", 0x69000000, 0xff000000, "BB", 0x433f),
+    ("bpls", 0x6a000000, 0xff000000, "BB", 0x433f),
+    ("bmis", 0x6b000000, 0xff000000, "BB", 0x433f),
+    ("bges", 0x6c000000, 0xff000000, "BB", 0x433f),
+    ("blts", 0x6d000000, 0xff000000, "BB", 0x433f),
+    ("bgts", 0x6e000000, 0xff000000, "BB", 0x433f),
+    ("bles", 0x6f000000, 0xff000000, "BB", 0x433f),
+    ("jhi", 0x62000000, 0xff000000, "Bg", 0x433f),
+    ("jls", 0x63000000, 0xff000000, "Bg", 0x433f),
+    ("jcc", 0x64000000, 0xff000000, "Bg", 0x433f),
+    ("jcs", 0x65000000, 0xff000000, "Bg", 0x433f),
+    ("jne", 0x66000000, 0xff000000, "Bg", 0x433f),
+    ("jeq", 0x67000000, 0xff000000, "Bg", 0x433f),
+    ("jvc", 0x68000000, 0xff000000, "Bg", 0x433f),
+    ("jvs", 0x69000000, 0xff000000, "Bg", 0x433f),
+    ("jpl", 0x6a000000, 0xff000000, "Bg", 0x433f),
+    ("jmi", 0x6b000000, 0xff000000, "Bg", 0x433f),
+    ("jge", 0x6c000000, 0xff000000, "Bg", 0x433f),
+    ("jlt", 0x6d000000, 0xff000000, "Bg", 0x433f),
+    ("jgt", 0x6e000000, 0xff000000, "Bg", 0x433f),
+    ("jle", 0x6f000000, 0xff000000, "Bg", 0x433f),
+    ("bchg", 0x01400000, 0xf1c00000, "Dd$s", 0x433f),
+    ("bchg", 0x08400000, 0xffc00000, "#b$s", 0x33f),
+    ("bchg", 0x08400000, 0xffc00000, "#bqs", 0x4000),
+    ("bclr", 0x01800000, 0xf1c00000, "Dd$s", 0x433f),
+    ("bclr", 0x08800000, 0xffc00000, "#b$s", 0x33f),
+    ("bclr", 0x08800000, 0xffc00000, "#bqs", 0x4000),
+    ("bfchg", 0xeac00000, 0xffc0f000, "?sO2O3", 0x3c),
+    ("bfclr", 0xecc00000, 0xffc0f000, "?sO2O3", 0x3c),
+    ("bfexts", 0xebc00000, 0xffc08000, "/sO2O3D1", 0x3c),
+    ("bfextu", 0xe9c00000, 0xffc08000, "/sO2O3D1", 0x3c),
+    ("bfffo", 0xedc00000, 0xffc08000, "/sO2O3D1", 0x3c),
+    ("bfins", 0xefc00000, 0xffc08000, "D1?sO2O3", 0x3c),
+    ("bfset", 0xeec00000, 0xffc0f000, "?sO2O3", 0x3c),
+    ("bftst", 0xe8c00000, 0xffc0f000, "/sO2O3", 0x3c),
+    ("bgnd", 0x4afa0000, 0xffff0000, "", 0x300),
+    ("bitrev", 0x00c00000, 0xfff80000, "Ds", 0x28000),
+    ("bkpt", 0x48480000, 0xfff80000, "ts", 0x33e),
+    ("braw", 0x60000000, 0xffff0000, "BW", 0x433f),
+    ("bral", 0x60ff0000, 0xffff0000, "BL", 0x1033c),
+    ("bras", 0x60000000, 0xff000000, "BB", 0x433f),
+    ("bset", 0x01c00000, 0xf1c00000, "Dd$s", 0x433f),
+    ("bset", 0x01c00000, 0xf1c00000, "Ddvs", 0x4000),
+    ("bset", 0x08c00000, 0xffc00000, "#b$s", 0x33f),
+    ("bset", 0x08c00000, 0xffc00000, "#bqs", 0x4000),
+    ("bsrw", 0x61000000, 0xffff0000, "BW", 0x433f),
+    ("bsrl", 0x61ff0000, 0xffff0000, "BL", 0x3033c),
+    ("bsrs", 0x61000000, 0xff000000, "BB", 0x433f),
+    ("btst", 0x01000000, 0xf1c00000, "Dd;b", 0x433f),
+    ("btst", 0x08000000, 0xffc00000, "#b@s", 0x33f),
+    ("btst", 0x08000000, 0xffc00000, "#bqs", 0x4000),
+    ("byterev", 0x02c00000, 0xfff80000, "Ds", 0x28000),
+    ("callm", 0x06c00000, 0xffc00000, "#b!s", 0x4),
+    ("cas2w", 0x0cfc0000, 0xffff0e38, "D3D6D2D5r1r4", 0x3c),
+    ("cas2w", 0x0cfc0000, 0xffff0e38, "D3D6D2D5R1R4", 0x3c),
+    ("cas2l", 0x0efc0000, 0xffff0e38, "D3D6D2D5r1r4", 0x3c),
+    ("cas2l", 0x0efc0000, 0xffff0e38, "D3D6D2D5R1R4", 0x3c),
+    ("casb", 0x0ac00000, 0xffc0fe38, "D3D2~s", 0x3c),
+    ("casw", 0x0cc00000, 0xffc0fe38, "D3D2~s", 0x3c),
+    ("casl", 0x0ec00000, 0xffc0fe38, "D3D2~s", 0x3c),
+    ("chk2b", 0x00c00800, 0xffc00fff, "!sR1", 0x33c),
+    ("chk2w", 0x02c00800, 0xffc00fff, "!sR1", 0x33c),
+    ("chk2l", 0x04c00800, 0xffc00fff, "!sR1", 0x33c),
+    ("chkl", 0x41000000, 0xf1c00000, ";lDd", 0x3c),
+    ("chkw", 0x41800000, 0xf1c00000, ";wDd", 0x33f),
+    ("cinva", 0xf4180000, 0xff380000, "ce", 0x30),
+    ("cinvl", 0xf4080000, 0xff380000, "ceas", 0x30),
+    ("cinvp", 0xf4100000, 0xff380000, "ceas", 0x30),
+    ("cpusha", 0xf4380000, 0xff380000, "ce", 0x30),
+    ("cpushl", 0xf4280000, 0xff380000, "ceas", 0x4030),
+    ("cpushp", 0xf4300000, 0xff380000, "ceas", 0x30),
+    ("clrb", 0x42000000, 0xffc00000, "$s", 0x433f),
+    ("clrw", 0x42400000, 0xffc00000, "$s", 0x433f),
+    ("clrl", 0x42800000, 0xffc00000, "$s", 0x433f),
+    ("cmp2b", 0x00c00000, 0xffc00fff, "!sR1", 0x33c),
+    ("cmp2w", 0x02c00000, 0xffc00fff, "!sR1", 0x33c),
+    ("cmp2l", 0x04c00000, 0xffc00fff, "!sR1", 0x33c),
+    ("cmpaw", 0xb0c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("cmpal", 0xb1c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("cmpib", 0x0c000000, 0xffc00000, "#b$s", 0x3),
+    ("cmpib", 0x0c000000, 0xffc00000, "#b@s", 0x33c),
+    ("cmpib", 0x0c000000, 0xffc00000, "#bDs", 0x30000),
+    ("cmpiw", 0x0c400000, 0xffc00000, "#w$s", 0x3),
+    ("cmpiw", 0x0c400000, 0xffc00000, "#w@s", 0x33c),
+    ("cmpiw", 0x0c400000, 0xffc00000, "#wDs", 0x30000),
+    ("cmpil", 0x0c800000, 0xffc00000, "#l$s", 0x3),
+    ("cmpil", 0x0c800000, 0xffc00000, "#l@s", 0x33c),
+    ("cmpil", 0x0c800000, 0xffc00000, "#lDs", 0x4000),
+    ("cmpmb", 0xb1080000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpmw", 0xb1480000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpml", 0xb1880000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpb", 0x0c000000, 0xffc00000, "#b$s", 0x3),
+    ("cmpb", 0x0c000000, 0xffc00000, "#b@s", 0x33c),
+    ("cmpb", 0x0c000000, 0xffc00000, "#bDs", 0x30000),
+    ("cmpb", 0xb1080000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpb", 0xb0000000, 0xf1c00000, ";bDd", 0x33f),
+    ("cmpb", 0xb0000000, 0xf1c00000, "*bDd", 0x30000),
+    ("cmpw", 0xb0c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("cmpw", 0x0c400000, 0xffc00000, "#w$s", 0x3),
+    ("cmpw", 0x0c400000, 0xffc00000, "#w@s", 0x33c),
+    ("cmpw", 0x0c400000, 0xffc00000, "#wDs", 0x30000),
+    ("cmpw", 0xb1480000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpw", 0xb0400000, 0xf1c00000, "*wDd", 0x3033f),
+    ("cmpl", 0xb1c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("cmpl", 0x0c800000, 0xffc00000, "#l$s", 0x3),
+    ("cmpl", 0x0c800000, 0xffc00000, "#l@s", 0x33c),
+    ("cmpl", 0x0c800000, 0xffc00000, "#lDs", 0x4000),
+    ("cmpl", 0xb1880000, 0xf1f80000, "+s+d", 0x33f),
+    ("cmpl", 0xb0800000, 0xf1c00000, "*lDd", 0x433f),
+    ("cp0bcbusy", 0xfcc00000, 0xfff80000, "BW", 0x4000),
+    ("cp1bcbusy", 0xfec00000, 0xfff80000, "BW", 0x4000),
+    ("cp0nop", 0xfc000000, 0xff3ff1ff, "jE", 0x4000),
+    ("cp1nop", 0xfe000000, 0xff3ff1ff, "jE", 0x4000),
+    ("cp0ldb", 0xfc000000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp1ldb", 0xfe000000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp0ldw", 0xfc400000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp1ldw", 0xfe400000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp0ldl", 0xfc800000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp1ldl", 0xfe800000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp0ld", 0xfc800000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp1ld", 0xfe800000, 0xffc00000, ".pwR1jEK3", 0x4000),
+    ("cp0stb", 0xfd000000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp1stb", 0xff000000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp0stw", 0xfd400000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp1stw", 0xff400000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp0stl", 0xfd800000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp1stl", 0xff800000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp0st", 0xfd800000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("cp1st", 0xff800000, 0xffc00000, ".R1pwjEK3", 0x4000),
+    ("dbcc", 0x54c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbcs", 0x55c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbeq", 0x57c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbf", 0x51c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbge", 0x5cc80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbgt", 0x5ec80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbhi", 0x52c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dble", 0x5fc80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbls", 0x53c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dblt", 0x5dc80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbmi", 0x5bc80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbne", 0x56c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbpl", 0x5ac80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbt", 0x50c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbvc", 0x58c80000, 0xfff80000, "DsBw", 0x33f),
+    ("dbvs", 0x59c80000, 0xfff80000, "DsBw", 0x33f),
+    ("divsw", 0x81c00000, 0xf1c00000, ";wDd", 0x233f),
+    ("divsl", 0x4c400c00, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("divsl", 0x4c400800, 0xffc08ff8, ";lDD", 0x33c),
+    ("divsl", 0x4c400800, 0xffc08ff8, "qsDD", 0x2000),
+    ("divsll", 0x4c400800, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("divsll", 0x4c400800, 0xffc08ff8, ";lDD", 0x33c),
+    ("divuw", 0x80c00000, 0xf1c00000, ";wDd", 0x233f),
+    ("divul", 0x4c400400, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("divul", 0x4c400000, 0xffc08ff8, ";lDD", 0x33c),
+    ("divul", 0x4c400000, 0xffc08ff8, "qsDD", 0x2000),
+    ("divull", 0x4c400000, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("divull", 0x4c400000, 0xffc08ff8, ";lDD", 0x33c),
+    ("eorib", 0x0a000000, 0xffc00000, "#b$s", 0x33f),
+    ("eorib", 0x0a3c0000, 0xffff0000, "#bCs", 0x33f),
+    ("eoriw", 0x0a400000, 0xffc00000, "#w$s", 0x33f),
+    ("eoriw", 0x0a7c0000, 0xffff0000, "#wSs", 0x33f),
+    ("eoril", 0x0a800000, 0xffc00000, "#l$s", 0x33f),
+    ("eoril", 0x0a800000, 0xffc00000, "#lDs", 0x4000),
+    ("eori", 0x0a3c0000, 0xffff0000, "#bCs", 0x33f),
+    ("eori", 0x0a7c0000, 0xffff0000, "#wSs", 0x33f),
+    ("eori", 0x0a400000, 0xffc00000, "#w$s", 0x33f),
+    ("eorb", 0x0a000000, 0xffc00000, "#b$s", 0x33f),
+    ("eorb", 0x0a3c0000, 0xffff0000, "#bCs", 0x33f),
+    ("eorb", 0xb1000000, 0xf1c00000, "Dd$s", 0x33f),
+    ("eorw", 0x0a400000, 0xffc00000, "#w$s", 0x33f),
+    ("eorw", 0x0a7c0000, 0xffff0000, "#wSs", 0x33f),
+    ("eorw", 0xb1400000, 0xf1c00000, "Dd$s", 0x33f),
+    ("eorl", 0x0a800000, 0xffc00000, "#l$s", 0x33f),
+    ("eorl", 0x0a800000, 0xffc00000, "#lDs", 0x4000),
+    ("eorl", 0xb1800000, 0xf1c00000, "Dd$s", 0x433f),
+    ("eor", 0x0a3c0000, 0xffff0000, "#bCs", 0x33f),
+    ("eor", 0x0a7c0000, 0xffff0000, "#wSs", 0x33f),
+    ("eor", 0x0a400000, 0xffc00000, "#w$s", 0x33f),
+    ("eor", 0xb1400000, 0xf1c00000, "Dd$s", 0x33f),
+    ("exg", 0xc1400000, 0xf1f80000, "DdDs", 0x33f),
+    ("exg", 0xc1480000, 0xf1f80000, "AdAs", 0x33f),
+    ("exg", 0xc1880000, 0xf1f80000, "DdAs", 0x33f),
+    ("exg", 0xc1880000, 0xf1f80000, "AsDd", 0x33f),
+    ("extw", 0x48800000, 0xfff80000, "Ds", 0x433f),
+    ("extl", 0x48c00000, 0xfff80000, "Ds", 0x433f),
+    ("extbl", 0x49c00000, 0xfff80000, "Ds", 0x433c),
+    ("ff1", 0x04c00000, 0xfff80000, "Ds", 0x28000),
+    ("fabsb", 0xf0005818, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fabsb", 0xf0005818, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fabsd", 0xf0000018, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fabsd", 0xf0000018, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fabsd", 0xf0005418, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fabsd", 0xf0005418, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fabsl", 0xf0004018, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fabsl", 0xf0004018, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fabsp", 0xf0004c18, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fabss", 0xf0004418, 0xf1c0fc7f, "Ii;fF7", 0x1000),
+    ("fabss", 0xf0004418, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fabsw", 0xf0005018, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fabsw", 0xf0005018, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fabsx", 0xf0000018, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fabsx", 0xf0004818, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fabsx", 0xf0000018, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsabsb", 0xf0005858, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsabsb", 0xf0005858, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsabsd", 0xf0000058, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsabsd", 0xf0000058, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fsabsd", 0xf0005458, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsabsd", 0xf0005458, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsabsl", 0xf0004058, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsabsl", 0xf0004058, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsabsp", 0xf0004c58, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fsabss", 0xf0004458, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsabss", 0xf0004458, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsabsw", 0xf0005058, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsabsw", 0xf0005058, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsabsx", 0xf0000058, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsabsx", 0xf0004858, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fsabsx", 0xf0000058, 0xf1c0e07f, "IiFt", 0x30),
+    ("fdabsb", 0xf000585c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdabsb", 0xf000585c, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdabsd", 0xf000005c, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdabsd", 0xf000005c, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fdabsd", 0xf000545c, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdabsd", 0xf000545c, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdabsl", 0xf000405c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdabsl", 0xf000405c, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdabsp", 0xf0004c5c, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdabss", 0xf000445c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdabss", 0xf000445c, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdabsw", 0xf000505c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdabsw", 0xf000505c, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdabsx", 0xf000005c, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdabsx", 0xf000485c, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdabsx", 0xf000005c, 0xf1c0e07f, "IiFt", 0x30),
+    ("facosb", 0xf000581c, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("facosd", 0xf000541c, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("facosl", 0xf000401c, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("facosp", 0xf0004c1c, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("facoss", 0xf000441c, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("facosw", 0xf000501c, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("facosx", 0xf000001c, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("facosx", 0xf000481c, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("facosx", 0xf000001c, 0xf1c0e07f, "IiFt", 0x70),
+    ("faddb", 0xf0005822, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("faddb", 0xf0005822, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("faddd", 0xf0000022, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("faddd", 0xf0005422, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("faddd", 0xf0005422, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("faddd", 0xf0005422, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("faddl", 0xf0004022, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("faddl", 0xf0004022, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("faddp", 0xf0004c22, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fadds", 0xf0004422, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fadds", 0xf0004422, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("faddw", 0xf0005022, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("faddw", 0xf0005022, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("faddx", 0xf0000022, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("faddx", 0xf0004822, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsaddb", 0xf0005862, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsaddb", 0xf0005862, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsaddd", 0xf0000062, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsaddd", 0xf0005462, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsaddd", 0xf0005462, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsaddl", 0xf0004062, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsaddl", 0xf0004062, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsaddp", 0xf0004c62, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fsadds", 0xf0004462, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsadds", 0xf0004462, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsaddw", 0xf0005062, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsaddw", 0xf0005062, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsaddx", 0xf0000062, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsaddx", 0xf0004862, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdaddb", 0xf0005866, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdaddb", 0xf0005866, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdaddd", 0xf0000066, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdaddd", 0xf0005466, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdaddd", 0xf0005466, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdaddl", 0xf0004066, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdaddl", 0xf0004066, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdaddp", 0xf0004c66, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdadds", 0xf0004466, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdadds", 0xf0004466, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdaddw", 0xf0005066, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdaddw", 0xf0005066, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdaddx", 0xf0000066, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdaddx", 0xf0004866, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fasinb", 0xf000580c, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fasind", 0xf000540c, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fasinl", 0xf000400c, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fasinp", 0xf0004c0c, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fasins", 0xf000440c, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fasinw", 0xf000500c, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fasinx", 0xf000000c, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fasinx", 0xf000480c, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fasinx", 0xf000000c, 0xf1c0e07f, "IiFt", 0x70),
+    ("fatanb", 0xf000580a, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fatand", 0xf000540a, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fatanl", 0xf000400a, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fatanp", 0xf0004c0a, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fatans", 0xf000440a, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fatanw", 0xf000500a, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fatanx", 0xf000000a, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fatanx", 0xf000480a, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fatanx", 0xf000000a, 0xf1c0e07f, "IiFt", 0x70),
+    ("fatanhb", 0xf000580d, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fatanhd", 0xf000540d, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fatanhl", 0xf000400d, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fatanhp", 0xf0004c0d, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fatanhs", 0xf000440d, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fatanhw", 0xf000500d, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fatanhx", 0xf000000d, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fatanhx", 0xf000480d, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fatanhx", 0xf000000d, 0xf1c0e07f, "IiFt", 0x70),
+    ("fnop", 0xf2800000, 0xffffffff, "Ii", 0x1070),
+    ("fbeq", 0xf0810000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbf", 0xf0800000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbge", 0xf0930000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbgl", 0xf0960000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbgle", 0xf0970000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbgt", 0xf0920000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fble", 0xf0950000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fblt", 0xf0940000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbne", 0xf08e0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbnge", 0xf09c0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbngl", 0xf0990000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbngle", 0xf0980000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbngt", 0xf09d0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbnle", 0xf09a0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbnlt", 0xf09b0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fboge", 0xf0830000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbogl", 0xf0860000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbogt", 0xf0820000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbole", 0xf0850000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbolt", 0xf0840000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbor", 0xf0870000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbseq", 0xf0910000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbsf", 0xf0900000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbsne", 0xf09e0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbst", 0xf09f0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbt", 0xf08f0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbueq", 0xf0890000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbuge", 0xf08b0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbugt", 0xf08a0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbule", 0xf08d0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbult", 0xf08c0000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbun", 0xf0880000, 0xf1ff0000, "IdBW", 0x1070),
+    ("fbeql", 0xf0c10000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbfl", 0xf0c00000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbgel", 0xf0d30000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbgll", 0xf0d60000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbglel", 0xf0d70000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbgtl", 0xf0d20000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fblel", 0xf0d50000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbltl", 0xf0d40000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbnel", 0xf0ce0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbngel", 0xf0dc0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbngll", 0xf0d90000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbnglel", 0xf0d80000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbngtl", 0xf0dd0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbnlel", 0xf0da0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbnltl", 0xf0db0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbogel", 0xf0c30000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbogll", 0xf0c60000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbogtl", 0xf0c20000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbolel", 0xf0c50000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fboltl", 0xf0c40000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fborl", 0xf0c70000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbseql", 0xf0d10000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbsfl", 0xf0d00000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbsnel", 0xf0de0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbstl", 0xf0df0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbtl", 0xf0cf0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbueql", 0xf0c90000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbugel", 0xf0cb0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbugtl", 0xf0ca0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbulel", 0xf0cd0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbultl", 0xf0cc0000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fbunl", 0xf0c80000, 0xf1ff0000, "IdBC", 0x1070),
+    ("fjeq", 0xf0810000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjf", 0xf0800000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjge", 0xf0930000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjgl", 0xf0960000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjgle", 0xf0970000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjgt", 0xf0920000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjle", 0xf0950000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjlt", 0xf0940000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjne", 0xf08e0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjnge", 0xf09c0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjngl", 0xf0990000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjngle", 0xf0980000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjngt", 0xf09d0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjnle", 0xf09a0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjnlt", 0xf09b0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjoge", 0xf0830000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjogl", 0xf0860000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjogt", 0xf0820000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjole", 0xf0850000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjolt", 0xf0840000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjor", 0xf0870000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjseq", 0xf0910000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjsf", 0xf0900000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjsne", 0xf09e0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjst", 0xf09f0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjt", 0xf08f0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjueq", 0xf0890000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjuge", 0xf08b0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjugt", 0xf08a0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjule", 0xf08d0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjult", 0xf08c0000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fjun", 0xf0880000, 0xf1bf0000, "IdBc", 0x1070),
+    ("fcmpb", 0xf0005838, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fcmpb", 0xf0005838, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fcmpd", 0xf0005438, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fcmpd", 0xf0005438, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fcmpd", 0xf0000038, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fcmpl", 0xf0004038, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fcmpl", 0xf0004038, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fcmpp", 0xf0004c38, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fcmps", 0xf0004438, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fcmps", 0xf0004438, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fcmpw", 0xf0005038, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fcmpw", 0xf0005038, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fcmpx", 0xf0000038, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fcmpx", 0xf0004838, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fcosb", 0xf000581d, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fcosd", 0xf000541d, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fcosl", 0xf000401d, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fcosp", 0xf0004c1d, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fcoss", 0xf000441d, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fcosw", 0xf000501d, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fcosx", 0xf000001d, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fcosx", 0xf000481d, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fcosx", 0xf000001d, 0xf1c0e07f, "IiFt", 0x70),
+    ("fcoshb", 0xf0005819, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fcoshd", 0xf0005419, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fcoshl", 0xf0004019, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fcoshp", 0xf0004c19, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fcoshs", 0xf0004419, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fcoshw", 0xf0005019, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fcoshx", 0xf0000019, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fcoshx", 0xf0004819, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fcoshx", 0xf0000019, 0xf1c0e07f, "IiFt", 0x70),
+    ("fdbeq", 0xf0480001, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbf", 0xf0480000, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbge", 0xf0480013, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbgl", 0xf0480016, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbgle", 0xf0480017, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbgt", 0xf0480012, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdble", 0xf0480015, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdblt", 0xf0480014, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbne", 0xf048000e, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbnge", 0xf048001c, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbngl", 0xf0480019, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbngle", 0xf0480018, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbngt", 0xf048001d, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbnle", 0xf048001a, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbnlt", 0xf048001b, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdboge", 0xf0480003, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbogl", 0xf0480006, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbogt", 0xf0480002, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbole", 0xf0480005, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbolt", 0xf0480004, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbor", 0xf0480007, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbseq", 0xf0480011, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbsf", 0xf0480010, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbsne", 0xf048001e, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbst", 0xf048001f, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbt", 0xf048000f, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbueq", 0xf0480009, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbuge", 0xf048000b, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbugt", 0xf048000a, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbule", 0xf048000d, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbult", 0xf048000c, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdbun", 0xf0480008, 0xf1f8ffff, "IiDsBw", 0x70),
+    ("fdivb", 0xf0005820, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fdivb", 0xf0005820, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdivd", 0xf0000020, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdivd", 0xf0005420, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fdivd", 0xf0005420, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdivl", 0xf0004020, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fdivl", 0xf0004020, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdivp", 0xf0004c20, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fdivs", 0xf0004420, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fdivs", 0xf0004420, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdivw", 0xf0005020, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fdivw", 0xf0005020, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdivx", 0xf0000020, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fdivx", 0xf0004820, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsdivb", 0xf0005860, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsdivb", 0xf0005860, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsdivd", 0xf0000060, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsdivd", 0xf0005460, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsdivd", 0xf0005460, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsdivl", 0xf0004060, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsdivl", 0xf0004060, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsdivp", 0xf0004c60, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fsdivs", 0xf0004460, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsdivs", 0xf0004460, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsdivw", 0xf0005060, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsdivw", 0xf0005060, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsdivx", 0xf0000060, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsdivx", 0xf0004860, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fddivb", 0xf0005864, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fddivb", 0xf0005864, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fddivd", 0xf0000064, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fddivd", 0xf0005464, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fddivd", 0xf0005464, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fddivl", 0xf0004064, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fddivl", 0xf0004064, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fddivp", 0xf0004c64, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fddivs", 0xf0004464, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fddivs", 0xf0004464, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fddivw", 0xf0005064, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fddivw", 0xf0005064, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fddivx", 0xf0000064, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fddivx", 0xf0004864, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fetoxb", 0xf0005810, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fetoxd", 0xf0005410, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fetoxl", 0xf0004010, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fetoxp", 0xf0004c10, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fetoxs", 0xf0004410, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fetoxw", 0xf0005010, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fetoxx", 0xf0000010, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fetoxx", 0xf0004810, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fetoxx", 0xf0000010, 0xf1c0e07f, "IiFt", 0x70),
+    ("fetoxm1b", 0xf0005808, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fetoxm1d", 0xf0005408, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fetoxm1l", 0xf0004008, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fetoxm1p", 0xf0004c08, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fetoxm1s", 0xf0004408, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fetoxm1w", 0xf0005008, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fetoxm1x", 0xf0000008, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fetoxm1x", 0xf0004808, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fetoxm1x", 0xf0000008, 0xf1c0e07f, "IiFt", 0x70),
+    ("fgetexpb", 0xf000581e, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fgetexpd", 0xf000541e, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fgetexpl", 0xf000401e, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fgetexpp", 0xf0004c1e, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fgetexps", 0xf000441e, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fgetexpw", 0xf000501e, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fgetexpx", 0xf000001e, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fgetexpx", 0xf000481e, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fgetexpx", 0xf000001e, 0xf1c0e07f, "IiFt", 0x70),
+    ("fgetmanb", 0xf000581f, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fgetmand", 0xf000541f, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fgetmanl", 0xf000401f, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fgetmanp", 0xf0004c1f, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fgetmans", 0xf000441f, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fgetmanw", 0xf000501f, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fgetmanx", 0xf000001f, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fgetmanx", 0xf000481f, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fgetmanx", 0xf000001f, 0xf1c0e07f, "IiFt", 0x70),
+    ("fintb", 0xf0005801, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fintb", 0xf0005801, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintd", 0xf0000001, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fintd", 0xf0000001, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fintd", 0xf0005401, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fintd", 0xf0005401, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fintl", 0xf0004001, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fintl", 0xf0004001, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintp", 0xf0004c01, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fints", 0xf0004401, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fints", 0xf0004401, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintw", 0xf0005001, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fintw", 0xf0005001, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintx", 0xf0000001, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fintx", 0xf0004801, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fintx", 0xf0000001, 0xf1c0e07f, "IiFt", 0x70),
+    ("fintrzb", 0xf0005803, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fintrzb", 0xf0005803, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintrzd", 0xf0000003, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fintrzd", 0xf0000003, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fintrzd", 0xf0005403, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fintrzd", 0xf0005403, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fintrzl", 0xf0004003, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fintrzl", 0xf0004003, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintrzp", 0xf0004c03, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fintrzs", 0xf0004403, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fintrzs", 0xf0004403, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintrzw", 0xf0005003, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fintrzw", 0xf0005003, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fintrzx", 0xf0000003, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fintrzx", 0xf0004803, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fintrzx", 0xf0000003, 0xf1c0e07f, "IiFt", 0x70),
+    ("flog10b", 0xf0005815, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("flog10d", 0xf0005415, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("flog10l", 0xf0004015, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("flog10p", 0xf0004c15, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("flog10s", 0xf0004415, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("flog10w", 0xf0005015, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("flog10x", 0xf0000015, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("flog10x", 0xf0004815, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("flog10x", 0xf0000015, 0xf1c0e07f, "IiFt", 0x70),
+    ("flog2b", 0xf0005816, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("flog2d", 0xf0005416, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("flog2l", 0xf0004016, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("flog2p", 0xf0004c16, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("flog2s", 0xf0004416, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("flog2w", 0xf0005016, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("flog2x", 0xf0000016, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("flog2x", 0xf0004816, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("flog2x", 0xf0000016, 0xf1c0e07f, "IiFt", 0x70),
+    ("flognb", 0xf0005814, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("flognd", 0xf0005414, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("flognl", 0xf0004014, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("flognp", 0xf0004c14, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("flogns", 0xf0004414, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("flognw", 0xf0005014, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("flognx", 0xf0000014, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("flognx", 0xf0004814, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("flognx", 0xf0000014, 0xf1c0e07f, "IiFt", 0x70),
+    ("flognp1b", 0xf0005806, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("flognp1d", 0xf0005406, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("flognp1l", 0xf0004006, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("flognp1p", 0xf0004c06, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("flognp1s", 0xf0004406, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("flognp1w", 0xf0005006, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("flognp1x", 0xf0000006, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("flognp1x", 0xf0004806, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("flognp1x", 0xf0000006, 0xf1c0e07f, "IiFt", 0x70),
+    ("fmodb", 0xf0005821, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fmodd", 0xf0005421, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fmodl", 0xf0004021, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fmodp", 0xf0004c21, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fmods", 0xf0004421, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fmodw", 0xf0005021, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fmodx", 0xf0000021, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fmodx", 0xf0004821, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fmoveb", 0xf0005800, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmoveb", 0xf0007800, 0xf1c0fc7f, "IiF7bs", 0x1000),
+    ("fmoveb", 0xf0005800, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fmoveb", 0xf0007800, 0xf1c0fc7f, "IiF7$b", 0x70),
+    ("fmoved", 0xf0005400, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fmoved", 0xf0007400, 0xf1c0fc7f, "IiF7~F", 0x70),
+    ("fmoved", 0xf0000000, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fmoved", 0xf0005400, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fmoved", 0xf0007400, 0xf1c0fc7f, "IiF7ws", 0x1000),
+    ("fmovel", 0xf0004000, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fmovel", 0xf0006000, 0xf1c0fc7f, "IiF7$l", 0x70),
+    ("fmovel", 0xf000a000, 0xf1c0e3ff, "Iis8%s", 0x70),
+    ("fmovel", 0xf0008000, 0xf1c0e3ff, "Ii*ls8", 0x70),
+    ("fmovel", 0xf0004000, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmovel", 0xf0006000, 0xf1c0fc7f, "IiF7bs", 0x1000),
+    ("fmovel", 0xf000a000, 0xf1c0e3ff, "Iis8ps", 0x1000),
+    ("fmovel", 0xf0008000, 0xf1c0e3ff, "Iibss8", 0x1000),
+    ("fmovep", 0xf0004c00, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fmovep", 0xf0006c00, 0xf1c0fc00, "IiF7~pkC", 0x70),
+    ("fmovep", 0xf0007c00, 0xf1c0fc0f, "IiF7~pDk", 0x70),
+    ("fmoves", 0xf0004400, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fmoves", 0xf0006400, 0xf1c0fc7f, "IiF7$f", 0x70),
+    ("fmoves", 0xf0004400, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmoves", 0xf0006400, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fmovew", 0xf0005000, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fmovew", 0xf0007000, 0xf1c0fc7f, "IiF7$w", 0x70),
+    ("fmovew", 0xf0005000, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmovew", 0xf0007000, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fmovex", 0xf0000000, 0xf1ffe07f, "IiF8F7", 0x70),
+    ("fmovex", 0xf0004800, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fmovex", 0xf0006800, 0xf1c0fc7f, "IiF7~x", 0x70),
+    ("fsmoveb", 0xf0005840, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsmoveb", 0xf0005840, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmoveb", 0xf0007840, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fsmoved", 0xf0000040, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsmoved", 0xf0005440, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsmoved", 0xf0005440, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsmoved", 0xf0007440, 0xf1c0fc7f, "IiF7ws", 0x1000),
+    ("fsmovel", 0xf0004040, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsmovel", 0xf0004040, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmovel", 0xf0006040, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fsmoves", 0xf0004440, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsmoves", 0xf0004440, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmoves", 0xf0006440, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fsmovew", 0xf0005040, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsmovew", 0xf0005040, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmovew", 0xf0007040, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fsmovex", 0xf0000040, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsmovex", 0xf0004840, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fsmovep", 0xf0004c40, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdmoveb", 0xf0005844, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdmoveb", 0xf0005844, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmoveb", 0xf0007844, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fdmoved", 0xf0000044, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdmoved", 0xf0005444, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdmoved", 0xf0005444, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdmoved", 0xf0007444, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fdmovel", 0xf0004044, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdmovel", 0xf0004044, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmovel", 0xf0006044, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fdmoves", 0xf0004444, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdmoves", 0xf0004444, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmoves", 0xf0006444, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fdmovew", 0xf0005044, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdmovew", 0xf0005044, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmovew", 0xf0007044, 0xf1c0fc7f, "IiF7qs", 0x1000),
+    ("fdmovex", 0xf0000044, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdmovex", 0xf0004844, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdmovep", 0xf0004c44, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fmovecrx", 0xf0005c00, 0xf1fffc00, "Ii#CF7", 0x70),
+    ("fmovemd", 0xf000d000, 0xf1c0ff00, "Iizsl3", 0x1000),
+    ("fmovemd", 0xf000d000, 0xf1c0ff00, "Iizs#3", 0x1000),
+    ("fmovemd", 0xf000f000, 0xf1c0ff00, "Iil3ys", 0x1000),
+    ("fmovemd", 0xf000f000, 0xf1c0ff00, "Ii#3ys", 0x1000),
+    ("fmovemx", 0xf000f800, 0xf1c0ff8f, "IiDk&s", 0x70),
+    ("fmovemx", 0xf020e800, 0xf1f8ff8f, "IiDk-s", 0x70),
+    ("fmovemx", 0xf000d800, 0xf1c0ff8f, "Ii&sDk", 0x70),
+    ("fmovemx", 0xf018d800, 0xf1f8ff8f, "Ii+sDk", 0x70),
+    ("fmovemx", 0xf000f000, 0xf1c0ff00, "Idl3&s", 0x70),
+    ("fmovemx", 0xf000f000, 0xf1c0ff00, "Id#3&s", 0x70),
+    ("fmovemx", 0xf000d000, 0xf1c0ff00, "Id&sl3", 0x70),
+    ("fmovemx", 0xf000d000, 0xf1c0ff00, "Id&s#3", 0x70),
+    ("fmovemx", 0xf020e000, 0xf1f8ff00, "IdL3-s", 0x70),
+    ("fmovemx", 0xf020e000, 0xf1f8ff00, "Id#3-s", 0x70),
+    ("fmovemx", 0xf018d000, 0xf1f8ff00, "Id+sl3", 0x70),
+    ("fmovemx", 0xf018d000, 0xf1f8ff00, "Id+s#3", 0x70),
+    ("fmoveml", 0xf000a000, 0xf1c0e3ff, "Iis8%s", 0x70),
+    ("fmoveml", 0xf000a000, 0xf1c0e3ff, "IiL8~s", 0x70),
+    ("fmoveml", 0xf0008000, 0xf1c0e3ff, "Ii*lL8", 0x70),
+    ("fmovem", 0xf000d000, 0xf1c0ff00, "Iizsl3", 0x1000),
+    ("fmovem", 0xf000d000, 0xf1c0ff00, "Iizs#3", 0x1000),
+    ("fmovem", 0xf000f000, 0xf1c0ff00, "Iil3ys", 0x1000),
+    ("fmovem", 0xf000f000, 0xf1c0ff00, "Ii#3ys", 0x1000),
+    ("fmovem", 0xf020e000, 0xf1f8ff00, "IdL3-s", 0x70),
+    ("fmovem", 0xf000f000, 0xf1c0ff00, "Idl3&s", 0x70),
+    ("fmovem", 0xf018d000, 0xf1f8ff00, "Id+sl3", 0x70),
+    ("fmovem", 0xf000d000, 0xf1c0ff00, "Id&sl3", 0x70),
+    ("fmovem", 0xf020e000, 0xf1f8ff00, "Id#3-s", 0x70),
+    ("fmovem", 0xf020e800, 0xf1f8ff8f, "IiDk-s", 0x70),
+    ("fmovem", 0xf000f000, 0xf1c0ff00, "Id#3&s", 0x70),
+    ("fmovem", 0xf000f800, 0xf1c0ff8f, "IiDk&s", 0x70),
+    ("fmovem", 0xf018d000, 0xf1f8ff00, "Id+s#3", 0x70),
+    ("fmovem", 0xf018d800, 0xf1f8ff8f, "Ii+sDk", 0x70),
+    ("fmovem", 0xf000d000, 0xf1c0ff00, "Id&s#3", 0x70),
+    ("fmovem", 0xf000d800, 0xf1c0ff8f, "Ii&sDk", 0x70),
+    ("fmovem", 0xf000a000, 0xf1c0e3ff, "Iis8%s", 0x70),
+    ("fmovem", 0xf0008000, 0xf1c0e3ff, "Ii*ss8", 0x70),
+    ("fmovem", 0xf000a000, 0xf1c0e3ff, "IiL8~s", 0x70),
+    ("fmovem", 0xf0008000, 0xf2c0e3ff, "Ii*sL8", 0x70),
+    ("fmulb", 0xf0005823, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fmulb", 0xf0005823, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmuld", 0xf0000023, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fmuld", 0xf0005423, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fmuld", 0xf0005423, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fmull", 0xf0004023, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fmull", 0xf0004023, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmulp", 0xf0004c23, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fmuls", 0xf0004423, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fmuls", 0xf0004423, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmulw", 0xf0005023, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fmulw", 0xf0005023, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fmulx", 0xf0000023, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fmulx", 0xf0004823, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsmulb", 0xf0005863, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsmulb", 0xf0005863, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmuld", 0xf0000063, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsmuld", 0xf0005463, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsmuld", 0xf0005463, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsmull", 0xf0004063, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsmull", 0xf0004063, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmulp", 0xf0004c63, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fsmuls", 0xf0004463, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsmuls", 0xf0004463, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmulw", 0xf0005063, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsmulw", 0xf0005063, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsmulx", 0xf0000063, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsmulx", 0xf0004863, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdmulb", 0xf0005867, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdmulb", 0xf0005867, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmuld", 0xf0000067, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdmuld", 0xf0005467, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdmuld", 0xf0005467, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdmull", 0xf0004067, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdmull", 0xf0004067, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmulp", 0xf0004c67, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdmuls", 0xf0004467, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdmuls", 0xf0004467, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmulw", 0xf0005067, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdmulw", 0xf0005067, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdmulx", 0xf0000067, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdmulx", 0xf0004867, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fnegb", 0xf000581a, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fnegb", 0xf000581a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fnegd", 0xf000001a, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fnegd", 0xf000001a, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fnegd", 0xf000541a, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fnegd", 0xf000541a, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fnegl", 0xf000401a, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fnegl", 0xf000401a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fnegp", 0xf0004c1a, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fnegs", 0xf000441a, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fnegs", 0xf000441a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fnegw", 0xf000501a, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fnegw", 0xf000501a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fnegx", 0xf000001a, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fnegx", 0xf000481a, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fnegx", 0xf000001a, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsnegb", 0xf000585a, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fsnegb", 0xf000585a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsnegd", 0xf000005a, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsnegd", 0xf000005a, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fsnegd", 0xf000545a, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fsnegd", 0xf000545a, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsnegl", 0xf000405a, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fsnegl", 0xf000405a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsnegp", 0xf0004c5a, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fsnegs", 0xf000445a, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fsnegs", 0xf000445a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsnegw", 0xf000505a, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fsnegw", 0xf000505a, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsnegx", 0xf000005a, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fsnegx", 0xf000485a, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fsnegx", 0xf000005a, 0xf1c0e07f, "IiFt", 0x30),
+    ("fdnegb", 0xf000585e, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdnegb", 0xf000585e, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdnegd", 0xf000005e, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdnegd", 0xf000005e, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fdnegd", 0xf000545e, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdnegd", 0xf000545e, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdnegl", 0xf000405e, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdnegl", 0xf000405e, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdnegp", 0xf0004c5e, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdnegs", 0xf000445e, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdnegs", 0xf000445e, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdnegw", 0xf000505e, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdnegw", 0xf000505e, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdnegx", 0xf000005e, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdnegx", 0xf000485e, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdnegx", 0xf000005e, 0xf1c0e07f, "IiFt", 0x30),
+    ("fremb", 0xf0005825, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fremd", 0xf0005425, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("freml", 0xf0004025, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fremp", 0xf0004c25, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("frems", 0xf0004425, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fremw", 0xf0005025, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fremx", 0xf0000025, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fremx", 0xf0004825, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("frestore", 0xf1400000, 0xf1c00000, "Id<s", 0x70),
+    ("frestore", 0xf1400000, 0xf1c00000, "Idys", 0x1000),
+    ("fsave", 0xf1000000, 0xf1c00000, "Id>s", 0x70),
+    ("fsave", 0xf1000000, 0xf1c00000, "Idzs", 0x1000),
+    ("fscaleb", 0xf0005826, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fscaled", 0xf0005426, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fscalel", 0xf0004026, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fscalep", 0xf0004c26, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fscales", 0xf0004426, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fscalew", 0xf0005026, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fscalex", 0xf0000026, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fscalex", 0xf0004826, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fseq", 0xf0400001, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsf", 0xf0400000, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsge", 0xf0400013, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsgl", 0xf0400016, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsgle", 0xf0400017, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsgt", 0xf0400012, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsle", 0xf0400015, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fslt", 0xf0400014, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsne", 0xf040000e, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsnge", 0xf040001c, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsngl", 0xf0400019, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsngle", 0xf0400018, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsngt", 0xf040001d, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsnle", 0xf040001a, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsnlt", 0xf040001b, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsoge", 0xf0400003, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsogl", 0xf0400006, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsogt", 0xf0400002, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsole", 0xf0400005, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsolt", 0xf0400004, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsor", 0xf0400007, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsseq", 0xf0400011, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fssf", 0xf0400010, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fssne", 0xf040001e, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsst", 0xf040001f, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fst", 0xf040000f, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsueq", 0xf0400009, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsuge", 0xf040000b, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsugt", 0xf040000a, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsule", 0xf040000d, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsult", 0xf040000c, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsun", 0xf0400008, 0xf1c0ffff, "Ii$s", 0x70),
+    ("fsgldivb", 0xf0005824, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsgldivd", 0xf0005424, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsgldivl", 0xf0004024, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsgldivp", 0xf0004c24, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsgldivs", 0xf0004424, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsgldivw", 0xf0005024, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsgldivx", 0xf0000024, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsgldivx", 0xf0004824, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsgldivx", 0xf0000024, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsglmulb", 0xf0005827, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsglmuld", 0xf0005427, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsglmull", 0xf0004027, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsglmulp", 0xf0004c27, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsglmuls", 0xf0004427, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsglmulw", 0xf0005027, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsglmulx", 0xf0000027, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsglmulx", 0xf0004827, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsglmulx", 0xf0000027, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsinb", 0xf000580e, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsind", 0xf000540e, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsinl", 0xf000400e, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsinp", 0xf0004c0e, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsins", 0xf000440e, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsinw", 0xf000500e, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsinx", 0xf000000e, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsinx", 0xf000480e, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsinx", 0xf000000e, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsincosb", 0xf0005830, 0xf1c0fc78, "Ii;bF3F7", 0x70),
+    ("fsincosd", 0xf0005430, 0xf1c0fc78, "Ii;FF3F7", 0x70),
+    ("fsincosl", 0xf0004030, 0xf1c0fc78, "Ii;lF3F7", 0x70),
+    ("fsincosp", 0xf0004c30, 0xf1c0fc78, "Ii;pF3F7", 0x70),
+    ("fsincoss", 0xf0004430, 0xf1c0fc78, "Ii;fF3F7", 0x70),
+    ("fsincosw", 0xf0005030, 0xf1c0fc78, "Ii;wF3F7", 0x70),
+    ("fsincosx", 0xf0000030, 0xf1c0e078, "IiF8F3F7", 0x70),
+    ("fsincosx", 0xf0004830, 0xf1c0fc78, "Ii;xF3F7", 0x70),
+    ("fsinhb", 0xf0005802, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsinhd", 0xf0005402, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsinhl", 0xf0004002, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsinhp", 0xf0004c02, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsinhs", 0xf0004402, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsinhw", 0xf0005002, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsinhx", 0xf0000002, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsinhx", 0xf0004802, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsinhx", 0xf0000002, 0xf1c0e07f, "IiFt", 0x70),
+    ("fsqrtb", 0xf0005804, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsqrtb", 0xf0005804, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsqrtd", 0xf0000004, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsqrtd", 0xf0000004, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fsqrtd", 0xf0005404, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsqrtd", 0xf0005404, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsqrtl", 0xf0004004, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsqrtl", 0xf0004004, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsqrtp", 0xf0004c04, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsqrts", 0xf0004404, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsqrts", 0xf0004404, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsqrtw", 0xf0005004, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsqrtw", 0xf0005004, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsqrtx", 0xf0000004, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsqrtx", 0xf0004804, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsqrtx", 0xf0000004, 0xf1c0e07f, "IiFt", 0x70),
+    ("fssqrtb", 0xf0005841, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fssqrtb", 0xf0005841, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssqrtd", 0xf0000041, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fssqrtd", 0xf0000041, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fssqrtd", 0xf0005441, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fssqrtd", 0xf0005441, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fssqrtl", 0xf0004041, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fssqrtl", 0xf0004041, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssqrtp", 0xf0004c41, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fssqrts", 0xf0004441, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fssqrts", 0xf0004441, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssqrtw", 0xf0005041, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fssqrtw", 0xf0005041, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssqrtx", 0xf0000041, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fssqrtx", 0xf0004841, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fssqrtx", 0xf0000041, 0xf1c0e07f, "IiFt", 0x30),
+    ("fdsqrtb", 0xf0005845, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdsqrtb", 0xf0005845, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsqrtd", 0xf0000045, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdsqrtd", 0xf0000045, 0xf1c0e07f, "IiFt", 0x1000),
+    ("fdsqrtd", 0xf0005445, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdsqrtd", 0xf0005445, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdsqrtl", 0xf0004045, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdsqrtl", 0xf0004045, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsqrtp", 0xf0004c45, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdsqrts", 0xf0004445, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdsqrts", 0xf0004445, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsqrtw", 0xf0005045, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdsqrtw", 0xf0005045, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsqrtx", 0xf0000045, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdsqrtx", 0xf0004845, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdsqrtx", 0xf0000045, 0xf1c0e07f, "IiFt", 0x30),
+    ("fsubb", 0xf0005828, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("fsubb", 0xf0005828, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsubd", 0xf0000028, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fsubd", 0xf0005428, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("fsubd", 0xf0005428, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fsubl", 0xf0004028, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("fsubl", 0xf0004028, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsubp", 0xf0004c28, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("fsubs", 0xf0004428, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("fsubs", 0xf0004428, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsubw", 0xf0005028, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("fsubw", 0xf0005028, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fsubx", 0xf0000028, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("fsubx", 0xf0004828, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("fsubx", 0xf0000028, 0xf1c0e07f, "IiFt", 0x70),
+    ("fssubb", 0xf0005868, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssubb", 0xf0005868, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fssubd", 0xf0000068, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fssubd", 0xf0005468, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fssubd", 0xf0005468, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fssubl", 0xf0004068, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fssubl", 0xf0004068, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssubp", 0xf0004c68, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fssubs", 0xf0004468, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fssubs", 0xf0004468, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssubw", 0xf0005068, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fssubw", 0xf0005068, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fssubx", 0xf0000068, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fssubx", 0xf0004868, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fssubx", 0xf0000068, 0xf1c0e07f, "IiFt", 0x30),
+    ("fdsubb", 0xf000586c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsubb", 0xf000586c, 0xf1c0fc7f, "Ii;bF7", 0x30),
+    ("fdsubd", 0xf000006c, 0xf1c0e07f, "IiF8F7", 0x1000),
+    ("fdsubd", 0xf000546c, 0xf1c0fc7f, "IiwsF7", 0x1000),
+    ("fdsubd", 0xf000546c, 0xf1c0fc7f, "Ii;FF7", 0x30),
+    ("fdsubl", 0xf000406c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsubl", 0xf000406c, 0xf1c0fc7f, "Ii;lF7", 0x30),
+    ("fdsubp", 0xf0004c6c, 0xf1c0fc7f, "Ii;pF7", 0x30),
+    ("fdsubs", 0xf000446c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsubs", 0xf000446c, 0xf1c0fc7f, "Ii;fF7", 0x30),
+    ("fdsubw", 0xf000506c, 0xf1c0fc7f, "IibsF7", 0x1000),
+    ("fdsubw", 0xf000506c, 0xf1c0fc7f, "Ii;wF7", 0x30),
+    ("fdsubx", 0xf000006c, 0xf1c0e07f, "IiF8F7", 0x30),
+    ("fdsubx", 0xf000486c, 0xf1c0fc7f, "Ii;xF7", 0x30),
+    ("fdsubx", 0xf000006c, 0xf1c0e07f, "IiFt", 0x30),
+    ("ftanb", 0xf000580f, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("ftand", 0xf000540f, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("ftanl", 0xf000400f, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("ftanp", 0xf0004c0f, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("ftans", 0xf000440f, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("ftanw", 0xf000500f, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("ftanx", 0xf000000f, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("ftanx", 0xf000480f, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("ftanx", 0xf000000f, 0xf1c0e07f, "IiFt", 0x70),
+    ("ftanhb", 0xf0005809, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("ftanhd", 0xf0005409, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("ftanhl", 0xf0004009, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("ftanhp", 0xf0004c09, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("ftanhs", 0xf0004409, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("ftanhw", 0xf0005009, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("ftanhx", 0xf0000009, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("ftanhx", 0xf0004809, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("ftanhx", 0xf0000009, 0xf1c0e07f, "IiFt", 0x70),
+    ("ftentoxb", 0xf0005812, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("ftentoxd", 0xf0005412, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("ftentoxl", 0xf0004012, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("ftentoxp", 0xf0004c12, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("ftentoxs", 0xf0004412, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("ftentoxw", 0xf0005012, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("ftentoxx", 0xf0000012, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("ftentoxx", 0xf0004812, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("ftentoxx", 0xf0000012, 0xf1c0e07f, "IiFt", 0x70),
+    ("ftrapeq", 0xf07c0001, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapf", 0xf07c0000, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapge", 0xf07c0013, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapgl", 0xf07c0016, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapgle", 0xf07c0017, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapgt", 0xf07c0012, 0xf1ffffff, "Ii", 0x70),
+    ("ftraple", 0xf07c0015, 0xf1ffffff, "Ii", 0x70),
+    ("ftraplt", 0xf07c0014, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapne", 0xf07c000e, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapnge", 0xf07c001c, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapngl", 0xf07c0019, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapngle", 0xf07c0018, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapngt", 0xf07c001d, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapnle", 0xf07c001a, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapnlt", 0xf07c001b, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapoge", 0xf07c0003, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapogl", 0xf07c0006, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapogt", 0xf07c0002, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapole", 0xf07c0005, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapolt", 0xf07c0004, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapor", 0xf07c0007, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapseq", 0xf07c0011, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapsf", 0xf07c0010, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapsne", 0xf07c001e, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapst", 0xf07c001f, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapt", 0xf07c000f, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapueq", 0xf07c0009, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapuge", 0xf07c000b, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapugt", 0xf07c000a, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapule", 0xf07c000d, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapult", 0xf07c000c, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapun", 0xf07c0008, 0xf1ffffff, "Ii", 0x70),
+    ("ftrapeqw", 0xf07a0001, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapfw", 0xf07a0000, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapgew", 0xf07a0013, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapglw", 0xf07a0016, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapglew", 0xf07a0017, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapgtw", 0xf07a0012, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftraplew", 0xf07a0015, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapltw", 0xf07a0014, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapnew", 0xf07a000e, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapngew", 0xf07a001c, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapnglw", 0xf07a0019, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapnglew", 0xf07a0018, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapngtw", 0xf07a001d, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapnlew", 0xf07a001a, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapnltw", 0xf07a001b, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapogew", 0xf07a0003, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapoglw", 0xf07a0006, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapogtw", 0xf07a0002, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapolew", 0xf07a0005, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapoltw", 0xf07a0004, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftraporw", 0xf07a0007, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapseqw", 0xf07a0011, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapsfw", 0xf07a0010, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapsnew", 0xf07a001e, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapstw", 0xf07a001f, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftraptw", 0xf07a000f, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapueqw", 0xf07a0009, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapugew", 0xf07a000b, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapugtw", 0xf07a000a, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapulew", 0xf07a000d, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapultw", 0xf07a000c, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapunw", 0xf07a0008, 0xf1ffffff, "Ii^w", 0x70),
+    ("ftrapeql", 0xf07b0001, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapfl", 0xf07b0000, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapgel", 0xf07b0013, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapgll", 0xf07b0016, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapglel", 0xf07b0017, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapgtl", 0xf07b0012, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftraplel", 0xf07b0015, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapltl", 0xf07b0014, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapnel", 0xf07b000e, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapngel", 0xf07b001c, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapngll", 0xf07b0019, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapnglel", 0xf07b0018, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapngtl", 0xf07b001d, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapnlel", 0xf07b001a, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapnltl", 0xf07b001b, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapogel", 0xf07b0003, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapogll", 0xf07b0006, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapogtl", 0xf07b0002, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapolel", 0xf07b0005, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapoltl", 0xf07b0004, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftraporl", 0xf07b0007, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapseql", 0xf07b0011, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapsfl", 0xf07b0010, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapsnel", 0xf07b001e, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapstl", 0xf07b001f, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftraptl", 0xf07b000f, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapueql", 0xf07b0009, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapugel", 0xf07b000b, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapugtl", 0xf07b000a, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapulel", 0xf07b000d, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapultl", 0xf07b000c, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftrapunl", 0xf07b0008, 0xf1ffffff, "Ii^l", 0x70),
+    ("ftstb", 0xf000583a, 0xf1c0fc7f, "Ii;b", 0x70),
+    ("ftstb", 0xf000583a, 0xf1c0fc7f, "Iibs", 0x1000),
+    ("ftstd", 0xf000003a, 0xf1c0e07f, "IiF8", 0x1000),
+    ("ftstd", 0xf000543a, 0xf1c0fc7f, "Ii;F", 0x70),
+    ("ftstd", 0xf000543a, 0xf1c0fc7f, "Iibs", 0x1000),
+    ("ftstl", 0xf000403a, 0xf1c0fc7f, "Ii;l", 0x70),
+    ("ftstl", 0xf000403a, 0xf1c0fc7f, "Iibs", 0x1000),
+    ("ftstp", 0xf0004c3a, 0xf1c0fc7f, "Ii;p", 0x70),
+    ("ftsts", 0xf000443a, 0xf1c0fc7f, "Ii;f", 0x70),
+    ("ftsts", 0xf000443a, 0xf1c0fc7f, "Iibs", 0x1000),
+    ("ftstw", 0xf000503a, 0xf1c0fc7f, "Ii;w", 0x70),
+    ("ftstw", 0xf000503a, 0xf1c0fc7f, "Iibs", 0x1000),
+    ("ftstx", 0xf000003a, 0xf1c0e07f, "IiF8", 0x70),
+    ("ftstx", 0xf000483a, 0xf1c0fc7f, "Ii;x", 0x70),
+    ("ftwotoxb", 0xf0005811, 0xf1c0fc7f, "Ii;bF7", 0x70),
+    ("ftwotoxd", 0xf0005411, 0xf1c0fc7f, "Ii;FF7", 0x70),
+    ("ftwotoxl", 0xf0004011, 0xf1c0fc7f, "Ii;lF7", 0x70),
+    ("ftwotoxp", 0xf0004c11, 0xf1c0fc7f, "Ii;pF7", 0x70),
+    ("ftwotoxs", 0xf0004411, 0xf1c0fc7f, "Ii;fF7", 0x70),
+    ("ftwotoxw", 0xf0005011, 0xf1c0fc7f, "Ii;wF7", 0x70),
+    ("ftwotoxx", 0xf0000011, 0xf1c0e07f, "IiF8F7", 0x70),
+    ("ftwotoxx", 0xf0004811, 0xf1c0fc7f, "Ii;xF7", 0x70),
+    ("ftwotoxx", 0xf0000011, 0xf1c0e07f, "IiFt", 0x70),
+    ("halt", 0x4ac80000, 0xffff0000, "", 0x4020),
+    ("illegal", 0x4afc0000, 0xffff0000, "", 0x433f),
+    ("intouch", 0xf4280000, 0xfff80000, "As", 0x30000),
+    ("jmp", 0x4ec00000, 0xffc00000, "!s", 0x433f),
+    ("jra", 0x60000000, 0xff000000, "Bb", 0x433f),
+    ("jra", 0x4ec00000, 0xffc00000, "!s", 0x433f),
+    ("jsr", 0x4e800000, 0xffc00000, "!s", 0x433f),
+    ("jbsr", 0x61000000, 0xff000000, "Bs", 0x433f),
+    ("jbsr", 0x4e800000, 0xffc00000, "!s", 0x433f),
+    ("lea", 0x41c00000, 0xf1c00000, "!sAd", 0x433f),
+    ("lpstop", 0xf80001c0, 0xffffffff, "#w", 0x320),
+    ("linkw", 0x4e500000, 0xfff80000, "As#w", 0x433f),
+    ("linkl", 0x48080000, 0xfff80000, "As#l", 0x33c),
+    ("link", 0x4e500000, 0xfff80000, "As#W", 0x433f),
+    ("link", 0x48080000, 0xfff80000, "As#l", 0x33c),
+    ("lslb", 0xe1080000, 0xf1f80000, "QdDs", 0x33f),
+    ("lslb", 0xe1280000, 0xf1f80000, "DdDs", 0x33f),
+    ("lslw", 0xe1480000, 0xf1f80000, "QdDs", 0x33f),
+    ("lslw", 0xe1680000, 0xf1f80000, "DdDs", 0x33f),
+    ("lslw", 0xe3c00000, 0xffc00000, "~s", 0x33f),
+    ("lsll", 0xe1880000, 0xf1f80000, "QdDs", 0x433f),
+    ("lsll", 0xe1a80000, 0xf1f80000, "DdDs", 0x433f),
+    ("lsrb", 0xe0080000, 0xf1f80000, "QdDs", 0x33f),
+    ("lsrb", 0xe0280000, 0xf1f80000, "DdDs", 0x33f),
+    ("lsrw", 0xe0480000, 0xf1f80000, "QdDs", 0x33f),
+    ("lsrw", 0xe0680000, 0xf1f80000, "DdDs", 0x33f),
+    ("lsrw", 0xe2c00000, 0xffc00000, "~s", 0x33f),
+    ("lsrl", 0xe0880000, 0xf1f80000, "QdDs", 0x433f),
+    ("lsrl", 0xe0a80000, 0xf1f80000, "DdDs", 0x433f),
+    ("macw", 0xa0800000, 0xf1800910, "uNuoiI4/Rn", 0x400),
+    ("macw", 0xa0800200, 0xf1800910, "uNuoMh4/Rn", 0x400),
+    ("macw", 0xa0800000, 0xf1800f10, "uNuo4/Rn", 0x400),
+    ("macw", 0xa0000000, 0xf1b00900, "uMumiI", 0x400),
+    ("macw", 0xa0000200, 0xf1b00900, "uMumMh", 0x400),
+    ("macw", 0xa0000000, 0xf1b00f00, "uMum", 0x400),
+    ("macw", 0xa0000000, 0xf1000900, "uNuoiI4/RneG", 0x800),
+    ("macw", 0xa0000200, 0xf1000900, "uNuoMh4/RneG", 0x800),
+    ("macw", 0xa0000000, 0xf1000f00, "uNuo4/RneG", 0x800),
+    ("macw", 0xa0000000, 0xf1300900, "uMumiIeH", 0x800),
+    ("macw", 0xa0000200, 0xf1300900, "uMumMheH", 0x800),
+    ("macw", 0xa0000000, 0xf1300f00, "uMumeH", 0x800),
+    ("macw", 0xa0800000, 0xf1800910, "uNuoiI4/Rn", 0x800),
+    ("macw", 0xa0800200, 0xf1800910, "uNuoMh4/Rn", 0x800),
+    ("macw", 0xa0800000, 0xf1800f10, "uNuo4/Rn", 0x800),
+    ("macw", 0xa0000000, 0xf1b00910, "uMumiI", 0x800),
+    ("macw", 0xa0000200, 0xf1b00910, "uMumMh", 0x800),
+    ("macw", 0xa0000000, 0xf1b00f10, "uMum", 0x800),
+    ("macl", 0xa0800800, 0xf1800910, "RNRoiI4/Rn", 0x400),
+    ("macl", 0xa0800a00, 0xf1800910, "RNRoMh4/Rn", 0x400),
+    ("macl", 0xa0800800, 0xf1800f10, "RNRo4/Rn", 0x400),
+    ("macl", 0xa0000800, 0xf1b00b00, "RMRmiI", 0x400),
+    ("macl", 0xa0000a00, 0xf1b00b00, "RMRmMh", 0x400),
+    ("macl", 0xa0000800, 0xf1b00900, "RMRm", 0x400),
+    ("macl", 0xa0000800, 0xf1000900, "R3R1iI4/RneG", 0x800),
+    ("macl", 0xa0000a00, 0xf1000900, "R3R1Mh4/RneG", 0x800),
+    ("macl", 0xa0000800, 0xf1000f00, "R3R14/RneG", 0x800),
+    ("macl", 0xa0000800, 0xf1300900, "RMRmiIeH", 0x800),
+    ("macl", 0xa0000a00, 0xf1300900, "RMRmMheH", 0x800),
+    ("macl", 0xa0000800, 0xf1300f00, "RMRmeH", 0x800),
+    ("macl", 0xa0800800, 0xf1800910, "RNRoiI4/Rn", 0x800),
+    ("macl", 0xa0800a00, 0xf1800910, "RNRoMh4/Rn", 0x800),
+    ("macl", 0xa0800800, 0xf1800f10, "RNRo4/Rn", 0x800),
+    ("macl", 0xa0000800, 0xf1b00b10, "RMRmiI", 0x800),
+    ("macl", 0xa0000a00, 0xf1b00b10, "RMRmMh", 0x800),
+    ("macl", 0xa0000800, 0xf1b00910, "RMRm", 0x800),
+    ("moveal", 0x20400000, 0xf1c00000, "*lAd", 0x433f),
+    ("moveaw", 0x30400000, 0xf1c00000, "*wAd", 0x433f),
+    ("movclrl", 0xa1c00000, 0xf9f00000, "eFRs", 0x800),
+    ("movec", 0x4e7b0000, 0xffff0000, "R1Jj", 0x433e),
+    ("movec", 0x4e7b0000, 0xffff0000, "R1#j", 0x433e),
+    ("movec", 0x4e7a0000, 0xffff0000, "JjR1", 0x33e),
+    ("movec", 0x4e7a0000, 0xffff0000, "#jR1", 0x33e),
+    ("movemw", 0x48800000, 0xffc00000, "Lw&s", 0x33f),
+    ("movemw", 0x48a00000, 0xfff80000, "lw-s", 0x33f),
+    ("movemw", 0x48800000, 0xffc00000, "#w>s", 0x33f),
+    ("movemw", 0x4c800000, 0xffc00000, "<sLw", 0x33f),
+    ("movemw", 0x4c800000, 0xffc00000, "<s#w", 0x33f),
+    ("moveml", 0x48c00000, 0xffc00000, "Lw&s", 0x33f),
+    ("moveml", 0x48e00000, 0xfff80000, "lw-s", 0x33f),
+    ("moveml", 0x48c00000, 0xffc00000, "#w>s", 0x33f),
+    ("moveml", 0x4cc00000, 0xffc00000, "<sLw", 0x33f),
+    ("moveml", 0x4cc00000, 0xffc00000, "<s#w", 0x33f),
+    ("moveml", 0x48c00000, 0xffc00000, "Lwys", 0x4000),
+    ("moveml", 0x48c00000, 0xffc00000, "#wys", 0x4000),
+    ("moveml", 0x4cc00000, 0xffc00000, "ysLw", 0x4000),
+    ("moveml", 0x4cc00000, 0xffc00000, "ys#w", 0x4000),
+    ("movepw", 0x01080000, 0xf1f80000, "dsDd", 0x33f),
+    ("movepw", 0x01880000, 0xf1f80000, "Ddds", 0x33f),
+    ("movepl", 0x01480000, 0xf1f80000, "dsDd", 0x33f),
+    ("movepl", 0x01c80000, 0xf1f80000, "Ddds", 0x33f),
+    ("moveq", 0x70000000, 0xf1000000, "MsDd", 0x433f),
+    ("moveq", 0x70000000, 0xf1000000, "#BDd", 0x433f),
+    ("moveb", 0x10000000, 0xf0000000, ";b$d", 0x33f),
+    ("moveb", 0x10000000, 0xf0380000, "Ds$d", 0x4000),
+    ("moveb", 0x10100000, 0xf0380000, "as$d", 0x4000),
+    ("moveb", 0x10180000, 0xf0380000, "+s$d", 0x4000),
+    ("moveb", 0x10200000, 0xf0380000, "-s$d", 0x4000),
+    ("moveb", 0x10000000, 0xf0000000, "nsqd", 0x4000),
+    ("moveb", 0x10000000, 0xf1c00000, "obDd", 0x4000),
+    ("moveb", 0x10800000, 0xf1c00000, "obad", 0x4000),
+    ("moveb", 0x10c00000, 0xf1c00000, "ob+d", 0x4000),
+    ("moveb", 0x11000000, 0xf1c00000, "ob-d", 0x4000),
+    ("moveb", 0x103c0000, 0xf03f0000, "#bpd", 0x30000),
+    ("movew", 0x30000000, 0xf0000000, "*w%d", 0x33f),
+    ("movew", 0x30000000, 0xf0000000, "ms%d", 0x4000),
+    ("movew", 0x30000000, 0xf0000000, "nspd", 0x4000),
+    ("movew", 0x30000000, 0xf0000000, "owmd", 0x4000),
+    ("movew", 0x303c0000, 0xf03f0000, "#wpd", 0x30000),
+    ("movew", 0x40c00000, 0xffc00000, "Ss$s", 0x33f),
+    ("movew", 0x40c00000, 0xfff80000, "SsDs", 0x4000),
+    ("movew", 0x42c00000, 0xffc00000, "Cs$s", 0x33e),
+    ("movew", 0x42c00000, 0xfff80000, "CsDs", 0x4000),
+    ("movew", 0x44c00000, 0xffc00000, ";wCd", 0x33f),
+    ("movew", 0x44c00000, 0xfff80000, "DsCd", 0x4000),
+    ("movew", 0x44fc0000, 0xffff0000, "#wCd", 0x4000),
+    ("movew", 0x46c00000, 0xffc00000, ";wSd", 0x33f),
+    ("movew", 0x46c00000, 0xfff80000, "DsSd", 0x4000),
+    ("movew", 0x46fc0000, 0xffff0000, "#wSd", 0x4000),
+    ("movel", 0x70000000, 0xf1000000, "MsDd", 0x433f),
+    ("movel", 0x20000000, 0xf0000000, "*l%d", 0x33f),
+    ("movel", 0x20000000, 0xf0000000, "ms%d", 0x4000),
+    ("movel", 0x20000000, 0xf0000000, "nspd", 0x4000),
+    ("movel", 0x20000000, 0xf0000000, "olmd", 0x4000),
+    ("movel", 0x4e600000, 0xfff80000, "AsUd", 0x4033f),
+    ("movel", 0x4e680000, 0xfff80000, "UdAs", 0x4033f),
+    ("movel", 0xa1800000, 0xfff00000, "EsRs", 0x400),
+    ("movel", 0xa1000000, 0xfff00000, "RsEs", 0x400),
+    ("movel", 0xa13c0000, 0xffff0000, "#lEs", 0x400),
+    ("movel", 0xa9800000, 0xfff00000, "GsRs", 0x400),
+    ("movel", 0xa9000000, 0xfff00000, "RsGs", 0x400),
+    ("movel", 0xa93c0000, 0xffff0000, "#lGs", 0x400),
+    ("movel", 0xad800000, 0xfff00000, "HsRs", 0x400),
+    ("movel", 0xad000000, 0xfff00000, "RsHs", 0x400),
+    ("movel", 0xad3c0000, 0xffff0000, "#lHs", 0x400),
+    ("movel", 0xa9c00000, 0xffff0000, "GsCs", 0x400),
+    ("movel", 0xa1800000, 0xf9f00000, "eFRs", 0x800),
+    ("movel", 0xab800000, 0xfbf00000, "g]Rs", 0x800),
+    ("movel", 0xa9800000, 0xfff00000, "G-Rs", 0x800),
+    ("movel", 0xad800000, 0xfff00000, "H-Rs", 0x800),
+    ("movel", 0xa1100000, 0xf9fc0000, "efeF", 0x800),
+    ("movel", 0xa9c00000, 0xffff0000, "G-C-", 0x800),
+    ("movel", 0xa1000000, 0xf9f00000, "RseF", 0x800),
+    ("movel", 0xa13c0000, 0xf9ff0000, "#leF", 0x800),
+    ("movel", 0xab000000, 0xfbc00000, "Rsg]", 0x800),
+    ("movel", 0xab3c0000, 0xfbff0000, "#lg]", 0x800),
+    ("movel", 0xa9000000, 0xffc00000, "RsG-", 0x800),
+    ("movel", 0xa93c0000, 0xffff0000, "#lG-", 0x800),
+    ("movel", 0xad000000, 0xffc00000, "RsH-", 0x800),
+    ("movel", 0xad3c0000, 0xffff0000, "#lH-", 0x800),
+    ("move", 0x30000000, 0xf0000000, "*w%d", 0x33f),
+    ("move", 0x30000000, 0xf0000000, "ms%d", 0x4000),
+    ("move", 0x30000000, 0xf0000000, "nspd", 0x4000),
+    ("move", 0x30000000, 0xf0000000, "owmd", 0x4000),
+    ("move", 0x303c0000, 0xf03f0000, "#wpd", 0x30000),
+    ("move", 0x40c00000, 0xffc00000, "Ss$s", 0x33f),
+    ("move", 0x40c00000, 0xfff80000, "SsDs", 0x4000),
+    ("move", 0x42c00000, 0xffc00000, "Cs$s", 0x33e),
+    ("move", 0x42c00000, 0xfff80000, "CsDs", 0x4000),
+    ("move", 0x44c00000, 0xffc00000, ";wCd", 0x33f),
+    ("move", 0x44c00000, 0xffc00000, "DsCd", 0x4000),
+    ("move", 0x44fc0000, 0xffff0000, "#wCd", 0x4000),
+    ("move", 0x46c00000, 0xffc00000, ";wSd", 0x33f),
+    ("move", 0x46c00000, 0xffc00000, "DsSd", 0x4000),
+    ("move", 0x46fc0000, 0xffff0000, "#wSd", 0x4000),
+    ("move", 0x4e600000, 0xfff80000, "AsUd", 0x33f),
+    ("move", 0x4e680000, 0xfff80000, "UdAs", 0x33f),
+    ("mov3ql", 0xa1400000, 0xf1c00000, "xd%s", 0x30000),
+    ("mvsb", 0x71000000, 0xf1c00000, "*bDd", 0x30000),
+    ("mvsw", 0x71400000, 0xf1c00000, "*wDd", 0x30000),
+    ("mvzb", 0x71800000, 0xf1c00000, "*bDd", 0x30000),
+    ("mvzw", 0x71c00000, 0xf1c00000, "*wDd", 0x30000),
+    ("movesb", 0x0e000000, 0xffc00fff, "~sR1", 0x33e),
+    ("movesb", 0x0e000800, 0xffc00fff, "R1~s", 0x33e),
+    ("movesw", 0x0e400000, 0xffc00fff, "~sR1", 0x33e),
+    ("movesw", 0x0e400800, 0xffc00fff, "R1~s", 0x33e),
+    ("movesl", 0x0e800000, 0xffc00fff, "~sR1", 0x33e),
+    ("movesl", 0x0e800800, 0xffc00fff, "R1~s", 0x33e),
+    ("move16", 0xf6208000, 0xfff88fff, "+s+1", 0x30),
+    ("move16", 0xf6000000, 0xfff80000, "+s_L", 0x30),
+    ("move16", 0xf6080000, 0xfff80000, "_L+s", 0x30),
+    ("move16", 0xf6100000, 0xfff80000, "as_L", 0x30),
+    ("move16", 0xf6180000, 0xfff80000, "_Las", 0x30),
+    ("msacw", 0xa0800100, 0xf1800910, "uNuoiI4/Rn", 0x400),
+    ("msacw", 0xa0800300, 0xf1800910, "uNuoMh4/Rn", 0x400),
+    ("msacw", 0xa0800100, 0xf1800f10, "uNuo4/Rn", 0x400),
+    ("msacw", 0xa0000100, 0xf1b00900, "uMumiI", 0x400),
+    ("msacw", 0xa0000300, 0xf1b00900, "uMumMh", 0x400),
+    ("msacw", 0xa0000100, 0xf1b00f00, "uMum", 0x400),
+    ("msacw", 0xa0000100, 0xf1000900, "uNuoiI4/RneG", 0x800),
+    ("msacw", 0xa0000300, 0xf1000900, "uNuoMh4/RneG", 0x800),
+    ("msacw", 0xa0000100, 0xf1000f00, "uNuo4/RneG", 0x800),
+    ("msacw", 0xa0000100, 0xf1300900, "uMumiIeH", 0x800),
+    ("msacw", 0xa0000300, 0xf1300900, "uMumMheH", 0x800),
+    ("msacw", 0xa0000100, 0xf1300f00, "uMumeH", 0x800),
+    ("msacl", 0xa0800900, 0xf1800910, "RNRoiI4/Rn", 0x400),
+    ("msacl", 0xa0800b00, 0xf1800910, "RNRoMh4/Rn", 0x400),
+    ("msacl", 0xa0800900, 0xf1800f10, "RNRo4/Rn", 0x400),
+    ("msacl", 0xa0000900, 0xf1b00b00, "RMRmiI", 0x400),
+    ("msacl", 0xa0000b00, 0xf1b00b00, "RMRmMh", 0x400),
+    ("msacl", 0xa0000900, 0xf1b00900, "RMRm", 0x400),
+    ("msacl", 0xa0000900, 0xf1000900, "R3R1iI4/RneG", 0x800),
+    ("msacl", 0xa0000b00, 0xf1000900, "R3R1Mh4/RneG", 0x800),
+    ("msacl", 0xa0000900, 0xf1000f00, "R3R14/RneG", 0x800),
+    ("msacl", 0xa0000900, 0xf1300900, "RMRmiIeH", 0x800),
+    ("msacl", 0xa0000b00, 0xf1300900, "RMRmMheH", 0x800),
+    ("msacl", 0xa0000900, 0xf1300f00, "RMRmeH", 0x800),
+    ("mulsw", 0xc1c00000, 0xf1c00000, ";wDd", 0x433f),
+    ("mulsl", 0x4c000800, 0xffc08ff8, ";lD1", 0x33c),
+    ("mulsl", 0x4c000800, 0xffc08ff8, "qsD1", 0x4000),
+    ("mulsl", 0x4c000c00, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("muluw", 0xc0c00000, 0xf1c00000, ";wDd", 0x433f),
+    ("mulul", 0x4c000000, 0xffc08ff8, ";lD1", 0x33c),
+    ("mulul", 0x4c000000, 0xffc08ff8, "qsD1", 0x4000),
+    ("mulul", 0x4c000400, 0xffc08ff8, ";lD3D1", 0x33c),
+    ("nbcd", 0x48000000, 0xffc00000, "$s", 0x33f),
+    ("negb", 0x44000000, 0xffc00000, "$s", 0x33f),
+    ("negw", 0x44400000, 0xffc00000, "$s", 0x33f),
+    ("negl", 0x44800000, 0xffc00000, "$s", 0x33f),
+    ("negl", 0x44800000, 0xffc00000, "Ds", 0x4000),
+    ("negxb", 0x40000000, 0xffc00000, "$s", 0x33f),
+    ("negxw", 0x40400000, 0xffc00000, "$s", 0x33f),
+    ("negxl", 0x40800000, 0xffc00000, "$s", 0x33f),
+    ("negxl", 0x40800000, 0xffc00000, "Ds", 0x4000),
+    ("nop", 0x4e710000, 0xffff0000, "", 0x433f),
+    ("notb", 0x46000000, 0xffc00000, "$s", 0x33f),
+    ("notw", 0x46400000, 0xffc00000, "$s", 0x33f),
+    ("notl", 0x46800000, 0xffc00000, "$s", 0x33f),
+    ("notl", 0x46800000, 0xffc00000, "Ds", 0x4000),
+    ("orib", 0x00000000, 0xffc00000, "#b$s", 0x33f),
+    ("orib", 0x003c0000, 0xffff0000, "#bCs", 0x33f),
+    ("oriw", 0x00400000, 0xffc00000, "#w$s", 0x33f),
+    ("oriw", 0x007c0000, 0xffff0000, "#wSs", 0x33f),
+    ("oril", 0x00800000, 0xffc00000, "#l$s", 0x33f),
+    ("oril", 0x00800000, 0xffc00000, "#lDs", 0x4000),
+    ("ori", 0x003c0000, 0xffff0000, "#bCs", 0x33f),
+    ("ori", 0x00400000, 0xffc00000, "#w$s", 0x33f),
+    ("ori", 0x007c0000, 0xffff0000, "#wSs", 0x33f),
+    ("orb", 0x00000000, 0xffc00000, "#b$s", 0x33f),
+    ("orb", 0x003c0000, 0xffff0000, "#bCs", 0x33f),
+    ("orb", 0x80000000, 0xf1c00000, ";bDd", 0x33f),
+    ("orb", 0x81000000, 0xf1c00000, "Dd~s", 0x33f),
+    ("orw", 0x00400000, 0xffc00000, "#w$s", 0x33f),
+    ("orw", 0x007c0000, 0xffff0000, "#wSs", 0x33f),
+    ("orw", 0x80400000, 0xf1c00000, ";wDd", 0x33f),
+    ("orw", 0x81400000, 0xf1c00000, "Dd~s", 0x33f),
+    ("orl", 0x00800000, 0xffc00000, "#l$s", 0x33f),
+    ("orl", 0x00800000, 0xffc00000, "#lDs", 0x4000),
+    ("orl", 0x80800000, 0xf1c00000, ";lDd", 0x433f),
+    ("orl", 0x81800000, 0xf1c00000, "Dd~s", 0x433f),
+    ("or", 0x003c0000, 0xffff0000, "#bCs", 0x33f),
+    ("or", 0x00400000, 0xffc00000, "#w$s", 0x33f),
+    ("or", 0x007c0000, 0xffff0000, "#wSs", 0x33f),
+    ("or", 0x80400000, 0xf1c00000, ";wDd", 0x33f),
+    ("or", 0x81400000, 0xf1c00000, "Dd~s", 0x33f),
+    ("pack", 0x81400000, 0xf1f80000, "DsDd#w", 0x3c),
+    ("pack", 0x81480000, 0xf1f80000, "-s-d#w", 0x3c),
+    ("pbac", 0xf0870000, 0xffbf0000, "Bc", 0x80),
+    ("pbacw", 0xf0870000, 0xffff0000, "BW", 0x80),
+    ("pbas", 0xf0860000, 0xffbf0000, "Bc", 0x80),
+    ("pbasw", 0xf0860000, 0xffff0000, "BW", 0x80),
+    ("pbbc", 0xf0810000, 0xffbf0000, "Bc", 0x80),
+    ("pbbcw", 0xf0810000, 0xffff0000, "BW", 0x80),
+    ("pbbs", 0xf0800000, 0xffbf0000, "Bc", 0x80),
+    ("pbbsw", 0xf0800000, 0xffff0000, "BW", 0x80),
+    ("pbcc", 0xf08f0000, 0xffbf0000, "Bc", 0x80),
+    ("pbccw", 0xf08f0000, 0xffff0000, "BW", 0x80),
+    ("pbcs", 0xf08e0000, 0xffbf0000, "Bc", 0x80),
+    ("pbcsw", 0xf08e0000, 0xffff0000, "BW", 0x80),
+    ("pbgc", 0xf08d0000, 0xffbf0000, "Bc", 0x80),
+    ("pbgcw", 0xf08d0000, 0xffff0000, "BW", 0x80),
+    ("pbgs", 0xf08c0000, 0xffbf0000, "Bc", 0x80),
+    ("pbgsw", 0xf08c0000, 0xffff0000, "BW", 0x80),
+    ("pbic", 0xf08b0000, 0xffbf0000, "Bc", 0x80),
+    ("pbicw", 0xf08b0000, 0xffff0000, "BW", 0x80),
+    ("pbis", 0xf08a0000, 0xffbf0000, "Bc", 0x80),
+    ("pbisw", 0xf08a0000, 0xffff0000, "BW", 0x80),
+    ("pblc", 0xf0830000, 0xffbf0000, "Bc", 0x80),
+    ("pblcw", 0xf0830000, 0xffff0000, "BW", 0x80),
+    ("pbls", 0xf0820000, 0xffbf0000, "Bc", 0x80),
+    ("pblsw", 0xf0820000, 0xffff0000, "BW", 0x80),
+    ("pbsc", 0xf0850000, 0xffbf0000, "Bc", 0x80),
+    ("pbscw", 0xf0850000, 0xffff0000, "BW", 0x80),
+    ("pbss", 0xf0840000, 0xffbf0000, "Bc", 0x80),
+    ("pbssw", 0xf0840000, 0xffff0000, "BW", 0x80),
+    ("pbwc", 0xf0890000, 0xffbf0000, "Bc", 0x80),
+    ("pbwcw", 0xf0890000, 0xffff0000, "BW", 0x80),
+    ("pbws", 0xf0880000, 0xffbf0000, "Bc", 0x80),
+    ("pbwsw", 0xf0880000, 0xffff0000, "BW", 0x80),
+    ("pdbac", 0xf0480007, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbas", 0xf0480006, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbbc", 0xf0480001, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbbs", 0xf0480000, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbcc", 0xf048000f, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbcs", 0xf048000e, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbgc", 0xf048000d, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbgs", 0xf048000c, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbic", 0xf048000b, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbis", 0xf048000a, 0xfff8ffff, "DsBw", 0x80),
+    ("pdblc", 0xf0480003, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbls", 0xf0480002, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbsc", 0xf0480005, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbss", 0xf0480004, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbwc", 0xf0480009, 0xfff8ffff, "DsBw", 0x80),
+    ("pdbws", 0xf0480008, 0xfff8ffff, "DsBw", 0x80),
+    ("pea", 0x48400000, 0xffc00000, "!s", 0x433f),
+    ("pflusha", 0xf5180000, 0xfff80000, "", 0x30),
+    ("pflusha", 0xf0002400, 0xffffffff, "", 0x88),
+    ("pflush", 0xf0003010, 0xffc0fe10, "T3T9", 0x88),
+    ("pflush", 0xf0003810, 0xffc0fe10, "T3T9&s", 0x88),
+    ("pflush", 0xf0003008, 0xffc0fe18, "D3T9", 0x88),
+    ("pflush", 0xf0003808, 0xffc0fe18, "D3T9&s", 0x88),
+    ("pflush", 0xf0003000, 0xffc0fe1e, "f3T9", 0x88),
+    ("pflush", 0xf0003800, 0xffc0fe1e, "f3T9&s", 0x88),
+    ("pflush", 0xf5080000, 0xfff80000, "as", 0x30),
+    ("pflush", 0xf5080000, 0xfff80000, "As", 0x30),
+    ("pflushan", 0xf5100000, 0xfff80000, "", 0x30),
+    ("pflushn", 0xf5000000, 0xfff80000, "as", 0x30),
+    ("pflushn", 0xf5000000, 0xfff80000, "As", 0x30),
+    ("pflushr", 0xf000a000, 0xffc0ffff, "|s", 0x80),
+    ("pflushs", 0xf0003410, 0xfff8fe10, "T3T9", 0x80),
+    ("pflushs", 0xf0003c10, 0xfff8fe10, "T3T9&s", 0x80),
+    ("pflushs", 0xf0003408, 0xfff8fe18, "D3T9", 0x80),
+    ("pflushs", 0xf0003c08, 0xfff8fe18, "D3T9&s", 0x80),
+    ("pflushs", 0xf0003400, 0xfff8fe1e, "f3T9", 0x80),
+    ("pflushs", 0xf0003c00, 0xfff8fe1e, "f3T9&s", 0x80),
+    ("ploadr", 0xf0002210, 0xffc0fff0, "T3&s", 0x88),
+    ("ploadr", 0xf0002208, 0xffc0fff8, "D3&s", 0x88),
+    ("ploadr", 0xf0002200, 0xffc0fffe, "f3&s", 0x88),
+    ("ploadw", 0xf0002010, 0xffc0fff0, "T3&s", 0x88),
+    ("ploadw", 0xf0002008, 0xffc0fff8, "D3&s", 0x88),
+    ("ploadw", 0xf0002000, 0xffc0fffe, "f3&s", 0x88),
+    ("plpar", 0xf5c80000, 0xfff80000, "as", 0x20),
+    ("plpaw", 0xf5880000, 0xfff80000, "as", 0x20),
+    ("pmove", 0xf0004000, 0xffc0ffff, "*l08", 0x88),
+    ("pmove", 0xf0005c00, 0xffc0ffff, "*w18", 0x80),
+    ("pmove", 0xf0004000, 0xffc0e3ff, "*b28", 0x80),
+    ("pmove", 0xf0004200, 0xffc0ffff, "08%s", 0x88),
+    ("pmove", 0xf0005e00, 0xffc0ffff, "18%s", 0x80),
+    ("pmove", 0xf0004200, 0xffc0e3ff, "28%s", 0x80),
+    ("pmove", 0xf0004000, 0xffc0e3ff, "|sW8", 0x88),
+    ("pmove", 0xf0004200, 0xffc0e3ff, "W8~s", 0x88),
+    ("pmove", 0xf0006000, 0xffc0ffff, "*wY8", 0x88),
+    ("pmove", 0xf0006200, 0xffc0ffff, "Y8%s", 0x88),
+    ("pmove", 0xf0006600, 0xffc0ffff, "Z8%s", 0x80),
+    ("pmove", 0xf0006000, 0xffc0e3e3, "*wX3", 0x80),
+    ("pmove", 0xf0006200, 0xffc0e3e3, "X3%s", 0x80),
+    ("pmove", 0xf0000800, 0xffc0fbff, "*l38", 0x8),
+    ("pmove", 0xf0000a00, 0xffc0fbff, "38%s", 0x8),
+    ("pmovefd", 0xf0004100, 0xffc0e3ff, "*l08", 0x8),
+    ("pmovefd", 0xf0004100, 0xffc0e3ff, "|sW8", 0x8),
+    ("pmovefd", 0xf0000900, 0xffc0fbff, "*l38", 0x8),
+    ("prestore", 0xf1400000, 0xffc00000, "<s", 0x80),
+    ("psave", 0xf1000000, 0xffc00000, ">s", 0x80),
+    ("psac", 0xf0400007, 0xffc0ffff, "$s", 0x80),
+    ("psas", 0xf0400006, 0xffc0ffff, "$s", 0x80),
+    ("psbc", 0xf0400001, 0xffc0ffff, "$s", 0x80),
+    ("psbs", 0xf0400000, 0xffc0ffff, "$s", 0x80),
+    ("pscc", 0xf040000f, 0xffc0ffff, "$s", 0x80),
+    ("pscs", 0xf040000e, 0xffc0ffff, "$s", 0x80),
+    ("psgc", 0xf040000d, 0xffc0ffff, "$s", 0x80),
+    ("psgs", 0xf040000c, 0xffc0ffff, "$s", 0x80),
+    ("psic", 0xf040000b, 0xffc0ffff, "$s", 0x80),
+    ("psis", 0xf040000a, 0xffc0ffff, "$s", 0x80),
+    ("pslc", 0xf0400003, 0xffc0ffff, "$s", 0x80),
+    ("psls", 0xf0400002, 0xffc0ffff, "$s", 0x80),
+    ("pssc", 0xf0400005, 0xffc0ffff, "$s", 0x80),
+    ("psss", 0xf0400004, 0xffc0ffff, "$s", 0x80),
+    ("pswc", 0xf0400009, 0xffc0ffff, "$s", 0x80),
+    ("psws", 0xf0400008, 0xffc0ffff, "$s", 0x80),
+    ("ptestr", 0xf0008210, 0xffc0e3f0, "T3&st8", 0x88),
+    ("ptestr", 0xf0008310, 0xffc0e310, "T3&st8A9", 0x88),
+    ("ptestr", 0xf0008208, 0xffc0e3f8, "D3&st8", 0x88),
+    ("ptestr", 0xf0008308, 0xffc0e318, "D3&st8A9", 0x88),
+    ("ptestr", 0xf0008200, 0xffc0e3fe, "f3&st8", 0x88),
+    ("ptestr", 0xf0008300, 0xffc0e31e, "f3&st8A9", 0x88),
+    ("ptestr", 0xf5680000, 0xfff80000, "as", 0x10),
+    ("ptestw", 0xf0008010, 0xffc0e3f0, "T3&st8", 0x88),
+    ("ptestw", 0xf0008110, 0xffc0e310, "T3&st8A9", 0x88),
+    ("ptestw", 0xf0008008, 0xffc0e3f8, "D3&st8", 0x88),
+    ("ptestw", 0xf0008108, 0xffc0e318, "D3&st8A9", 0x88),
+    ("ptestw", 0xf0008000, 0xffc0e3fe, "f3&st8", 0x88),
+    ("ptestw", 0xf0008100, 0xffc0e31e, "f3&st8A9", 0x88),
+    ("ptestw", 0xf5480000, 0xfff80000, "as", 0x10),
+    ("ptrapacw", 0xf07a0007, 0xffffffff, "#w", 0x80),
+    ("ptrapacl", 0xf07b0007, 0xffffffff, "#l", 0x80),
+    ("ptrapac", 0xf07c0007, 0xffffffff, "", 0x80),
+    ("ptrapasw", 0xf07a0006, 0xffffffff, "#w", 0x80),
+    ("ptrapasl", 0xf07b0006, 0xffffffff, "#l", 0x80),
+    ("ptrapas", 0xf07c0006, 0xffffffff, "", 0x80),
+    ("ptrapbcw", 0xf07a0001, 0xffffffff, "#w", 0x80),
+    ("ptrapbcl", 0xf07b0001, 0xffffffff, "#l", 0x80),
+    ("ptrapbc", 0xf07c0001, 0xffffffff, "", 0x80),
+    ("ptrapbsw", 0xf07a0000, 0xffffffff, "#w", 0x80),
+    ("ptrapbsl", 0xf07b0000, 0xffffffff, "#l", 0x80),
+    ("ptrapbs", 0xf07c0000, 0xffffffff, "", 0x80),
+    ("ptrapccw", 0xf07a000f, 0xffffffff, "#w", 0x80),
+    ("ptrapccl", 0xf07b000f, 0xffffffff, "#l", 0x80),
+    ("ptrapcc", 0xf07c000f, 0xffffffff, "", 0x80),
+    ("ptrapcsw", 0xf07a000e, 0xffffffff, "#w", 0x80),
+    ("ptrapcsl", 0xf07b000e, 0xffffffff, "#l", 0x80),
+    ("ptrapcs", 0xf07c000e, 0xffffffff, "", 0x80),
+    ("ptrapgcw", 0xf07a000d, 0xffffffff, "#w", 0x80),
+    ("ptrapgcl", 0xf07b000d, 0xffffffff, "#l", 0x80),
+    ("ptrapgc", 0xf07c000d, 0xffffffff, "", 0x80),
+    ("ptrapgsw", 0xf07a000c, 0xffffffff, "#w", 0x80),
+    ("ptrapgsl", 0xf07b000c, 0xffffffff, "#l", 0x80),
+    ("ptrapgs", 0xf07c000c, 0xffffffff, "", 0x80),
+    ("ptrapicw", 0xf07a000b, 0xffffffff, "#w", 0x80),
+    ("ptrapicl", 0xf07b000b, 0xffffffff, "#l", 0x80),
+    ("ptrapic", 0xf07c000b, 0xffffffff, "", 0x80),
+    ("ptrapisw", 0xf07a000a, 0xffffffff, "#w", 0x80),
+    ("ptrapisl", 0xf07b000a, 0xffffffff, "#l", 0x80),
+    ("ptrapis", 0xf07c000a, 0xffffffff, "", 0x80),
+    ("ptraplcw", 0xf07a0003, 0xffffffff, "#w", 0x80),
+    ("ptraplcl", 0xf07b0003, 0xffffffff, "#l", 0x80),
+    ("ptraplc", 0xf07c0003, 0xffffffff, "", 0x80),
+    ("ptraplsw", 0xf07a0002, 0xffffffff, "#w", 0x80),
+    ("ptraplsl", 0xf07b0002, 0xffffffff, "#l", 0x80),
+    ("ptrapls", 0xf07c0002, 0xffffffff, "", 0x80),
+    ("ptrapscw", 0xf07a0005, 0xffffffff, "#w", 0x80),
+    ("ptrapscl", 0xf07b0005, 0xffffffff, "#l", 0x80),
+    ("ptrapsc", 0xf07c0005, 0xffffffff, "", 0x80),
+    ("ptrapssw", 0xf07a0004, 0xffffffff, "#w", 0x80),
+    ("ptrapssl", 0xf07b0004, 0xffffffff, "#l", 0x80),
+    ("ptrapss", 0xf07c0004, 0xffffffff, "", 0x80),
+    ("ptrapwcw", 0xf07a0009, 0xffffffff, "#w", 0x80),
+    ("ptrapwcl", 0xf07b0009, 0xffffffff, "#l", 0x80),
+    ("ptrapwc", 0xf07c0009, 0xffffffff, "", 0x80),
+    ("ptrapwsw", 0xf07a0008, 0xffffffff, "#w", 0x80),
+    ("ptrapwsl", 0xf07b0008, 0xffffffff, "#l", 0x80),
+    ("ptrapws", 0xf07c0008, 0xffffffff, "", 0x80),
+    ("pulse", 0x4acc0000, 0xffff0000, "", 0x4020),
+    ("pvalid", 0xf0002800, 0xffc0ffff, "Vs&s", 0x80),
+    ("pvalid", 0xf0002c00, 0xffc0fff8, "A3&s", 0x80),
+    ("remsl", 0x4c400800, 0xffc08ff8, "qsD3D1", 0x2000),
+    ("remul", 0x4c400000, 0xffc08ff8, "qsD3D1", 0x2000),
+    ("reset", 0x4e700000, 0xffff0000, "", 0x33f),
+    ("rolb", 0xe1180000, 0xf1f80000, "QdDs", 0x33f),
+    ("rolb", 0xe1380000, 0xf1f80000, "DdDs", 0x33f),
+    ("rolw", 0xe1580000, 0xf1f80000, "QdDs", 0x33f),
+    ("rolw", 0xe1780000, 0xf1f80000, "DdDs", 0x33f),
+    ("rolw", 0xe7c00000, 0xffc00000, "~s", 0x33f),
+    ("roll", 0xe1980000, 0xf1f80000, "QdDs", 0x33f),
+    ("roll", 0xe1b80000, 0xf1f80000, "DdDs", 0x33f),
+    ("rorb", 0xe0180000, 0xf1f80000, "QdDs", 0x33f),
+    ("rorb", 0xe0380000, 0xf1f80000, "DdDs", 0x33f),
+    ("rorw", 0xe0580000, 0xf1f80000, "QdDs", 0x33f),
+    ("rorw", 0xe0780000, 0xf1f80000, "DdDs", 0x33f),
+    ("rorw", 0xe6c00000, 0xffc00000, "~s", 0x33f),
+    ("rorl", 0xe0980000, 0xf1f80000, "QdDs", 0x33f),
+    ("rorl", 0xe0b80000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxlb", 0xe1100000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxlb", 0xe1300000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxlw", 0xe1500000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxlw", 0xe1700000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxlw", 0xe5c00000, 0xffc00000, "~s", 0x33f),
+    ("roxll", 0xe1900000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxll", 0xe1b00000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxrb", 0xe0100000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxrb", 0xe0300000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxrw", 0xe0500000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxrw", 0xe0700000, 0xf1f80000, "DdDs", 0x33f),
+    ("roxrw", 0xe4c00000, 0xffc00000, "~s", 0x33f),
+    ("roxrl", 0xe0900000, 0xf1f80000, "QdDs", 0x33f),
+    ("roxrl", 0xe0b00000, 0xf1f80000, "DdDs", 0x33f),
+    ("rtd", 0x4e740000, 0xffff0000, "#w", 0x33e),
+    ("rte", 0x4e730000, 0xffff0000, "", 0x433f),
+    ("rtm", 0x06c00000, 0xfff00000, "Rs", 0x4),
+    ("rtr", 0x4e770000, 0xffff0000, "", 0x33f),
+    ("rts", 0x4e750000, 0xffff0000, "", 0x433f),
+    ("satsl", 0x4c800000, 0xfff80000, "Ds", 0x30000),
+    ("sbcd", 0x81000000, 0xf1f80000, "DsDd", 0x33f),
+    ("sbcd", 0x81080000, 0xf1f80000, "-s-d", 0x33f),
+    ("stldsr", 0x40e746fc, 0xffffffff, "#w", 0x28000),
+    ("trapcc", 0x54fc0000, 0xffff0000, "", 0x33c),
+    ("trapcs", 0x55fc0000, 0xffff0000, "", 0x33c),
+    ("trapeq", 0x57fc0000, 0xffff0000, "", 0x33c),
+    ("tpf", 0x51fc0000, 0xffff0000, "", 0x4000),
+    ("trapf", 0x51fc0000, 0xffff0000, "", 0x433c),
+    ("trapge", 0x5cfc0000, 0xffff0000, "", 0x33c),
+    ("trapgt", 0x5efc0000, 0xffff0000, "", 0x33c),
+    ("traphi", 0x52fc0000, 0xffff0000, "", 0x33c),
+    ("traple", 0x5ffc0000, 0xffff0000, "", 0x33c),
+    ("trapls", 0x53fc0000, 0xffff0000, "", 0x33c),
+    ("traplt", 0x5dfc0000, 0xffff0000, "", 0x33c),
+    ("trapmi", 0x5bfc0000, 0xffff0000, "", 0x33c),
+    ("trapne", 0x56fc0000, 0xffff0000, "", 0x33c),
+    ("trappl", 0x5afc0000, 0xffff0000, "", 0x33c),
+    ("trapt", 0x50fc0000, 0xffff0000, "", 0x33c),
+    ("trapvc", 0x58fc0000, 0xffff0000, "", 0x33c),
+    ("trapvs", 0x59fc0000, 0xffff0000, "", 0x33c),
+    ("trapccw", 0x54fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapcsw", 0x55fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapeqw", 0x57fa0000, 0xffff0000, "#w", 0x33c),
+    ("tpfw", 0x51fa0000, 0xffff0000, "#w", 0x4000),
+    ("trapfw", 0x51fa0000, 0xffff0000, "#w", 0x433c),
+    ("trapgew", 0x5cfa0000, 0xffff0000, "#w", 0x33c),
+    ("trapgtw", 0x5efa0000, 0xffff0000, "#w", 0x33c),
+    ("traphiw", 0x52fa0000, 0xffff0000, "#w", 0x33c),
+    ("traplew", 0x5ffa0000, 0xffff0000, "#w", 0x33c),
+    ("traplsw", 0x53fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapltw", 0x5dfa0000, 0xffff0000, "#w", 0x33c),
+    ("trapmiw", 0x5bfa0000, 0xffff0000, "#w", 0x33c),
+    ("trapnew", 0x56fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapplw", 0x5afa0000, 0xffff0000, "#w", 0x33c),
+    ("traptw", 0x50fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapvcw", 0x58fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapvsw", 0x59fa0000, 0xffff0000, "#w", 0x33c),
+    ("trapccl", 0x54fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapcsl", 0x55fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapeql", 0x57fb0000, 0xffff0000, "#l", 0x33c),
+    ("tpfl", 0x51fb0000, 0xffff0000, "#l", 0x4000),
+    ("trapfl", 0x51fb0000, 0xffff0000, "#l", 0x433c),
+    ("trapgel", 0x5cfb0000, 0xffff0000, "#l", 0x33c),
+    ("trapgtl", 0x5efb0000, 0xffff0000, "#l", 0x33c),
+    ("traphil", 0x52fb0000, 0xffff0000, "#l", 0x33c),
+    ("traplel", 0x5ffb0000, 0xffff0000, "#l", 0x33c),
+    ("traplsl", 0x53fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapltl", 0x5dfb0000, 0xffff0000, "#l", 0x33c),
+    ("trapmil", 0x5bfb0000, 0xffff0000, "#l", 0x33c),
+    ("trapnel", 0x56fb0000, 0xffff0000, "#l", 0x33c),
+    ("trappll", 0x5afb0000, 0xffff0000, "#l", 0x33c),
+    ("traptl", 0x50fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapvcl", 0x58fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapvsl", 0x59fb0000, 0xffff0000, "#l", 0x33c),
+    ("trapv", 0x4e760000, 0xffff0000, "", 0x33f),
+    ("scc", 0x54c00000, 0xffc00000, "$s", 0x33f),
+    ("scc", 0x54c00000, 0xffc00000, "Ds", 0x4000),
+    ("scs", 0x55c00000, 0xffc00000, "$s", 0x33f),
+    ("scs", 0x55c00000, 0xffc00000, "Ds", 0x4000),
+    ("seq", 0x57c00000, 0xffc00000, "$s", 0x33f),
+    ("seq", 0x57c00000, 0xffc00000, "Ds", 0x4000),
+    ("sf", 0x51c00000, 0xffc00000, "$s", 0x33f),
+    ("sf", 0x51c00000, 0xffc00000, "Ds", 0x4000),
+    ("sge", 0x5cc00000, 0xffc00000, "$s", 0x33f),
+    ("sge", 0x5cc00000, 0xffc00000, "Ds", 0x4000),
+    ("sgt", 0x5ec00000, 0xffc00000, "$s", 0x33f),
+    ("sgt", 0x5ec00000, 0xffc00000, "Ds", 0x4000),
+    ("shi", 0x52c00000, 0xffc00000, "$s", 0x33f),
+    ("shi", 0x52c00000, 0xffc00000, "Ds", 0x4000),
+    ("sle", 0x5fc00000, 0xffc00000, "$s", 0x33f),
+    ("sle", 0x5fc00000, 0xffc00000, "Ds", 0x4000),
+    ("sls", 0x53c00000, 0xffc00000, "$s", 0x33f),
+    ("sls", 0x53c00000, 0xffc00000, "Ds", 0x4000),
+    ("slt", 0x5dc00000, 0xffc00000, "$s", 0x33f),
+    ("slt", 0x5dc00000, 0xffc00000, "Ds", 0x4000),
+    ("smi", 0x5bc00000, 0xffc00000, "$s", 0x33f),
+    ("smi", 0x5bc00000, 0xffc00000, "Ds", 0x4000),
+    ("sne", 0x56c00000, 0xffc00000, "$s", 0x33f),
+    ("sne", 0x56c00000, 0xfff80000, "Ds", 0x4000),
+    ("spl", 0x5ac00000, 0xffc00000, "$s", 0x33f),
+    ("spl", 0x5ac00000, 0xfff80000, "Ds", 0x4000),
+    ("st", 0x50c00000, 0xffc00000, "$s", 0x33f),
+    ("st", 0x50c00000, 0xfff80000, "Ds", 0x4000),
+    ("svc", 0x58c00000, 0xffc00000, "$s", 0x33f),
+    ("svc", 0x58c00000, 0xfff80000, "Ds", 0x4000),
+    ("svs", 0x59c00000, 0xffc00000, "$s", 0x33f),
+    ("svs", 0x59c00000, 0xfff80000, "Ds", 0x4000),
+    ("sleep", 0x4e780000, 0xffff0000, "", 0x200),
+    ("stop", 0x4e720000, 0xffff0000, "#w", 0x433f),
+    ("strldsr", 0x40e746fc, 0xffffffff, "#w", 0x8000),
+    ("subal", 0x91c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("subaw", 0x90c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("subib", 0x04000000, 0xffc00000, "#b$s", 0x33f),
+    ("subiw", 0x04400000, 0xffc00000, "#w$s", 0x33f),
+    ("subil", 0x04800000, 0xffc00000, "#l$s", 0x33f),
+    ("subil", 0x04800000, 0xffc00000, "#lDs", 0x4000),
+    ("subqb", 0x51000000, 0xf1c00000, "Qd%s", 0x33f),
+    ("subqw", 0x51400000, 0xf1c00000, "Qd%s", 0x33f),
+    ("subql", 0x51800000, 0xf1c00000, "Qd%s", 0x433f),
+    ("subb", 0x51000000, 0xf1c00000, "Qd%s", 0x33f),
+    ("subb", 0x04000000, 0xffc00000, "#b$s", 0x33f),
+    ("subb", 0x90000000, 0xf1c00000, ";bDd", 0x33f),
+    ("subb", 0x91000000, 0xf1c00000, "Dd~s", 0x33f),
+    ("subw", 0x51400000, 0xf1c00000, "Qd%s", 0x33f),
+    ("subw", 0x04400000, 0xffc00000, "#w$s", 0x33f),
+    ("subw", 0x90c00000, 0xf1c00000, "*wAd", 0x33f),
+    ("subw", 0x90400000, 0xf1c00000, "*wDd", 0x33f),
+    ("subw", 0x91400000, 0xf1c00000, "Dd~s", 0x33f),
+    ("subl", 0x51800000, 0xf1c00000, "Qd%s", 0x433f),
+    ("subl", 0x04800000, 0xffc00000, "#l$s", 0x33f),
+    ("subl", 0x04800000, 0xffc00000, "#lDs", 0x4000),
+    ("subl", 0x91c00000, 0xf1c00000, "*lAd", 0x433f),
+    ("subl", 0x90800000, 0xf1c00000, "*lDd", 0x433f),
+    ("subl", 0x91800000, 0xf1c00000, "Dd~s", 0x433f),
+    ("subxb", 0x91000000, 0xf1f80000, "DsDd", 0x33f),
+    ("subxb", 0x91080000, 0xf1f80000, "-s-d", 0x33f),
+    ("subxw", 0x91400000, 0xf1f80000, "DsDd", 0x33f),
+    ("subxw", 0x91480000, 0xf1f80000, "-s-d", 0x33f),
+    ("subxl", 0x91800000, 0xf1f80000, "DsDd", 0x433f),
+    ("subxl", 0x91880000, 0xf1f80000, "-s-d", 0x33f),
+    ("swap", 0x48400000, 0xfff80000, "Ds", 0x433f),
+    ("swbeg", 0x4afc0000, 0xffff0000, "#w", 0x433f),
+    ("swbegl", 0x4afd0000, 0xffff0000, "#l", 0x433f),
+    ("tas", 0x4ac00000, 0xffc00000, "$s", 0x3033f),
+    ("trap", 0x4e400000, 0xfff00000, "Ts", 0x433f),
+    ("trapx", 0x4e300000, 0xfff00000, "Ts", 0x200),
+    ("tstb", 0x4a000000, 0xffc00000, ";b", 0x433c),
+    ("tstb", 0x4a000000, 0xffc00000, "$b", 0x33f),
+    ("tstw", 0x4a400000, 0xffc00000, "*w", 0x433c),
+    ("tstw", 0x4a400000, 0xffc00000, "$w", 0x33f),
+    ("tstl", 0x4a800000, 0xffc00000, "*l", 0x433c),
+    ("tstl", 0x4a800000, 0xffc00000, "$l", 0x33f),
+    ("unlk", 0x4e580000, 0xfff80000, "As", 0x433f),
+    ("unpk", 0x81800000, 0xf1f80000, "DsDd#w", 0x3c),
+    ("unpk", 0x81880000, 0xf1f80000, "-s-d#w", 0x3c),
+    ("wddatab", 0xfb000000, 0xffc00000, "~s", 0x4000),
+    ("wddataw", 0xfb400000, 0xffc00000, "~s", 0x4000),
+    ("wddatal", 0xfb800000, 0xffc00000, "~s", 0x4000),
+    ("wdebugl", 0xfbd00003, 0xfff8ffff, "as", 0x4000),
+    ("wdebugl", 0xfbe80003, 0xfff8ffff, "ds", 0x4000),
+    ("wdebug", 0xfbd00003, 0xfff8ffff, "as", 0x4000),
+    ("wdebug", 0xfbe80003, 0xfff8ffff, "ds", 0x4000),
+];
+
+// ---- tricore (libr/arch/p/tricore/{tricore.c,gnu/tricore-dis.c,
+// gnu/tricore-opc.c,gnu/cpu-tricore.c}) ----
+// GNU plugin (tricore.cs is the capstone one). Default cpu is v2;
+// the plugin buffer is zero-padded and read_memory never fails, so
+// truncated tails decode with zero extension. print_decoded_insn
+// keeps process-global state (movh.a/lea symbolic address, stale
+// regs/cexp), mirrored thread-locally like kvx/cris.
+const TRICORE_OPMASK: [u32; 39] = [
+    0x0c0000ff, 0x0c0000ff, 0x000000ff, 0x006000ff, 0x0fc000ff, 0x000000ff, 0x800000ff, 0x8000007f,
+    0x800000ff, 0x0fe000ff, 0x006000ff, 0x00e000ff, 0x00e000ff, 0x00e000ff, 0x000000ff, 0x0ff300ff,
+    0x0ffc00ff, 0x0fff00ff, 0x006000ff, 0x00f300ff, 0x00fc00ff, 0x00ff00ff, 0x00e000ff, 0x00e000ff,
+    0x0fc000ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0xf0ff, 0x00ff, 0x00ff,
+    0x00ff, 0x003f, 0x00ff, 0x00ff,
+];
+#[derive(Clone, Copy)]
+struct TricoreState {
+    regs: [i32; 5],
+    cexp: [u64; 5],
+    next_addr: u64,
+    expect_lea: bool,
+    load_areg: [bool; 16],
+    load_hi_addr: [u64; 16],
+    load_addr: u64,
+    print_symbolic_address: bool,
+}
+thread_local! {
+    static TRICORE_STATE: std::cell::Cell<TricoreState> = const {
+        std::cell::Cell::new(TricoreState {
+            regs: [0; 5],
+            cexp: [0; 5],
+            next_addr: 0,
+            expect_lea: false,
+            load_areg: [false; 16],
+            load_hi_addr: [0; 16],
+            load_addr: 0,
+            print_symbolic_address: false,
+        })
+    };
+}
+fn tricore_extract_off18(opcode: u32) -> u32 {
+    let o1 = (opcode & 0x003f0000) >> 16;
+    let o2 = (opcode & 0xf0000000) >> 22;
+    let o3 = (opcode & 0x03c00000) >> 12;
+    let o4 = (opcode & 0x0000f000) << 2;
+    o1 | o2 | o3 | o4
+}
+fn tricore_decode_field(
+    fmt: usize,
+    field: u8,
+    arg: u8,
+    opcode: u32,
+    regs: &mut [i32; 5],
+    cexp: &mut [u64; 5],
+    i: usize,
+) {
+    match (fmt, field) {
+        (0, b'1') => {
+            cexp[i] = (tricore_extract_off18(opcode)) as u64;
+        }
+        (0, b'2') => {
+            regs[i] = ((opcode & 0xf00) >> 8) as i32;
+        }
+        (1, b'1') => {
+            cexp[i] = (tricore_extract_off18(opcode)) as u64;
+        }
+        (1, b'2') => {
+            cexp[i] = ((opcode & 0x800) >> 11) as u64;
+        }
+        (1, b'3') => {
+            cexp[i] = ((opcode & 0x700) >> 8) as u64;
+        }
+        (2, b'1') => {
+            cexp[i] = (((opcode & 0xffff0000) >> 16) | ((opcode & 0x0000ff00) << 8)) as u64;
+        }
+        (3, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (3, b'2') => {
+            cexp[i] = ((opcode & 0x0f800000) >> 23) as u64;
+        }
+        (3, b'3') => {
+            cexp[i] = ((opcode & 0x001f0000) >> 16) as u64;
+        }
+        (3, b'4') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (3, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (4, b'1') => {
+            cexp[i] = (((opcode & 0x003f0000) >> 16) | ((opcode & 0xf0000000) >> 22)) as u64;
+        }
+        (4, b'2') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (4, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (5, b'1') => {
+            cexp[i] = (((opcode & 0x003f0000) >> 16)
+                | ((opcode & 0xf0000000) >> 22)
+                | ((opcode & 0x0fc00000) >> 12)) as u64;
+        }
+        (5, b'2') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (5, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (6, b'1') => {
+            cexp[i] = ((opcode & 0x7fff0000) >> 16) as u64;
+        }
+        (6, b'2') => {
+            cexp[i] = ((opcode & 0x0000f000) >> 12) as u64;
+        }
+        (6, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (7, b'1') => {
+            cexp[i] = ((opcode & 0x7fff0000) >> 16) as u64;
+        }
+        (7, b'2') => {
+            cexp[i] = ((opcode & 0x0000f000) >> 12) as u64;
+            cexp[i] |= ((opcode & 0x00000080) >> 3) as u64;
+        }
+        (7, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (8, b'1') => {
+            cexp[i] = ((opcode & 0x7fff0000) >> 16) as u64;
+        }
+        (8, b'2') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (8, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (9, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (9, b'2') => {
+            cexp[i] = ((opcode & 0x001ff000) >> 12) as u64;
+        }
+        (9, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (10, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (10, b'2') => {
+            cexp[i] = ((opcode & 0x0f800000) >> 23) as u64;
+        }
+        (10, b'3') => {
+            cexp[i] = ((opcode & 0x001f0000) >> 16) as u64;
+        }
+        (10, b'4') => {
+            cexp[i] = ((opcode & 0x0000f000) >> 12) as u64;
+        }
+        (10, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (11, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (11, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (11, b'3') => {
+            cexp[i] = ((opcode & 0x001ff000) >> 12) as u64;
+        }
+        (11, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (12, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (12, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (12, b'3') => {
+            cexp[i] = ((opcode & 0x0000f000) >> 12) as u64;
+        }
+        (12, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (13, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (13, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (13, b'3') => {
+            cexp[i] = ((opcode & 0x001f0000) >> 16) as u64;
+        }
+        (13, b'4') => {
+            cexp[i] = ((opcode & 0x0000f000) >> 12) as u64;
+        }
+        (13, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (14, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (14, b'2') => {
+            cexp[i] = ((opcode & 0x0ffff000) >> 12) as u64;
+        }
+        (14, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (15, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (15, b'2') => {
+            cexp[i] = ((opcode & 0x00030000) >> 16) as u64;
+        }
+        (15, b'3') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (15, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (16, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (16, b'2') => {
+            cexp[i] = ((opcode & 0x00030000) >> 16) as u64;
+        }
+        (16, b'3') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (16, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (17, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (17, b'2') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (17, b'3') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (18, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (18, b'2') => {
+            cexp[i] = ((opcode & 0x0f800000) >> 23) as u64;
+        }
+        (18, b'3') => {
+            cexp[i] = ((opcode & 0x001f0000) >> 16) as u64;
+        }
+        (18, b'4') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (18, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (19, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (19, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (19, b'3') => {
+            cexp[i] = ((opcode & 0x00030000) >> 16) as u64;
+        }
+        (19, b'4') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (19, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (20, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (20, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (20, b'3') => {
+            cexp[i] = ((opcode & 0x00030000) >> 16) as u64;
+        }
+        (20, b'4') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (20, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (21, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (21, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (21, b'3') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (21, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (22, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (22, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (22, b'3') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (22, b'4') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (23, b'1') => {
+            regs[i] = ((opcode & 0xf0000000) >> 28) as i32;
+        }
+        (23, b'2') => {
+            regs[i] = ((opcode & 0x0f000000) >> 24) as i32;
+        }
+        (23, b'3') => {
+            cexp[i] = ((opcode & 0x001f0000) >> 16) as u64;
+        }
+        (23, b'4') => {
+            regs[i] = ((opcode & 0x0000f000) >> 12) as i32;
+        }
+        (23, b'5') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (24, b'1') => {
+            regs[i] = ((opcode & 0x00000f00) >> 8) as i32;
+        }
+        (25, b'1') => {
+            cexp[i] = ((opcode & 0xff00) >> 8) as u64;
+        }
+        (26, b'1') => {
+            cexp[i] = ((opcode & 0xf000) >> 12) as u64;
+        }
+        (26, b'2') => {
+            cexp[i] = ((opcode & 0x0f00) >> 8) as u64;
+            if arg == b'x' {
+                cexp[i] += 0x10;
+            }
+        }
+        (27, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (27, b'2') => {
+            cexp[i] = ((opcode & 0x0f00) >> 8) as u64;
+            if arg == b'x' {
+                cexp[i] += 0x10;
+            }
+        }
+        (28, b'1') => {
+            cexp[i] = ((opcode & 0xf000) >> 12) as u64;
+            if arg == b'5' {
+                cexp[i] |= ((opcode & 0x0080) >> 3) as u64;
+            }
+        }
+        (28, b'2') => {
+            cexp[i] = ((opcode & 0x0f00) >> 8) as u64;
+        }
+        (29, b'1') => {
+            cexp[i] = ((opcode & 0xff00) >> 8) as u64;
+        }
+        (30, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (30, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (31, b'1') => {
+            cexp[i] = ((opcode & 0xf000) >> 12) as u64;
+        }
+        (31, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (32, b'1') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (33, b'1') => {
+            cexp[i] = ((opcode & 0xf000) >> 12) as u64;
+        }
+        (33, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (34, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (34, b'2') => {
+            cexp[i] = ((opcode & 0x0f00) >> 8) as u64;
+        }
+        (35, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (35, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (36, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (36, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (36, b'3') => {
+            cexp[i] = ((opcode & 0x00c0) >> 6) as u64;
+        }
+        (37, b'1') => {
+            regs[i] = ((opcode & 0xf000) >> 12) as i32;
+        }
+        (37, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        (38, b'1') => {
+            cexp[i] = ((opcode & 0xf000) >> 12) as u64;
+        }
+        (38, b'2') => {
+            regs[i] = ((opcode & 0x0f00) >> 8) as i32;
+        }
+        _ => {}
+    }
+}
+type TricoreOpc = (
+    &'static str,
+    u8,
+    u32,
+    u32,
+    usize,
+    &'static str,
+    &'static str,
+    u32,
+);
+fn decode_tricore_gnu(bytes: &[u8], base: u64) -> Result<Instruction> {
+    get(bytes, 0)?;
+    let mut buf = [0u8; 4];
+    let n = bytes.len().min(4);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    let len32 = buf[0] & 1 != 0;
+    let insn = if len32 {
+        u32::from_le_bytes(buf)
+    } else {
+        u16::from_le_bytes([buf[0], buf[1]]) as u32
+    };
+    let idx = insn & 0x3f;
+    // Hash buckets prepend in table order: scan in reverse, only
+    // entries whose opcode low 6 bits equal the insn's, filtered
+    // by MATCHES_ISA for current_isa = TRICORE_V2 (default cpu).
+    let mut found: Option<&TricoreOpc> = None;
+    for opc in TRICORE_OPC.iter().rev() {
+        if opc.2 & 0x3f != idx {
+            continue;
+        }
+        if !(opc.7 == 0 || (opc.7 & 0xf) & 4 != 0) {
+            continue;
+        }
+        if (opc.1 != 0) != len32 || insn & opc.3 != 0 {
+            continue;
+        }
+        if insn & TRICORE_OPMASK[opc.4] != opc.2 {
+            continue;
+        }
+        found = Some(opc);
+        break;
+    }
+    let Some(opc) = found else {
+        // .hword pseudo-op, converted to invalid by the plugin's
+        // analop ('.' prefix), size 2.
+        return Ok(Instruction::new(
+            base,
+            m68k_gnu_raw(bytes, 2),
+            "invalid",
+            "",
+        ));
+    };
+    let size = if len32 { 4 } else { 2 };
+    let text = TRICORE_STATE.with(|cell| {
+        let mut st = cell.get();
+        for i in 0..opc.5.len() {
+            tricore_decode_field(
+                opc.4,
+                opc.6.as_bytes()[i],
+                opc.5.as_bytes()[i],
+                insn,
+                &mut st.regs,
+                &mut st.cexp,
+                i,
+            );
+        }
+        let text = tricore_print(base, opc, &mut st);
+        cell.set(st);
+        text
+    });
+    if text.starts_with('.') {
+        return Ok(Instruction::new(
+            base,
+            m68k_gnu_raw(bytes, 2),
+            "invalid",
+            "",
+        ));
+    }
+    let (mnemonic, operands) = match text.split_once(' ') {
+        Some((m, o)) if !o.is_empty() => (m.to_string(), o.to_string()),
+        // Operand-less forms print "name " with a trailing space.
+        _ => (text, String::new()),
+    };
+    Ok(Instruction::new(
+        base,
+        m68k_gnu_raw(bytes, size),
+        mnemonic,
+        operands,
+    ))
+}
+fn tricore_print(base: u64, opc: &TricoreOpc, st: &mut TricoreState) -> String {
+    let name = opc.0;
+    let nr = opc.5.len();
+    let args = opc.5.as_bytes();
+    if name == "nor"
+        && (nr == 1 || (nr == 3 && args[2] == b'n' && st.regs[0] == st.regs[1] && st.cexp[2] == 0))
+    {
+        return format!("not d{}", st.regs[0]);
+    }
+    let mut out = format!("{name} ");
+    if base != st.next_addr {
+        st.expect_lea = false;
+        st.print_symbolic_address = false;
+    }
+    st.next_addr = base.wrapping_add(if opc.1 != 0 { 4 } else { 2 });
+    if name == "movh.a" {
+        st.load_areg[st.regs[0] as usize] = true;
+        st.load_hi_addr[st.regs[0] as usize] = st.cexp[1] << 16;
+        st.expect_lea = true;
+        st.print_symbolic_address = false;
+    } else if st.expect_lea
+        && (name == "lea"
+            || name.starts_with("ld.")
+            || name.starts_with("st.")
+            || name.starts_with("swap")
+            || name == "ldmst")
+    {
+        if nr == 3 {
+            if name == "lea" || name.starts_with("ld.") || name == "ldmst" {
+                if st.load_areg[st.regs[1] as usize] {
+                    st.load_addr = st.load_hi_addr[st.regs[1] as usize]
+                        .wrapping_add(st.cexp[2] as u16 as i16 as i64 as u64);
+                    st.print_symbolic_address = true;
+                }
+            } else if st.load_areg[st.regs[0] as usize] {
+                st.load_addr = st.load_hi_addr[st.regs[0] as usize]
+                    .wrapping_add(st.cexp[1] as u16 as i16 as i64 as u64);
+                st.print_symbolic_address = true;
+            }
+        }
+    } else {
+        st.print_symbolic_address = false;
+    }
+    if name.starts_with("ld.a")
+        || name.starts_with("add.a")
+        || name.starts_with("sub.a")
+        || name == "mov.a"
+        || name.starts_with("addsc.a")
+    {
+        st.load_areg[st.regs[0] as usize] = false;
+    } else if name == "mov.aa" {
+        st.load_areg[st.regs[0] as usize] = st.load_areg[st.regs[1] as usize];
+    } else if name.starts_with("call") {
+        st.load_areg[2..8].fill(false);
+    } else if name.starts_with("ret") {
+        st.load_areg[2..8].fill(false);
+        st.load_areg[10..16].fill(false);
+    }
+    let mut needs_creg = name == "mfcr" || name == "mtcr";
+    for i in 0..nr {
+        let mut need_comma = i < nr - 1;
+        match args[i] {
+            b'd' => out.push_str(&format!("d{}", st.regs[i])),
+            b'g' => out.push_str(&format!("d{}l", st.regs[i])),
+            b'G' => out.push_str(&format!("d{}u", st.regs[i])),
+            b'-' => out.push_str(&format!("d{}ll", st.regs[i])),
+            b'+' => out.push_str(&format!("d{}uu", st.regs[i])),
+            b'l' => out.push_str(&format!("d{}lu", st.regs[i])),
+            b'L' => out.push_str(&format!("d{}ul", st.regs[i])),
+            b'D' => out.push_str(&format!("e{}", st.regs[i])),
+            b'i' => out.push_str("d15"),
+            b'a' | b'A' => {
+                if st.regs[i] == 10 {
+                    out.push_str("sp");
+                } else {
+                    out.push_str(&format!("a{}", st.regs[i]));
+                }
+            }
+            b'I' => out.push_str("a15"),
+            b'P' => out.push_str("sp"),
+            b'k' | b'6' | b'v' | b'1' | b'2' | b'3' | b'f' | b'5' | b'8' | b'n' | b'M' => {
+                if matches!(args[i], b'k' | b'6') {
+                    st.cexp[i] <<= 1;
+                }
+                if matches!(args[i], b'k' | b'6' | b'v') {
+                    st.cexp[i] <<= 1;
+                }
+                if (st.cexp[i] as u32 as i32) < 256 {
+                    out.push_str(&format!("{}", st.cexp[i]));
+                } else {
+                    out.push_str(&format!("0x{:x}", st.cexp[i]));
+                }
+            }
+            b'4' => {
+                if st.cexp[i] & 0x8 != 0 {
+                    st.cexp[i] |= !0xf;
+                }
+                out.push_str(&format!("{}", st.cexp[i] as i64));
+            }
+            b'F' => {
+                if st.cexp[i] & 0x10 != 0 {
+                    st.cexp[i] |= !0x1f;
+                }
+                out.push_str(&format!("{}", st.cexp[i] as i64));
+            }
+            b'9' => {
+                if st.cexp[i] & 0x100 != 0 {
+                    st.cexp[i] |= !0x1ff;
+                }
+                out.push_str(&format!("{}", st.cexp[i] as i64));
+            }
+            b'0' => {
+                if st.cexp[i] & 0x200 != 0 {
+                    st.cexp[i] |= !0x3ff;
+                }
+                out.push_str(&format!("{}", st.cexp[i] as i64));
+                if st.print_symbolic_address {
+                    out.push_str(&format!(" <0x{:08x}>", st.load_addr));
+                }
+            }
+            b'w' => {
+                if st.cexp[i] & 0x8000 != 0 {
+                    st.cexp[i] |= !0xffff;
+                }
+                if (st.cexp[i] as u32 as i32) < 256 {
+                    out.push_str(&format!("{}", st.cexp[i] as i64));
+                } else {
+                    out.push_str(&format!("0x{:x}", st.cexp[i]));
+                }
+                if st.print_symbolic_address {
+                    out.push_str(&format!(" <0x{:08x}>", st.load_addr));
+                }
+            }
+            b't' => {
+                let abs = (st.cexp[i] & 0x3fff) | ((st.cexp[i] & 0x3c000) << 14);
+                out.push_str(&format!("0x{abs:08x}"));
+            }
+            b'T' => {
+                let abs = ((st.cexp[i] & 0xfffff) << 1) | ((st.cexp[i] & 0xf00000) << 8);
+                out.push_str(&format!("0x{abs:08x}"));
+            }
+            b'o' => {
+                if st.cexp[i] & 0x4000 != 0 {
+                    st.cexp[i] |= !0x7fff;
+                }
+                out.push_str(&format!("0x{:08x}", (st.cexp[i] << 1).wrapping_add(base)));
+            }
+            b'O' => {
+                if st.cexp[i] & 0x800000 != 0 {
+                    st.cexp[i] |= !0xffffff;
+                }
+                out.push_str(&format!("0x{:08x}", (st.cexp[i] << 1).wrapping_add(base)));
+            }
+            b'R' => {
+                if st.cexp[i] & 0x80 != 0 {
+                    st.cexp[i] |= !0xff;
+                }
+                out.push_str(&format!("0x{:08x}", (st.cexp[i] << 1).wrapping_add(base)));
+            }
+            b'r' | b'm' | b'x' => {
+                if args[i] == b'r' {
+                    st.cexp[i] |= !0xf;
+                }
+                out.push_str(&format!("0x{:08x}", (st.cexp[i] << 1).wrapping_add(base)));
+            }
+            b'c' | b'W' => {
+                if args[i] == b'c' {
+                    needs_creg = true;
+                }
+                if needs_creg {
+                    if TRICORE_SFR_ADDRS.contains(&st.cexp[i]) {
+                        out.push_str(&format!("#0x{:04x}", st.cexp[i]));
+                    } else {
+                        out.push_str(&format!("$0x{:04x} (unknown SFR)", st.cexp[i]));
+                    }
+                } else {
+                    out.push_str(&format!("0x{:x}", st.cexp[i]));
+                }
+            }
+            b'&' | b'@' => {
+                if args[i] == b'&' {
+                    st.regs[i] = 10;
+                }
+                if st.regs[i] == 10 {
+                    out.push_str("[sp]");
+                } else {
+                    out.push_str(&format!("[a{}]", st.regs[i]));
+                }
+                if need_comma {
+                    need_comma = matches!(args[i + 1], b'a' | b'd');
+                }
+            }
+            b'<' => {
+                if st.regs[i] == 10 {
+                    out.push_str("[+sp]");
+                } else {
+                    out.push_str(&format!("[+a{}]", st.regs[i]));
+                }
+                need_comma = false;
+            }
+            b'>' => {
+                if st.regs[i] == 10 {
+                    out.push_str("[sp+]");
+                } else {
+                    out.push_str(&format!("[a{}+]", st.regs[i]));
+                }
+                if need_comma {
+                    need_comma = matches!(args[i + 1], b'a' | b'd');
+                }
+            }
+            b'*' => {
+                if st.regs[i] == 10 {
+                    out.push_str("[sp+c]");
+                } else {
+                    out.push_str(&format!("[a{}+c]", st.regs[i]));
+                }
+                need_comma = false;
+            }
+            b'#' => {
+                if st.regs[i] == 10 {
+                    out.push_str("[sp+r]");
+                } else {
+                    out.push_str(&format!("[a{}+r]", st.regs[i]));
+                }
+            }
+            b'?' => {
+                if st.regs[i] == 10 {
+                    out.push_str("[sp+i]");
+                } else {
+                    out.push_str(&format!("[a{}+i]", st.regs[i]));
+                }
+            }
+            b'S' => {
+                out.push_str("[a15]");
+                need_comma = false;
+            }
+            _ => {}
+        }
+        if need_comma {
+            out.push_str(", ");
+        }
+    }
+    out
+}
+static TRICORE_SFR_ADDRS: &[u64] = &[
+    0x8000, 0x8004, 0x8008, 0x800c, 0x8010, 0x8014, 0x8018, 0x801c, 0x8020, 0x9000, 0x9008, 0x9010,
+    0x9018, 0x901c, 0x9200, 0x9208, 0x920c, 0x9214, 0xc000, 0xc004, 0xc008, 0xc00c, 0xc010, 0xc014,
+    0xc018, 0xc01c, 0xc400, 0xc404, 0xc408, 0xc40c, 0xc410, 0xc414, 0xc418, 0xc41c, 0xc800, 0xc804,
+    0xc808, 0xc80c, 0xc810, 0xc814, 0xc818, 0xc81c, 0xcc00, 0xcc04, 0xcc08, 0xcc0c, 0xcc10, 0xcc14,
+    0xcc18, 0xcc1c, 0xd000, 0xd004, 0xd008, 0xd00c, 0xd010, 0xd014, 0xd018, 0xd01c, 0xd400, 0xd404,
+    0xd408, 0xd40c, 0xd410, 0xd414, 0xd418, 0xd41c, 0xd800, 0xd804, 0xd808, 0xd80c, 0xd810, 0xd814,
+    0xd818, 0xd81c, 0xdc00, 0xdc04, 0xdc08, 0xdc0c, 0xdc10, 0xdc14, 0xdc18, 0xdc1c, 0xe000, 0xe001,
+    0xe002, 0xe003, 0xe080, 0xe081, 0xe082, 0xe083, 0xe200, 0xe201, 0xe280, 0xe281, 0xfd00, 0xfd04,
+    0xfd08, 0xfd0c, 0xfd10, 0xfd20, 0xfd24, 0xfe00, 0xfe04, 0xfe08, 0xfe14, 0xfe18, 0xfe20, 0xfe24,
+    0xfe28, 0xfe2c, 0xfe38, 0xfe3c, 0xf0000000, 0xf0000008, 0xf0000010, 0xf0000014, 0xf0000020,
+    0xf0000024, 0xf0000028, 0xf000002c, 0xf0000030, 0xf0000034, 0xf0000040, 0xf0000044, 0xf0000048,
+    0xf0000300, 0xf0000308, 0xf0000320, 0xf0000324, 0xf0000328, 0xf000032c, 0xf0000330, 0xf0000334,
+    0xf0000338, 0xf000033c, 0xf0000408, 0xf0000468, 0xf000046c, 0xf0000510, 0xf0000514, 0xf0000518,
+    0xf0000520, 0xf0000524, 0xf0000528, 0xf000052c, 0xf0000530, 0xf0000534, 0xf0000538, 0xf000053c,
+    0xf0000560, 0xf0000564, 0xf0000568, 0xf000056c, 0xf0000570, 0xf0000574, 0xf0000578, 0xf000057c,
+    0xf0000700, 0xf0000708, 0xf0000710, 0xf0000714, 0xf0000718, 0xf000071c, 0xf0000720, 0xf0000724,
+    0xf0000728, 0xf000072c, 0xf0000730, 0xf0000734, 0xf0000738, 0xf000073c, 0xf0000740, 0xf0000744,
+    0xf0000748, 0xf000074c, 0xf0000750, 0xf0000754, 0xf0000758, 0xf000075c, 0xf0000760, 0xf00007dc,
+    0xf00007e0, 0xf00007e4, 0xf00007e8, 0xf00007ec, 0xf00007f0, 0xf00007f4, 0xf00007f8, 0xf00007fc,
+    0xf0003f00, 0xf0003f08, 0xf0003f10, 0xf0003f14, 0xf0003f20, 0xf0003ff0, 0xf0003ff4, 0xf0003ff8,
+    0xf0003ffc,
+];
+static TRICORE_OPC: &[TricoreOpc] = &[
+    ("abs", 1, 0x01c0000b, 0x0e3f0ff4, 15, "dd", "13", 0),
+    ("abs.b", 1, 0x05c0000b, 0x0a3f0ff4, 15, "dd", "13", 0),
+    ("abs.h", 1, 0x07c0000b, 0x083f0ff4, 15, "dd", "13", 0),
+    ("absdif", 1, 0x00e0000b, 0x0f1f00f4, 15, "ddd", "143", 0),
+    ("absdif", 1, 0x01c0008b, 0x0e200074, 9, "dd9", "132", 0),
+    ("absdif.b", 1, 0x04e0000b, 0x0b1f00f4, 15, "ddd", "143", 0),
+    ("absdif.h", 1, 0x06e0000b, 0x091f00f4, 15, "ddd", "143", 0),
+    ("absdifs", 1, 0x00f0000b, 0x0f0f00f4, 15, "ddd", "143", 0),
+    ("absdifs", 1, 0x01e0008b, 0x0e000074, 9, "dd9", "132", 0),
+    ("absdifs.b", 1, 0x04f0000b, 0x0b0f00f4, 15, "ddd", "143", 1),
+    ("absdifs.h", 1, 0x06f0000b, 0x090f00f4, 15, "ddd", "143", 0),
+    ("abss", 1, 0x01d0000b, 0x0e2f0ff4, 15, "dd", "13", 0),
+    ("abss.b", 1, 0x05d0000b, 0x0a2f0ff4, 15, "dd", "13", 1),
+    ("abss.h", 1, 0x07d0000b, 0x082f0ff4, 15, "dd", "13", 0),
+    ("add", 0, 0x00000012, 0xffff00ed, 35, "did", "201", 6),
+    ("add", 0, 0x00000092, 0xffff006d, 33, "di4", "201", 6),
+    ("add", 0, 0x0000001a, 0xffff00e5, 35, "idd", "021", 0),
+    ("add", 0, 0x00000042, 0xffff00bd, 35, "dd", "21", 0),
+    ("add", 0, 0x0000009a, 0xffff0065, 33, "id4", "021", 0),
+    ("add", 0, 0x000000c2, 0xffff003d, 33, "d4", "21", 0),
+    ("add", 1, 0x0000000b, 0x0fff00f4, 15, "ddd", "143", 0),
+    ("add", 1, 0x0000008b, 0x0fe00074, 9, "dd9", "132", 0),
+    ("add.a", 0, 0x00000030, 0xffff00cf, 35, "aa", "21", 6),
+    ("add.a", 0, 0x000000b0, 0xffff004f, 33, "a4", "21", 6),
+    ("add.a", 1, 0x00100001, 0x0fef00fe, 15, "aaa", "143", 0),
+    ("add.b", 1, 0x0400000b, 0x0bff00f4, 15, "ddd", "143", 0),
+    ("add.f", 1, 0x0021006b, 0x00def094, 19, "ddd", "125", 6),
+    ("add.h", 1, 0x0600000b, 0x09ff00f4, 15, "ddd", "143", 0),
+    ("addc", 1, 0x0050000b, 0x0faf00f4, 15, "ddd", "143", 0),
+    ("addc", 1, 0x00a0008b, 0x0f400074, 9, "dd9", "132", 0),
+    ("addi", 1, 0x0000001b, 0x000000e4, 14, "ddw", "132", 0),
+    ("addih", 1, 0x0000009b, 0x00000064, 14, "ddW", "132", 0),
+    ("addih.a", 1, 0x00000011, 0x000000ee, 14, "aaW", "132", 0),
+    ("adds", 0, 0x00000022, 0xffff00dd, 35, "dd", "21", 0),
+    ("adds", 1, 0x0020000b, 0x0fdf00f4, 15, "ddd", "143", 0),
+    ("adds", 1, 0x0040008b, 0x0fa00074, 9, "dd9", "132", 0),
+    ("adds.b", 1, 0x0420000b, 0x0bdf00f4, 15, "ddd", "143", 1),
+    ("adds.bu", 1, 0x0430000b, 0x0bcf00f4, 15, "ddd", "143", 1),
+    ("adds.h", 1, 0x0620000b, 0x09df00f4, 15, "ddd", "143", 0),
+    ("adds.hu", 1, 0x0630000b, 0x09cf00f4, 15, "ddd", "143", 0),
+    ("adds.u", 1, 0x0030000b, 0x0fcf00f4, 15, "ddd", "143", 0),
+    ("adds.u", 1, 0x0060008b, 0x0f800074, 9, "dd9", "132", 0),
+    ("addsc.a", 0, 0x00000010, 0xffff002f, 36, "ad2", "213", 1),
+    ("addsc.a", 0, 0x00000010, 0xffff002f, 36, "aai2", "2103", 6),
+    ("addsc.a", 1, 0x06000001, 0x09fc00fe, 15, "aad2", "1432", 1),
+    ("addsc.a", 1, 0x06000001, 0x09fc00fe, 15, "aad2", "1342", 6),
+    ("addsc.a", 1, 0x06010001, 0x09fc00fe, 15, "aad2", "1342", 6),
+    ("addsc.a", 1, 0x06020001, 0x09fc00fe, 15, "aad2", "1342", 6),
+    ("addsc.a", 1, 0x06030001, 0x09fc00fe, 15, "aad2", "1342", 6),
+    ("addsc.at", 1, 0x06200001, 0x09df00fe, 15, "aad", "143", 1),
+    ("addsc.at", 1, 0x06200001, 0x09df00fe, 15, "aad", "134", 6),
+    ("addx", 1, 0x0040000b, 0x0fbf00f4, 15, "ddd", "143", 0),
+    ("addx", 1, 0x0080008b, 0x0f600074, 9, "dd9", "132", 0),
+    ("and", 0, 0x00000016, 0xffff00e9, 35, "dd", "21", 1),
+    ("and", 0, 0x00000026, 0xffff00d9, 35, "dd", "21", 6),
+    ("and", 0, 0x00000096, 0xffff0069, 29, "i8", "01", 1),
+    ("and", 0, 0x00000016, 0xffff00e9, 29, "i8", "01", 6),
+    ("and", 1, 0x0080000f, 0x0f7f00f0, 15, "ddd", "143", 0),
+    ("and", 1, 0x0100008f, 0x0ee00070, 9, "ddn", "132", 0),
+    (
+        "and.and.t",
+        1,
+        0x00000047,
+        0x006000b8,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    (
+        "and.andn.t",
+        1,
+        0x00600047,
+        0x000000b8,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    ("and.eq", 1, 0x0200000b, 0x0dff00f4, 15, "ddd", "143", 0),
+    ("and.eq", 1, 0x0400008b, 0x0be00074, 9, "dd9", "132", 0),
+    ("and.ge", 1, 0x0240000b, 0x0dbf00f4, 15, "ddd", "143", 0),
+    ("and.ge", 1, 0x0480008b, 0x0b600074, 9, "dd9", "132", 0),
+    ("and.ge.u", 1, 0x0250000b, 0x0daf00f4, 15, "ddd", "143", 0),
+    ("and.ge.u", 1, 0x04a0008b, 0x0b400074, 9, "ddn", "132", 0),
+    ("and.lt", 1, 0x0220000b, 0x0ddf00f4, 15, "ddd", "143", 0),
+    ("and.lt", 1, 0x0440008b, 0x0ba00074, 9, "dd9", "132", 0),
+    ("and.lt.u", 1, 0x0230000b, 0x0dcf00f4, 15, "ddd", "143", 0),
+    ("and.lt.u", 1, 0x0460008b, 0x0b800074, 9, "ddn", "132", 0),
+    ("and.ne", 1, 0x0210000b, 0x0def00f4, 15, "ddd", "143", 0),
+    ("and.ne", 1, 0x0420008b, 0x0bc00074, 9, "dd9", "132", 0),
+    (
+        "and.nor.t",
+        1,
+        0x00400047,
+        0x002000b8,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    (
+        "and.or.t", 1, 0x00200047, 0x004000b8, 3, "dd5d5", "15342", 0,
+    ),
+    ("and.t", 1, 0x00000087, 0x00600078, 3, "dd5d5", "15342", 0),
+    ("andn", 1, 0x00e0000f, 0x0f1f00f0, 15, "ddd", "143", 0),
+    ("andn", 1, 0x01c0008f, 0x0e200070, 9, "ddn", "132", 0),
+    ("andn.t", 1, 0x00600087, 0x00000078, 3, "dd5d5", "15342", 0),
+    ("bisr", 0, 0x000000c0, 0xffff003f, 29, "8", "1", 1),
+    ("bisr", 0, 0x000000e0, 0xffff001f, 29, "8", "1", 6),
+    ("bisr", 1, 0x000000ad, 0xffe00f52, 9, "n", "2", 0),
+    ("bmerge", 1, 0x0000004b, 0x0fff00b4, 15, "ddd", "143", 1),
+    ("bmerge", 1, 0x0010004b, 0x0fef00b4, 15, "ddd", "143", 6),
+    ("bsplit", 1, 0x0600004b, 0x09fff0b4, 15, "Dd", "14", 1),
+    ("bsplit", 1, 0x0090004b, 0x0f6ff0b4, 15, "Dd", "14", 6),
+    ("cachea.i", 1, 0x03800089, 0x0c400f76, 4, ">0", "21", 6),
+    ("cachea.i", 1, 0x038000a9, 0xfc7f0f56, 4, "#", "2", 6),
+    ("cachea.i", 1, 0x07800089, 0x08400f76, 4, "<0", "21", 6),
+    ("cachea.i", 1, 0x078000a9, 0x08400f56, 4, "*0", "21", 6),
+    ("cachea.i", 1, 0x0b800089, 0x04400f76, 4, "@0", "21", 6),
+    ("cachea.i", 1, 0x0b8000a9, 0xf47f0f56, 4, "?", "2", 4),
+    ("cachea.w", 1, 0x03000089, 0x0cc00f76, 4, ">0", "21", 6),
+    ("cachea.w", 1, 0x030000a9, 0xfcff0f56, 4, "#", "2", 6),
+    ("cachea.w", 1, 0x07000089, 0x08c00f76, 4, "<0", "21", 6),
+    ("cachea.w", 1, 0x070000a9, 0x08c00f56, 4, "*0", "21", 6),
+    ("cachea.w", 1, 0x0b000089, 0x04c00f76, 4, "@0", "21", 6),
+    ("cachea.w", 1, 0x0b0000a9, 0xf4ff0f56, 4, "?", "2", 4),
+    ("cachea.wi", 1, 0x03400089, 0x0c800f76, 4, ">0", "21", 6),
+    ("cachea.wi", 1, 0x034000a9, 0xfcbf0f56, 4, "#", "2", 6),
+    ("cachea.wi", 1, 0x07400089, 0x08800f76, 4, "<0", "21", 6),
+    ("cachea.wi", 1, 0x074000a9, 0x08800f56, 4, "*0", "21", 6),
+    ("cachea.wi", 1, 0x0b400089, 0x04800f76, 4, "@0", "21", 6),
+    ("cachea.wi", 1, 0x0b4000a9, 0xf4bf0f56, 4, "?", "2", 4),
+    ("cachei.w", 1, 0x02c00089, 0x0d000f76, 4, ">0", "21", 4),
+    ("cachei.w", 1, 0x06c00089, 0x09000f76, 4, "<0", "21", 4),
+    ("cachei.w", 1, 0x0ac00089, 0x05000f76, 4, "@0", "21", 4),
+    ("cachei.wi", 1, 0x03c00089, 0x0c000f76, 4, ">0", "21", 4),
+    ("cachei.wi", 1, 0x07c00089, 0x08000f76, 4, "<0", "21", 4),
+    ("cachei.wi", 1, 0x0bc00089, 0x04000f76, 4, "@0", "21", 4),
+    ("cadd", 0, 0x0000000a, 0xffff00f5, 35, "did", "201", 1),
+    ("cadd", 0, 0x0000008a, 0xffff0075, 33, "di4", "201", 0),
+    ("cadd", 1, 0x0000002b, 0x00ff00d4, 19, "dddd", "1254", 0),
+    ("cadd", 1, 0x000000ab, 0x00e00054, 11, "ddd9", "1243", 0),
+    ("cadd.a", 1, 0x00000021, 0x00ff00de, 19, "adaa", "1254", 1),
+    ("cadd.a", 1, 0x000000a1, 0x00e0005e, 11, "ada9", "1243", 1),
+    ("caddn", 0, 0x0000004a, 0xffff00b5, 35, "did", "201", 1),
+    ("caddn", 0, 0x000000ca, 0xffff0035, 33, "di4", "201", 0),
+    ("caddn", 1, 0x0010002b, 0x00ef00d4, 19, "dddd", "1254", 0),
+    ("caddn", 1, 0x002000ab, 0x00c00054, 11, "ddd9", "1243", 0),
+    ("caddn.a", 1, 0x00100021, 0x00ef00de, 19, "adaa", "1254", 1),
+    ("caddn.a", 1, 0x002000a1, 0x00c0005e, 11, "ada9", "1243", 1),
+    ("call", 0, 0x0000005c, 0xffff00a3, 25, "R", "1", 6),
+    ("call", 1, 0x0000006d, 0x00000092, 2, "O", "1", 0),
+    ("calla", 1, 0x000000ed, 0x00000012, 2, "T", "1", 0),
+    ("calli", 1, 0x0000002d, 0xffff0fd2, 15, "a", "3", 1),
+    ("calli", 1, 0x0000002d, 0xfffff0d2, 15, "a", "4", 6),
+    ("clo", 1, 0x01c0000f, 0x0e3ff0f0, 15, "dd", "14", 0),
+    ("clo.b", 1, 0x03d0000f, 0x0c2ff0f0, 15, "dd", "14", 1),
+    ("clo.h", 1, 0x07d0000f, 0x082ff0f0, 15, "dd", "14", 0),
+    ("cls", 1, 0x01d0000f, 0x0e2ff0f0, 15, "dd", "14", 0),
+    ("cls.b", 1, 0x03e0000f, 0x0c1ff0f0, 15, "dd", "14", 1),
+    ("cls.h", 1, 0x07e0000f, 0x081ff0f0, 15, "dd", "14", 0),
+    ("clz", 1, 0x01b0000f, 0x0e4ff0f0, 15, "dd", "14", 0),
+    ("clz.b", 1, 0x03c0000f, 0x0c3ff0f0, 15, "dd", "14", 1),
+    ("clz.h", 1, 0x07c0000f, 0x083ff0f0, 15, "dd", "14", 0),
+    ("cmov", 0, 0x0000002a, 0xffff00d5, 35, "did", "201", 0),
+    ("cmov", 0, 0x000000aa, 0xffff0055, 33, "di4", "201", 0),
+    ("cmovn", 0, 0x0000006a, 0xffff0095, 35, "did", "201", 0),
+    ("cmovn", 0, 0x000000ea, 0xffff0015, 33, "di4", "201", 0),
+    ("cmp.f", 1, 0x0001004b, 0x0ffe00b4, 15, "ddd", "143", 6),
+    ("csub", 1, 0x0020002b, 0x00df00d4, 19, "dddd", "1254", 0),
+    ("csub.a", 1, 0x00200021, 0x00df00de, 19, "adaa", "1254", 1),
+    ("csubn", 1, 0x0030002b, 0x00cf00d4, 19, "dddd", "1254", 0),
+    ("csubn.a", 1, 0x00300021, 0x00cf00de, 19, "adaa", "1254", 1),
+    ("debug", 0, 0x0000a000, 0xffff5fff, 32, "", "", 0),
+    ("debug", 1, 0x0100000d, 0xfefffff2, 24, "", "", 0),
+    ("dextr", 1, 0x00000077, 0x007f0088, 18, "ddd5", "1542", 0),
+    ("dextr", 1, 0x00800017, 0x007f00e8, 22, "dddd", "1432", 0),
+    ("difsc.a", 1, 0x05000001, 0x0afc00fe, 15, "daa2", "1432", 1),
+    ("disable", 1, 0x0340000d, 0xfcbffff2, 24, "", "", 0),
+    ("disable", 1, 0x03c0000d, 0xfc3ff0f2, 24, "d", "1", 4),
+    ("div.f", 1, 0x0051004b, 0x0fae00b4, 15, "ddd", "143", 6),
+    ("dsync", 1, 0x0480000d, 0xfb7ffff2, 24, "", "", 0),
+    ("dvadj", 0, 0x00000072, 0xffff008d, 35, "Dd", "21", 1),
+    ("dvadj", 1, 0x0080002b, 0x007f0fd4, 19, "DDd", "124", 1),
+    ("dvadj", 1, 0x00d0006b, 0x002f0f94, 19, "DDd", "124", 6),
+    ("dvinit", 1, 0x0000004f, 0x0fff00b0, 15, "Ddd", "143", 1),
+    ("dvinit", 1, 0x01a0004b, 0x0e5f00b4, 15, "Ddd", "143", 6),
+    ("dvinit.b", 1, 0x0040004f, 0x0fbf00b0, 15, "Ddd", "143", 1),
+    ("dvinit.b", 1, 0x05a0004b, 0x0a5f00b4, 15, "Ddd", "143", 6),
+    ("dvinit.bu", 1, 0x0050004f, 0x0faf00b0, 15, "Ddd", "143", 1),
+    ("dvinit.bu", 1, 0x04a0004b, 0x0b5f00b4, 15, "Ddd", "143", 6),
+    ("dvinit.h", 1, 0x0020004f, 0x0fdf00b0, 15, "Ddd", "143", 1),
+    ("dvinit.h", 1, 0x03a0004b, 0x0c5f00b4, 15, "Ddd", "143", 6),
+    ("dvinit.hu", 1, 0x0030004f, 0x0fcf00b0, 15, "Ddd", "143", 1),
+    ("dvinit.hu", 1, 0x02a0004b, 0x0d5f00b4, 15, "Ddd", "143", 6),
+    ("dvinit.u", 1, 0x0010004f, 0x0fef00b0, 15, "Ddd", "143", 1),
+    ("dvinit.u", 1, 0x00a0004b, 0x0f5f00b4, 15, "Ddd", "143", 6),
+    ("dvstep", 0, 0x00000032, 0xffff00cd, 35, "Dd", "21", 1),
+    ("dvstep", 1, 0x0090002b, 0x006f0fd4, 19, "DDd", "124", 1),
+    ("dvstep", 1, 0x00f0006b, 0x000f0f94, 19, "DDd", "124", 6),
+    ("dvstep.u", 0, 0x000000b2, 0xffff004d, 35, "Dd", "21", 1),
+    ("dvstep.u", 1, 0x00a0002b, 0x005f0fd4, 19, "DDd", "124", 1),
+    ("dvstep.u", 1, 0x00e0006b, 0x001f0f94, 19, "DDd", "124", 6),
+    ("enable", 1, 0x0300000d, 0xfcfffff2, 24, "", "", 0),
+    ("eq", 0, 0x0000003a, 0xffff00c5, 35, "idd", "021", 0),
+    ("eq", 0, 0x000000ba, 0xffff0045, 33, "id4", "021", 0),
+    ("eq", 1, 0x0100000b, 0x0eff00f4, 15, "ddd", "143", 0),
+    ("eq", 1, 0x0200008b, 0x0de00074, 9, "dd9", "132", 0),
+    ("eq.a", 1, 0x04000001, 0x0bff00fe, 15, "daa", "143", 0),
+    ("eq.b", 1, 0x0500000b, 0x0aff00f4, 15, "ddd", "143", 0),
+    ("eq.h", 1, 0x0700000b, 0x08ff00f4, 15, "ddd", "143", 0),
+    ("eq.w", 1, 0x0900000b, 0x06ff00f4, 15, "ddd", "143", 0),
+    ("eqany.b", 1, 0x0560000b, 0x0a9f00f4, 15, "ddd", "143", 0),
+    ("eqany.b", 1, 0x0ac0008b, 0x05200074, 9, "dd9", "132", 0),
+    ("eqany.h", 1, 0x0760000b, 0x089f00f4, 15, "ddd", "143", 0),
+    ("eqany.h", 1, 0x0ec0008b, 0x01200074, 9, "dd9", "132", 0),
+    ("eqz.a", 1, 0x04800001, 0x0b7ff0fe, 15, "da", "14", 0),
+    ("extr", 1, 0x00400017, 0x00bff0e8, 22, "ddD", "142", 0),
+    ("extr", 1, 0x00400037, 0x0020f0c8, 18, "dd55", "1523", 0),
+    ("extr", 1, 0x00400057, 0x00a0f0a8, 23, "ddd5", "1523", 0),
+    ("extr.u", 1, 0x00600017, 0x009ff0e8, 22, "ddD", "142", 0),
+    ("extr.u", 1, 0x00600037, 0x0000f0c8, 18, "dd55", "1523", 0),
+    ("extr.u", 1, 0x00600057, 0x0080f0a8, 23, "ddd5", "1523", 0),
+    ("fcall", 1, 0x00000061, 0x0000009e, 2, "O", "1", 4),
+    ("fcalla", 1, 0x000000e1, 0x0000001e, 2, "T", "1", 4),
+    ("fcalli", 1, 0x0010002d, 0xffeff0d2, 15, "a", "4", 4),
+    ("ftoi", 1, 0x0101004b, 0x0efef0b4, 15, "dd", "14", 6),
+    ("ftoq31", 1, 0x0111004b, 0x0eee00b4, 15, "ddd", "143", 6),
+    ("ftou", 1, 0x0121004b, 0x0edef0b4, 15, "dd", "14", 6),
+    ("ge", 1, 0x0140000b, 0x0ebf00f4, 15, "ddd", "143", 0),
+    ("ge", 1, 0x0280008b, 0x0d600074, 9, "dd9", "132", 0),
+    ("ge.a", 1, 0x04300001, 0x0bcf00fe, 15, "daa", "143", 0),
+    ("ge.u", 1, 0x0150000b, 0x0eaf00f4, 15, "ddd", "143", 0),
+    ("ge.u", 1, 0x02a0008b, 0x0d400074, 9, "ddn", "132", 0),
+    ("imask", 1, 0x00200037, 0x00400fc8, 18, "Dd55", "1423", 0),
+    ("imask", 1, 0x00200057, 0x00c00fa8, 23, "Ddd5", "1423", 0),
+    ("imask", 1, 0x002000b7, 0x00400f48, 10, "Df55", "1423", 0),
+    ("imask", 1, 0x002000d7, 0x00c00f28, 13, "Dfd5", "1423", 0),
+    ("ins.t", 1, 0x00000067, 0x00600098, 3, "dd5d5", "15342", 0),
+    ("insert", 1, 0x00000017, 0x00ff00e8, 22, "dddD", "1432", 0),
+    ("insert", 1, 0x00000037, 0x006000c8, 18, "ddd55", "15423", 0),
+    ("insert", 1, 0x00000057, 0x00e000a8, 23, "dddd5", "15423", 0),
+    ("insert", 1, 0x00000097, 0x00ff0068, 12, "ddfD", "1432", 0),
+    ("insert", 1, 0x000000b7, 0x00600048, 10, "ddf55", "15423", 0),
+    ("insert", 1, 0x000000d7, 0x00e00028, 13, "ddfd5", "15423", 0),
+    ("insn.t", 1, 0x00200067, 0x00400098, 3, "dd5d5", "15342", 0),
+    ("isync", 1, 0x04c0000d, 0xfb3ffff2, 24, "", "", 0),
+    ("itof", 1, 0x0141004b, 0x0ebef0b4, 15, "dd", "14", 6),
+    ("ixmax", 1, 0x00a0006b, 0x005f0f94, 19, "DDd", "124", 6),
+    ("ixmax.u", 1, 0x00b0006b, 0x004f0f94, 19, "DDd", "124", 6),
+    ("ixmin", 1, 0x0080006b, 0x007f0f94, 19, "DDd", "124", 6),
+    ("ixmin.u", 1, 0x0090006b, 0x006f0f94, 19, "DDd", "124", 6),
+    ("j", 0, 0x0000005c, 0xffff00a3, 25, "R", "1", 1),
+    ("j", 0, 0x0000003c, 0xffff00c3, 25, "R", "1", 6),
+    ("j", 1, 0x0000001d, 0x000000e2, 2, "O", "1", 0),
+    ("ja", 1, 0x0000009d, 0x00000062, 2, "T", "1", 0),
+    ("jeq", 0, 0x0000001e, 0xffff00e1, 27, "idm", "012", 1),
+    ("jeq", 0, 0x0000006e, 0xffff0091, 26, "i4m", "012", 1),
+    ("jeq", 0, 0x000000be, 0xffff0041, 27, "idx", "012", 4),
+    ("jeq", 0, 0x0000009e, 0xffff0061, 26, "i4x", "012", 4),
+    ("jeq", 0, 0x0000003e, 0xffff00c1, 27, "idm", "012", 6),
+    ("jeq", 0, 0x0000001e, 0xffff00e1, 26, "i4m", "012", 6),
+    ("jeq", 1, 0x0000005f, 0x800000a0, 8, "ddo", "321", 0),
+    ("jeq", 1, 0x000000df, 0x80000020, 6, "d4o", "321", 0),
+    ("jeq.a", 1, 0x0000007d, 0x80000082, 8, "aao", "321", 0),
+    ("jge", 1, 0x0000007f, 0x80000080, 8, "ddo", "321", 0),
+    ("jge", 1, 0x000000ff, 0x80000000, 6, "d4o", "321", 0),
+    ("jge.u", 1, 0x8000007f, 0x00000080, 8, "ddo", "321", 0),
+    ("jge.u", 1, 0x800000ff, 0x00000000, 6, "dfo", "321", 0),
+    ("jgez", 0, 0x000000fe, 0xffff0001, 27, "dm", "12", 1),
+    ("jgez", 0, 0x000000ce, 0xffff0031, 27, "dm", "12", 6),
+    ("jgtz", 0, 0x0000007e, 0xffff0081, 27, "dm", "12", 1),
+    ("jgtz", 0, 0x0000004e, 0xffff00b1, 27, "dm", "12", 2),
+    ("jgtz", 0, 0x0000004e, 0xffff0031, 27, "dm", "12", 4),
+    ("ji", 0, 0x0000003c, 0xffff0fc3, 27, "a", "1", 1),
+    ("ji", 0, 0x000000dc, 0xfffff023, 32, "a", "1", 6),
+    ("ji", 1, 0x0030002d, 0xffcf0fd2, 15, "a", "3", 1),
+    ("ji", 1, 0x0030002d, 0xffcff0d2, 15, "a", "4", 6),
+    ("jl", 1, 0x0000005d, 0x000000a2, 2, "O", "1", 0),
+    ("jla", 1, 0x000000dd, 0x00000022, 2, "T", "1", 0),
+    ("jlez", 0, 0x000000be, 0xffff0041, 27, "dm", "12", 1),
+    ("jlez", 0, 0x0000008e, 0xffff0071, 27, "dm", "12", 6),
+    ("jli", 1, 0x0020002d, 0xffdf0fd2, 15, "a", "3", 1),
+    ("jli", 1, 0x0020002d, 0xffdff0d2, 15, "a", "4", 6),
+    ("jlt", 1, 0x0000003f, 0x800000c0, 8, "ddo", "321", 0),
+    ("jlt", 1, 0x000000bf, 0x80000040, 6, "d4o", "321", 0),
+    ("jlt.u", 1, 0x8000003f, 0x000000c0, 8, "ddo", "321", 0),
+    ("jlt.u", 1, 0x800000bf, 0x00000040, 6, "dfo", "321", 0),
+    ("jltz", 0, 0x0000003e, 0xffff00c1, 27, "dm", "12", 1),
+    ("jltz", 0, 0x0000000e, 0xffff00f1, 27, "dm", "12", 2),
+    ("jltz", 0, 0x0000000e, 0xffff0071, 27, "dm", "12", 4),
+    ("jne", 0, 0x0000009e, 0xffff0061, 27, "idm", "012", 1),
+    ("jne", 0, 0x000000ee, 0xffff0011, 26, "i4m", "012", 1),
+    ("jne", 0, 0x000000fe, 0xffff0001, 27, "idx", "012", 4),
+    ("jne", 0, 0x000000de, 0xffff0021, 26, "i4x", "012", 4),
+    ("jne", 0, 0x0000007e, 0xffff0081, 27, "idm", "012", 6),
+    ("jne", 0, 0x0000005e, 0xffff00a1, 26, "i4m", "012", 6),
+    ("jne", 1, 0x8000005f, 0x000000a0, 8, "ddo", "321", 0),
+    ("jne", 1, 0x800000df, 0x00000020, 6, "d4o", "321", 0),
+    ("jne.a", 1, 0x8000007d, 0x00000082, 8, "aao", "321", 0),
+    ("jned", 1, 0x8000001f, 0x000000e0, 8, "ddo", "321", 0),
+    ("jned", 1, 0x8000009f, 0x00000060, 6, "d4o", "321", 0),
+    ("jnei", 1, 0x0000001f, 0x800000e0, 8, "ddo", "321", 0),
+    ("jnei", 1, 0x0000009f, 0x80000060, 6, "d4o", "321", 0),
+    ("jnz", 0, 0x000000ae, 0xffff0051, 25, "iR", "01", 1),
+    ("jnz", 0, 0x000000ee, 0xffff0011, 25, "iR", "01", 6),
+    ("jnz", 0, 0x000000de, 0xffff0021, 27, "dm", "12", 1),
+    ("jnz", 0, 0x000000f6, 0xffff0009, 27, "dm", "12", 6),
+    ("jnz.a", 0, 0x0000007c, 0xffff0083, 27, "am", "12", 3),
+    ("jnz.a", 0, 0x0000007c, 0xffff0003, 27, "am", "12", 4),
+    ("jnz.a", 1, 0x800000bd, 0x0000f042, 8, "ao", "31", 0),
+    ("jnz.t", 0, 0x0000004e, 0xffff0031, 28, "i5m", "012", 1),
+    ("jnz.t", 0, 0x000000ae, 0xffff0051, 28, "ifm", "012", 6),
+    ("jnz.t", 1, 0x8000006f, 0x00000010, 7, "d5o", "321", 0),
+    ("jz", 0, 0x0000002e, 0xffff00d1, 25, "iR", "01", 1),
+    ("jz", 0, 0x0000006e, 0xffff0091, 25, "iR", "01", 6),
+    ("jz", 0, 0x0000005e, 0xffff00a1, 27, "dm", "12", 1),
+    ("jz", 0, 0x00000076, 0xffff0089, 27, "dm", "12", 2),
+    ("jz", 0, 0x00000076, 0xffff0009, 27, "dm", "12", 4),
+    ("jz.a", 0, 0x000000bc, 0xffff0043, 27, "am", "12", 0),
+    ("jz.a", 1, 0x000000bd, 0x8000f042, 8, "ao", "31", 0),
+    ("jz.t", 0, 0x0000000e, 0xffff0071, 28, "i5m", "012", 1),
+    ("jz.t", 0, 0x0000002e, 0xffff00d1, 28, "ifm", "012", 6),
+    ("jz.t", 1, 0x0000006f, 0x80000010, 7, "d5o", "321", 0),
+    ("ld.a", 0, 0x000000d8, 0xffff0027, 29, "I&k", "001", 6),
+    ("ld.a", 0, 0x0000000c, 0xffff00f3, 31, "aS6", "201", 1),
+    ("ld.a", 0, 0x000000c8, 0xffff0037, 31, "aS6", "201", 6),
+    ("ld.a", 0, 0x00000028, 0xffff00d7, 34, "I@6", "012", 1),
+    ("ld.a", 0, 0x000000cc, 0xffff0033, 34, "I@6", "012", 6),
+    ("ld.a", 0, 0x00000064, 0xffff009b, 30, "a>", "21", 1),
+    ("ld.a", 0, 0x000000c4, 0xffff003b, 30, "a>", "21", 6),
+    ("ld.a", 0, 0x000000b8, 0xffff0047, 30, "a@", "21", 1),
+    ("ld.a", 0, 0x000000d4, 0xffff002b, 30, "a@", "21", 6),
+    ("ld.a", 1, 0x00000099, 0x00000066, 5, "a@w", "321", 0),
+    ("ld.a", 1, 0x01800009, 0x0e4000f6, 4, "a>0", "321", 0),
+    ("ld.a", 1, 0x01800029, 0xfe7f00d6, 4, "a#", "32", 0),
+    ("ld.a", 1, 0x05800009, 0x0a4000f6, 4, "a<0", "321", 0),
+    ("ld.a", 1, 0x05800029, 0x0a4000d6, 4, "a*0", "321", 0),
+    ("ld.a", 1, 0x08000085, 0x0400007a, 0, "at", "21", 0),
+    ("ld.a", 1, 0x09800009, 0x064000f6, 4, "a@0", "321", 0),
+    ("ld.a", 1, 0x09800029, 0xf67f00d6, 4, "a?", "32", 4),
+    ("ld.b", 0, 0x00000008, 0xffff00f7, 34, "i@f", "012", 1),
+    ("ld.b", 0, 0x00000034, 0xffff00cb, 31, "dSf", "201", 1),
+    ("ld.b", 0, 0x00000044, 0xffff00bb, 30, "d>", "21", 1),
+    ("ld.b", 0, 0x00000098, 0xffff0067, 30, "d@", "21", 1),
+    ("ld.b", 1, 0x00000079, 0x00000086, 5, "d@w", "321", 4),
+    ("ld.b", 1, 0x00000005, 0x0c0000fa, 0, "dt", "21", 0),
+    ("ld.b", 1, 0x00000009, 0x0fc000f6, 4, "d>0", "321", 0),
+    ("ld.b", 1, 0x00000029, 0xffff00d6, 4, "d#", "32", 0),
+    ("ld.b", 1, 0x04000009, 0x0bc000f6, 4, "d<0", "321", 0),
+    ("ld.b", 1, 0x04000029, 0x0bc000d6, 4, "d*0", "321", 0),
+    ("ld.b", 1, 0x08000009, 0x07c000f6, 4, "d@0", "321", 0),
+    ("ld.b", 1, 0x08000029, 0xf7ff00d6, 4, "d?", "32", 4),
+    ("ld.bu", 0, 0x00000058, 0xffff00a7, 30, "d@", "21", 1),
+    ("ld.bu", 0, 0x00000014, 0xffff00eb, 30, "d@", "21", 6),
+    ("ld.bu", 0, 0x00000088, 0xffff0077, 34, "i@f", "012", 1),
+    ("ld.bu", 0, 0x0000000c, 0xffff00f3, 34, "i@f", "012", 6),
+    ("ld.bu", 0, 0x000000b4, 0xffff004b, 31, "dSf", "201", 1),
+    ("ld.bu", 0, 0x00000008, 0xffff00f7, 31, "dSf", "201", 6),
+    ("ld.bu", 0, 0x000000c4, 0xffff003b, 30, "d>", "21", 1),
+    ("ld.bu", 0, 0x00000004, 0xffff00fb, 30, "d>", "21", 6),
+    ("ld.bu", 1, 0x00000039, 0x000000c6, 5, "d@w", "321", 4),
+    ("ld.bu", 1, 0x00400009, 0x0f8000f6, 4, "d>0", "321", 0),
+    ("ld.bu", 1, 0x00400029, 0xffbf00d6, 4, "d#", "32", 0),
+    ("ld.bu", 1, 0x04000005, 0x080000fa, 0, "dt", "21", 0),
+    ("ld.bu", 1, 0x04400009, 0x0b8000f6, 4, "d<0", "321", 0),
+    ("ld.bu", 1, 0x04400029, 0x0b8000d6, 4, "d*0", "321", 0),
+    ("ld.bu", 1, 0x08400009, 0x078000f6, 4, "d@0", "321", 0),
+    ("ld.bu", 1, 0x08400029, 0xf7bf00d6, 4, "d?", "32", 4),
+    ("ld.d", 1, 0x01400009, 0x0e8000f6, 4, "D>0", "321", 0),
+    ("ld.d", 1, 0x01400029, 0xfebf00d6, 4, "D#", "32", 0),
+    ("ld.d", 1, 0x04000085, 0x0800007a, 0, "Dt", "21", 0),
+    ("ld.d", 1, 0x05400009, 0x0a8000f6, 4, "D<0", "321", 0),
+    ("ld.d", 1, 0x05400029, 0x0a8000d6, 4, "D*0", "321", 0),
+    ("ld.d", 1, 0x09400009, 0x068000f6, 4, "D@0", "321", 0),
+    ("ld.d", 1, 0x09400029, 0xf6bf00d6, 4, "D?", "32", 4),
+    ("ld.da", 1, 0x01c00009, 0x0e0000f6, 4, "A>0", "321", 0),
+    ("ld.da", 1, 0x01c00029, 0xfe3f00d6, 4, "A#", "32", 0),
+    ("ld.da", 1, 0x05c00009, 0x0a0000f6, 4, "A<0", "321", 0),
+    ("ld.da", 1, 0x05c00029, 0x0a0000d6, 4, "A*0", "321", 0),
+    ("ld.da", 1, 0x09c00009, 0x060000f6, 4, "A@0", "321", 0),
+    ("ld.da", 1, 0x0c000085, 0x0000007a, 0, "At", "21", 0),
+    ("ld.da", 1, 0x09c00029, 0xf63f00d6, 4, "A?", "32", 4),
+    ("ld.dd", 1, 0x02400009, 0x0d8000f6, 4, "D>0", "321", 4),
+    ("ld.dd", 1, 0x02400029, 0xfdbf00d6, 4, "D#", "32", 4),
+    ("ld.dd", 1, 0x06400009, 0x098000f6, 4, "D<0", "321", 4),
+    ("ld.dd", 1, 0x06400029, 0x098000d6, 4, "D*0", "321", 4),
+    ("ld.dd", 1, 0x0a400009, 0x058000f6, 4, "D@0", "321", 4),
+    ("ld.dd", 1, 0x0a400029, 0xf5bf00d6, 4, "D?", "32", 4),
+    ("ld.h", 0, 0x00000024, 0xffff00db, 30, "d>", "21", 1),
+    ("ld.h", 0, 0x00000084, 0xffff007b, 30, "d>", "21", 6),
+    ("ld.h", 0, 0x00000048, 0xffff00b7, 34, "i@v", "012", 1),
+    ("ld.h", 0, 0x0000008c, 0xffff0073, 34, "i@v", "012", 6),
+    ("ld.h", 0, 0x00000074, 0xffff008b, 31, "dSv", "201", 1),
+    ("ld.h", 0, 0x00000088, 0xffff0077, 31, "dSv", "201", 6),
+    ("ld.h", 0, 0x000000d8, 0xffff0027, 30, "d@", "21", 1),
+    ("ld.h", 0, 0x00000094, 0xffff006b, 30, "d@", "21", 6),
+    ("ld.h", 1, 0x000000c9, 0x00000036, 5, "d@w", "321", 4),
+    ("ld.h", 1, 0x00800009, 0x0f4000f6, 4, "d>0", "321", 0),
+    ("ld.h", 1, 0x00800029, 0xff7f00d6, 4, "d#", "32", 0),
+    ("ld.h", 1, 0x04800009, 0x0b4000f6, 4, "d<0", "321", 0),
+    ("ld.h", 1, 0x04800029, 0x0b4000d6, 4, "d*0", "321", 0),
+    ("ld.h", 1, 0x08000005, 0x040000fa, 0, "dt", "21", 0),
+    ("ld.h", 1, 0x08800009, 0x074000f6, 4, "d@0", "321", 0),
+    ("ld.h", 1, 0x08800029, 0xf77f00d6, 4, "d?", "32", 4),
+    ("ld.hu", 1, 0x000000b9, 0x00000046, 5, "d@w", "321", 4),
+    ("ld.hu", 1, 0x00c00009, 0x0f0000f6, 4, "d>0", "321", 0),
+    ("ld.hu", 1, 0x00c00029, 0xff3f00d6, 4, "d#", "32", 0),
+    ("ld.hu", 1, 0x04c00009, 0x0b0000f6, 4, "d<0", "321", 0),
+    ("ld.hu", 1, 0x04c00029, 0x0b0000d6, 4, "d*0", "321", 0),
+    ("ld.hu", 1, 0x08c00009, 0x070000f6, 4, "d@0", "321", 0),
+    ("ld.hu", 1, 0x0c000005, 0x000000fa, 0, "dt", "21", 0),
+    ("ld.hu", 1, 0x08c00029, 0xf73f00d6, 4, "d?", "32", 4),
+    ("ld.q", 1, 0x00000045, 0x0c0000ba, 0, "dt", "21", 0),
+    ("ld.q", 1, 0x02000009, 0x0dc000f6, 4, "d>0", "321", 0),
+    ("ld.q", 1, 0x02000029, 0xfdff00d6, 4, "d#", "32", 0),
+    ("ld.q", 1, 0x06000009, 0x09c000f6, 4, "d<0", "321", 0),
+    ("ld.q", 1, 0x06000029, 0x09c000d6, 4, "d*0", "321", 0),
+    ("ld.q", 1, 0x0a000009, 0x05c000f6, 4, "d@0", "321", 0),
+    ("ld.q", 1, 0x0a000029, 0xf5ff00d6, 4, "d?", "32", 4),
+    ("ld.w", 0, 0x00000058, 0xffff00a7, 29, "i&k", "001", 6),
+    ("ld.w", 0, 0x00000038, 0xffff00c7, 30, "d@", "21", 1),
+    ("ld.w", 0, 0x00000054, 0xffff00ab, 30, "d@", "21", 6),
+    ("ld.w", 0, 0x000000a4, 0xffff005b, 30, "d>", "21", 1),
+    ("ld.w", 0, 0x00000044, 0xffff00bb, 30, "d>", "21", 6),
+    ("ld.w", 0, 0x000000c8, 0xffff0037, 34, "i@6", "012", 1),
+    ("ld.w", 0, 0x0000004c, 0xffff00b3, 34, "i@6", "012", 6),
+    ("ld.w", 0, 0x000000f4, 0xffff000b, 31, "dS6", "201", 1),
+    ("ld.w", 0, 0x00000048, 0xffff00b7, 31, "dS6", "201", 6),
+    ("ld.w", 1, 0x00000019, 0x000000e6, 5, "d@w", "321", 0),
+    ("ld.w", 1, 0x00000085, 0x0c00007a, 0, "dt", "21", 0),
+    ("ld.w", 1, 0x01000009, 0x0ec000f6, 4, "d>0", "321", 0),
+    ("ld.w", 1, 0x01000029, 0xfeff00d6, 4, "d#", "32", 0),
+    ("ld.w", 1, 0x05000009, 0x0ac000f6, 4, "d<0", "321", 0),
+    ("ld.w", 1, 0x05000029, 0x0ac000d6, 4, "d*0", "321", 0),
+    ("ld.w", 1, 0x09000009, 0x06c000f6, 4, "d@0", "321", 0),
+    ("ld.w", 1, 0x09000029, 0xf6ff00d6, 4, "d?", "32", 4),
+    ("ldlcx", 1, 0x08000015, 0x04000fea, 0, "t", "1", 0),
+    ("ldlcx", 1, 0x09000049, 0x06c00fb6, 4, "@0", "21", 0),
+    ("ldmst", 1, 0x00400049, 0x0f8000b6, 4, ">0D", "213", 0),
+    ("ldmst", 1, 0x00400069, 0xffbf0096, 4, "#D", "23", 0),
+    ("ldmst", 1, 0x040000e5, 0x0800001a, 0, "tD", "12", 0),
+    ("ldmst", 1, 0x04400049, 0x0b8000b6, 4, "<0D", "213", 0),
+    ("ldmst", 1, 0x04400069, 0x0b800096, 4, "*0D", "213", 0),
+    ("ldmst", 1, 0x08400049, 0x078000b6, 4, "@0D", "213", 0),
+    ("ldmst", 1, 0x08400069, 0xf7bf0096, 4, "?D", "23", 4),
+    ("lducx", 1, 0x09400049, 0x06800fb6, 4, "@0", "21", 0),
+    ("lducx", 1, 0x0c000015, 0x00000fea, 0, "t", "1", 0),
+    ("lea", 1, 0x000000c5, 0x0c00003a, 0, "at", "21", 0),
+    ("lea", 1, 0x000000d9, 0x00000026, 5, "a@w", "321", 0),
+    ("lea", 1, 0x0a000049, 0x05c000b6, 4, "a@0", "321", 0),
+    ("loop", 0, 0x000000fc, 0xffff0003, 27, "ar", "12", 0),
+    ("loop", 1, 0x000000fd, 0x80000f02, 8, "ao", "21", 0),
+    ("loopu", 1, 0x800000fd, 0x0000ff02, 8, "o", "1", 6),
+    ("lt", 0, 0x0000007a, 0xffff0085, 35, "idd", "021", 0),
+    ("lt", 0, 0x000000fa, 0xffff0005, 33, "id4", "021", 0),
+    ("lt", 1, 0x0120000b, 0x0edf00f4, 15, "ddd", "143", 0),
+    ("lt", 1, 0x0240008b, 0x0da00074, 9, "dd9", "132", 0),
+    ("lt.a", 1, 0x04200001, 0x0bdf00fe, 15, "daa", "143", 0),
+    ("lt.b", 1, 0x0520000b, 0x0adf00f4, 15, "ddd", "143", 0),
+    ("lt.bu", 1, 0x0530000b, 0x0acf00f4, 15, "ddd", "143", 0),
+    ("lt.h", 1, 0x0720000b, 0x08df00f4, 15, "ddd", "143", 0),
+    ("lt.hu", 1, 0x0730000b, 0x08cf00f4, 15, "ddd", "143", 0),
+    ("lt.u", 0, 0x00000006, 0xffff00f9, 35, "idd", "021", 1),
+    ("lt.u", 0, 0x00000086, 0xffff0079, 33, "idf", "021", 1),
+    ("lt.u", 1, 0x0130000b, 0x0ecf00f4, 15, "ddd", "143", 0),
+    ("lt.u", 1, 0x0260008b, 0x0d800074, 9, "ddn", "132", 0),
+    ("lt.w", 1, 0x0920000b, 0x06df00f4, 15, "ddd", "143", 0),
+    ("lt.wu", 1, 0x0930000b, 0x06cf00f4, 15, "ddd", "143", 0),
+    ("madd", 1, 0x000a0003, 0x00f500fc, 21, "dddd", "1243", 0),
+    ("madd", 1, 0x00200013, 0x00c000ec, 11, "ddd9", "1243", 0),
+    ("madd", 1, 0x00600013, 0x008000ec, 11, "DDd9", "1243", 6),
+    ("madd", 1, 0x006a0003, 0x009500fc, 21, "DDdd", "1243", 6),
+    ("madd.f", 1, 0x0061006b, 0x009e0094, 19, "dddd", "1254", 6),
+    ("madd.h", 1, 0x00600083, 0x009c007c, 20, "DDdd1", "12543", 1),
+    ("madd.h", 1, 0x00600083, 0x009c007c, 20, "DDdL1", "12543", 6),
+    ("madd.h", 1, 0x00640083, 0x0098007c, 20, "DDdl1", "12543", 6),
+    ("madd.h", 1, 0x00680083, 0x0094007c, 20, "DDd-1", "12543", 6),
+    ("madd.h", 1, 0x006c0083, 0x0090007c, 20, "DDd+1", "12543", 6),
+    ("madd.q", 1, 0x00100043, 0x00ec00bc, 20, "dddd1", "12543", 1),
+    ("madd.q", 1, 0x00100043, 0x00ec00bc, 20, "ddGG1", "12543", 6),
+    ("madd.q", 1, 0x00000043, 0x00fc00bc, 20, "dddG1", "12543", 6),
+    ("madd.q", 1, 0x00040043, 0x00f800bc, 20, "dddg1", "12543", 6),
+    ("madd.q", 1, 0x00080043, 0x00f400bc, 20, "dddd1", "12543", 6),
+    ("madd.q", 1, 0x00140043, 0x00e800bc, 20, "ddgg1", "12543", 6),
+    ("madd.q", 1, 0x00600043, 0x009c00bc, 20, "DDdG1", "12543", 6),
+    ("madd.q", 1, 0x00640043, 0x009800bc, 20, "DDdg1", "12543", 6),
+    ("madd.q", 1, 0x006c0043, 0x009000bc, 20, "DDdd1", "12543", 6),
+    ("madd.q", 1, 0x00700043, 0x008c00bc, 20, "DDGG1", "12543", 6),
+    ("madd.q", 1, 0x00740043, 0x008800bc, 20, "DDgg1", "12543", 6),
+    ("madd.u", 1, 0x00400013, 0x00a000ec, 11, "DDdn", "1243", 6),
+    ("madd.u", 1, 0x00680003, 0x009700fc, 21, "DDdd", "1243", 6),
+    ("maddm", 1, 0x00600013, 0x008000ec, 11, "DDd9", "1243", 1),
+    ("maddm", 1, 0x006a0003, 0x009500fc, 21, "DDdd", "1243", 1),
+    ("maddm.h", 1, 0x00700083, 0x008f007c, 20, "DDdd", "1254", 1),
+    (
+        "maddm.h", 1, 0x00700083, 0x008c007c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "maddm.h", 1, 0x00740083, 0x0088007c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "maddm.h", 1, 0x00780083, 0x0084007c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "maddm.h", 1, 0x007c0083, 0x0080007c, 20, "DDd+1", "12543", 6,
+    ),
+    ("maddm.q", 1, 0x00700043, 0x008f00bc, 20, "DDdd", "1254", 1),
+    ("maddm.u", 1, 0x00400013, 0x00a000ec, 11, "DDdn", "1243", 1),
+    ("maddm.u", 1, 0x00680003, 0x009700fc, 21, "DDdd", "1243", 1),
+    ("maddms", 1, 0x00e00013, 0x000000ec, 11, "DDd9", "1243", 1),
+    ("maddms", 1, 0x00ea0003, 0x001500fc, 21, "DDdd", "1243", 1),
+    (
+        "maddms.h", 1, 0x00f00083, 0x000c007c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "maddms.h", 1, 0x00f40083, 0x0008007c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "maddms.h", 1, 0x00f80083, 0x0004007c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "maddms.h", 1, 0x00fc0083, 0x0000007c, 20, "DDd+1", "12543", 6,
+    ),
+    ("maddms.u", 1, 0x00c00013, 0x002000ec, 11, "DDdn", "1243", 1),
+    ("maddms.u", 1, 0x00e80003, 0x001700fc, 21, "DDdd", "1243", 1),
+    (
+        "maddr.h", 1, 0x00780043, 0x008400bc, 20, "dDdd1", "12543", 1,
+    ),
+    (
+        "maddr.h", 1, 0x00780043, 0x008400bc, 20, "dDdL1", "12543", 6,
+    ),
+    (
+        "maddr.h", 1, 0x00300083, 0x00cc007c, 20, "dddL1", "12543", 6,
+    ),
+    (
+        "maddr.h", 1, 0x00340083, 0x00c8007c, 20, "dddl1", "12543", 6,
+    ),
+    (
+        "maddr.h", 1, 0x00380083, 0x00c4007c, 20, "ddd-1", "12543", 6,
+    ),
+    (
+        "maddr.h", 1, 0x003c0083, 0x00c0007c, 20, "ddd+1", "12543", 6,
+    ),
+    (
+        "maddr.q", 1, 0x00180043, 0x00e400bc, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "maddr.q", 1, 0x00180043, 0x00e400bc, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "maddr.q", 1, 0x001c0043, 0x00e000bc, 20, "ddgg1", "12543", 6,
+    ),
+    (
+        "maddrs.h", 1, 0x00f80043, 0x000400bc, 20, "dDdd1", "12543", 1,
+    ),
+    (
+        "maddrs.h", 1, 0x00f80043, 0x000400bc, 20, "dDdL1", "12543", 6,
+    ),
+    (
+        "maddrs.h", 1, 0x00b00083, 0x004c007c, 20, "dddL1", "12543", 6,
+    ),
+    (
+        "maddrs.h", 1, 0x00b40083, 0x0048007c, 20, "dddl1", "12543", 6,
+    ),
+    (
+        "maddrs.h", 1, 0x00b80083, 0x0044007c, 20, "ddd-1", "12543", 6,
+    ),
+    (
+        "maddrs.h", 1, 0x00bc0083, 0x0040007c, 20, "ddd+1", "12543", 6,
+    ),
+    (
+        "maddrs.q", 1, 0x00980043, 0x006400bc, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "maddrs.q", 1, 0x00980043, 0x006400bc, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "maddrs.q", 1, 0x009c0043, 0x006000bc, 20, "ddgg1", "12543", 6,
+    ),
+    ("madds", 1, 0x008a0003, 0x007500fc, 21, "dddd", "1243", 0),
+    ("madds", 1, 0x00a00013, 0x004000ec, 11, "ddd9", "1243", 0),
+    ("madds", 1, 0x00e00013, 0x000000ec, 11, "DDd9", "1243", 6),
+    ("madds", 1, 0x00ea0003, 0x001500fc, 21, "DDdd", "1243", 6),
+    (
+        "madds.h", 1, 0x00e00083, 0x001c007c, 20, "DDdd1", "12543", 1,
+    ),
+    (
+        "madds.h", 1, 0x00e00083, 0x001c007c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "madds.h", 1, 0x00e40083, 0x0018007c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "madds.h", 1, 0x00e80083, 0x0014007c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "madds.h", 1, 0x00ec0083, 0x0010007c, 20, "DDd+1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00900043, 0x006c00bc, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "madds.q", 1, 0x00900043, 0x006c00bc, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00800043, 0x007c00bc, 20, "dddG1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00840043, 0x007800bc, 20, "dddg1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00880043, 0x007400bc, 20, "dddd1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00940043, 0x006800bc, 20, "ddgg1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00e00043, 0x001c00bc, 20, "DDdG1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00e40043, 0x001800bc, 20, "DDdg1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00ec0043, 0x001000bc, 20, "DDdd1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00f00043, 0x000c00bc, 20, "DDGG1", "12543", 6,
+    ),
+    (
+        "madds.q", 1, 0x00f40043, 0x000800bc, 20, "DDgg1", "12543", 6,
+    ),
+    ("madds.u", 1, 0x00800013, 0x006000ec, 11, "dddn", "1243", 0),
+    ("madds.u", 1, 0x00880003, 0x007700fc, 21, "dddd", "1243", 0),
+    ("madds.u", 1, 0x00c00013, 0x002000ec, 11, "DDdn", "1243", 6),
+    ("madds.u", 1, 0x00e80003, 0x001700fc, 21, "DDdd", "1243", 6),
+    (
+        "maddsu.h", 1, 0x006000c3, 0x009c003c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "maddsu.h", 1, 0x006400c3, 0x0098003c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "maddsu.h", 1, 0x006800c3, 0x0094003c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "maddsu.h", 1, 0x006c00c3, 0x0090003c, 20, "DDd+1", "12543", 6,
+    ),
+    (
+        "maddsum.h",
+        1,
+        0x007000c3,
+        0x008c003c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsum.h",
+        1,
+        0x007400c3,
+        0x0088003c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsum.h",
+        1,
+        0x007800c3,
+        0x0084003c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsum.h",
+        1,
+        0x007c00c3,
+        0x0080003c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsums.h",
+        1,
+        0x00f000c3,
+        0x000c003c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsums.h",
+        1,
+        0x00f400c3,
+        0x0008003c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsums.h",
+        1,
+        0x00f800c3,
+        0x0004003c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsums.h",
+        1,
+        0x00fc00c3,
+        0x0000003c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsur.h",
+        1,
+        0x003000c3,
+        0x00cc003c,
+        20,
+        "dddL1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsur.h",
+        1,
+        0x003400c3,
+        0x00c8003c,
+        20,
+        "dddl1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsur.h",
+        1,
+        0x003800c3,
+        0x00c4003c,
+        20,
+        "ddd-1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsur.h",
+        1,
+        0x003c00c3,
+        0x00c0003c,
+        20,
+        "ddd+1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsurs.h",
+        1,
+        0x00b000c3,
+        0x004c003c,
+        20,
+        "dddL1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsurs.h",
+        1,
+        0x00b400c3,
+        0x0048003c,
+        20,
+        "dddl1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsurs.h",
+        1,
+        0x00b800c3,
+        0x0044003c,
+        20,
+        "ddd-1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsurs.h",
+        1,
+        0x00bc00c3,
+        0x0040003c,
+        20,
+        "ddd+1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsus.h",
+        1,
+        0x00e000c3,
+        0x001c003c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsus.h",
+        1,
+        0x00e400c3,
+        0x0018003c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsus.h",
+        1,
+        0x00e800c3,
+        0x0014003c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "maddsus.h",
+        1,
+        0x00ec00c3,
+        0x0010003c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    ("max", 1, 0x01a0000b, 0x0e5f00f4, 15, "ddd", "143", 0),
+    ("max", 1, 0x0340008b, 0x0ca00074, 9, "dd9", "132", 0),
+    ("max.b", 1, 0x05a0000b, 0x0a5f00f4, 15, "ddd", "143", 0),
+    ("max.bu", 1, 0x05b0000b, 0x0a4f00f4, 15, "ddd", "143", 0),
+    ("max.h", 1, 0x07a0000b, 0x085f00f4, 15, "ddd", "143", 0),
+    ("max.hu", 1, 0x07b0000b, 0x084f00f4, 15, "ddd", "143", 0),
+    ("max.u", 1, 0x01b0000b, 0x0e4f00f4, 15, "ddd", "143", 0),
+    ("max.u", 1, 0x0360008b, 0x0c800074, 9, "ddn", "132", 0),
+    ("mfcr", 1, 0x0000004d, 0x00000fb2, 14, "dW", "12", 0),
+    ("mffr", 1, 0x01d1004b, 0x0e2ef0b4, 15, "dd", "14", 4),
+    ("min", 1, 0x0180000b, 0x0e7f00f4, 15, "ddd", "143", 0),
+    ("min", 1, 0x0300008b, 0x0ce00074, 9, "dd9", "132", 0),
+    ("min.b", 1, 0x0580000b, 0x0a7f00f4, 15, "ddd", "143", 0),
+    ("min.bu", 1, 0x0590000b, 0x0a6f00f4, 15, "ddd", "143", 0),
+    ("min.h", 1, 0x0780000b, 0x087f00f4, 15, "ddd", "143", 0),
+    ("min.hu", 1, 0x0790000b, 0x086f00f4, 15, "ddd", "143", 0),
+    ("min.u", 1, 0x0190000b, 0x0e6f00f4, 15, "ddd", "143", 0),
+    ("min.u", 1, 0x0320008b, 0x0cc00074, 9, "ddn", "132", 0),
+    ("mov", 0, 0x00000002, 0xffff00fd, 35, "dd", "21", 0),
+    ("mov", 0, 0x00000082, 0xffff007d, 33, "d4", "21", 0),
+    ("mov", 0, 0x000000d2, 0xffff002d, 33, "D4", "21", 4),
+    ("mov", 0, 0x000000c6, 0xffff0039, 29, "i8", "01", 1),
+    ("mov", 0, 0x000000da, 0xffff0025, 29, "i8", "01", 6),
+    ("mov", 1, 0x0000003b, 0x00000fc4, 14, "dw", "12", 0),
+    ("mov", 1, 0x01f0000b, 0x0e0f0ff4, 15, "dd", "13", 0),
+    ("mov", 1, 0x000000fb, 0x00000f04, 14, "Dw", "12", 4),
+    ("mov", 1, 0x0800000b, 0x07ff0ff4, 15, "Dd", "13", 4),
+    ("mov", 1, 0x0810000b, 0x07ef00f4, 15, "Ddd", "143", 4),
+    ("mov.a", 0, 0x000000a0, 0xffff005f, 33, "af", "21", 6),
+    ("mov.a", 0, 0x00000030, 0xffff00cf, 35, "ad", "21", 1),
+    ("mov.a", 0, 0x00000060, 0xffff009f, 35, "ad", "21", 6),
+    ("mov.a", 1, 0x06300001, 0x09cf0ffe, 15, "ad", "13", 0),
+    ("mov.aa", 0, 0x00000080, 0xffff007f, 35, "aa", "21", 1),
+    ("mov.aa", 0, 0x00000040, 0xffff00bf, 35, "aa", "21", 6),
+    ("mov.aa", 1, 0x00000001, 0x0fff0ffe, 15, "aa", "13", 0),
+    ("mov.d", 0, 0x00000020, 0xffff00df, 35, "da", "21", 1),
+    ("mov.d", 0, 0x00000080, 0xffff007f, 35, "da", "21", 6),
+    ("mov.d", 1, 0x04c00001, 0x0b3f0ffe, 15, "da", "13", 0),
+    ("mov.u", 1, 0x000000bb, 0x00000f44, 14, "dW", "12", 0),
+    ("movh", 1, 0x0000007b, 0x00000f84, 14, "dW", "12", 0),
+    ("movh.a", 1, 0x00000091, 0x00000f6e, 14, "aW", "12", 0),
+    ("movz.a", 0, 0x00001000, 0xffffe0ff, 32, "a", "1", 1),
+    ("msub", 1, 0x000a0023, 0x00f500dc, 21, "dddd", "1243", 0),
+    ("msub", 1, 0x00200033, 0x00c000cc, 11, "ddd9", "1243", 0),
+    ("msub", 1, 0x00600033, 0x008000cc, 11, "DDd9", "1243", 6),
+    ("msub", 1, 0x006a0023, 0x009500dc, 21, "DDdd", "1243", 6),
+    ("msub.f", 1, 0x0071006b, 0x008e0094, 19, "dddd", "1254", 6),
+    ("msub.h", 1, 0x006000a3, 0x009c005c, 20, "DDdd1", "12543", 1),
+    ("msub.h", 1, 0x006000a3, 0x009c005c, 20, "DDdL1", "12543", 6),
+    ("msub.h", 1, 0x006400a3, 0x0098005c, 20, "DDdl1", "12543", 6),
+    ("msub.h", 1, 0x006800a3, 0x0094005c, 20, "DDd-1", "12543", 6),
+    ("msub.h", 1, 0x006c00a3, 0x0090005c, 20, "DDd+1", "12543", 6),
+    ("msub.q", 1, 0x00100063, 0x00ec009c, 20, "dddd1", "12543", 1),
+    ("msub.q", 1, 0x00100063, 0x00ec009c, 20, "ddGG1", "12543", 6),
+    ("msub.q", 1, 0x00000063, 0x00fc009c, 20, "dddG1", "12543", 6),
+    ("msub.q", 1, 0x00040063, 0x00f8009c, 20, "dddg1", "12543", 6),
+    ("msub.q", 1, 0x00080063, 0x00f4009c, 20, "dddd1", "12543", 6),
+    ("msub.q", 1, 0x00140063, 0x00e8009c, 20, "ddgg1", "12543", 6),
+    ("msub.q", 1, 0x00600063, 0x009c009c, 20, "DDdG1", "12543", 6),
+    ("msub.q", 1, 0x00640063, 0x0098009c, 20, "DDdg1", "12543", 6),
+    ("msub.q", 1, 0x006c0063, 0x0090009c, 20, "DDdd1", "12543", 6),
+    ("msub.q", 1, 0x00700063, 0x008c009c, 20, "DDGG1", "12543", 6),
+    ("msub.q", 1, 0x00740063, 0x0088009c, 20, "DDgg1", "12543", 6),
+    ("msub.u", 1, 0x00400033, 0x00a000cc, 11, "DDdn", "1243", 6),
+    ("msub.u", 1, 0x00680023, 0x009700dc, 21, "DDdd", "1243", 6),
+    (
+        "msubad.h", 1, 0x006000e3, 0x009c001c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "msubad.h", 1, 0x006400e3, 0x0098001c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "msubad.h", 1, 0x006800e3, 0x0094001c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "msubad.h", 1, 0x006c00e3, 0x0090001c, 20, "DDd+1", "12543", 6,
+    ),
+    (
+        "msubadm.h",
+        1,
+        0x007000e3,
+        0x008c001c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadm.h",
+        1,
+        0x007400e3,
+        0x0088001c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadm.h",
+        1,
+        0x007800e3,
+        0x0084001c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadm.h",
+        1,
+        0x007c00e3,
+        0x0080001c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadms.h",
+        1,
+        0x00f000e3,
+        0x000c001c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadms.h",
+        1,
+        0x00f400e3,
+        0x0008001c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadms.h",
+        1,
+        0x00f800e3,
+        0x0004001c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadms.h",
+        1,
+        0x00fc00e3,
+        0x0000001c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadr.h",
+        1,
+        0x003000e3,
+        0x00cc001c,
+        20,
+        "dddL1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadr.h",
+        1,
+        0x003400e3,
+        0x00c8001c,
+        20,
+        "dddl1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadr.h",
+        1,
+        0x003800e3,
+        0x00c4001c,
+        20,
+        "ddd-1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadr.h",
+        1,
+        0x003c00e3,
+        0x00c0001c,
+        20,
+        "ddd+1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadrs.h",
+        1,
+        0x00b000e3,
+        0x004c001c,
+        20,
+        "dddL1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadrs.h",
+        1,
+        0x00b400e3,
+        0x0048001c,
+        20,
+        "dddl1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadrs.h",
+        1,
+        0x00b800e3,
+        0x0044001c,
+        20,
+        "ddd-1",
+        "12543",
+        6,
+    ),
+    (
+        "msubadrs.h",
+        1,
+        0x00bc00e3,
+        0x0040001c,
+        20,
+        "ddd+1",
+        "12543",
+        6,
+    ),
+    (
+        "msubads.h",
+        1,
+        0x00e000e3,
+        0x001c001c,
+        20,
+        "DDdL1",
+        "12543",
+        6,
+    ),
+    (
+        "msubads.h",
+        1,
+        0x00e400e3,
+        0x0018001c,
+        20,
+        "DDdl1",
+        "12543",
+        6,
+    ),
+    (
+        "msubads.h",
+        1,
+        0x00e800e3,
+        0x0014001c,
+        20,
+        "DDd-1",
+        "12543",
+        6,
+    ),
+    (
+        "msubads.h",
+        1,
+        0x00ec00e3,
+        0x0010001c,
+        20,
+        "DDd+1",
+        "12543",
+        6,
+    ),
+    ("msubm", 1, 0x00600033, 0x008000cc, 11, "DDd9", "1243", 1),
+    ("msubm", 1, 0x006a0023, 0x009500dc, 21, "DDdd", "1243", 1),
+    ("msubm.h", 1, 0x007000a3, 0x008f005c, 20, "DDdd", "1254", 1),
+    (
+        "msubm.h", 1, 0x007000a3, 0x008c005c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "msubm.h", 1, 0x007400a3, 0x0088005c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "msubm.h", 1, 0x007800a3, 0x0084005c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "msubm.h", 1, 0x007c00a3, 0x0080005c, 20, "DDd+1", "12543", 6,
+    ),
+    ("msubm.q", 1, 0x00700063, 0x008f009c, 20, "DDdd", "1254", 1),
+    ("msubm.u", 1, 0x00400033, 0x00a000cc, 11, "DDdn", "1243", 1),
+    ("msubm.u", 1, 0x00680023, 0x009700dc, 21, "DDdd", "1243", 1),
+    ("msubms", 1, 0x00e00033, 0x000000cc, 11, "DDd9", "1243", 1),
+    ("msubms", 1, 0x00ea0023, 0x001500dc, 21, "DDdd", "1243", 1),
+    (
+        "msubms.h", 1, 0x00f000a3, 0x000c005c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "msubms.h", 1, 0x00f400a3, 0x0008005c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "msubms.h", 1, 0x00f800a3, 0x0004005c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "msubms.h", 1, 0x00fc00a3, 0x0000005c, 20, "DDd+1", "12543", 6,
+    ),
+    ("msubms.u", 1, 0x00c00033, 0x002000cc, 11, "DDdn", "1243", 1),
+    ("msubms.u", 1, 0x00e80023, 0x001700dc, 21, "DDdd", "1243", 1),
+    (
+        "msubr.h", 1, 0x00780063, 0x0084009c, 20, "dDdd1", "12543", 1,
+    ),
+    (
+        "msubr.h", 1, 0x00780063, 0x0084009c, 20, "dDdL1", "12543", 6,
+    ),
+    (
+        "msubr.h", 1, 0x003000a3, 0x00cc005c, 20, "dddL1", "12543", 6,
+    ),
+    (
+        "msubr.h", 1, 0x003400a3, 0x00c8005c, 20, "dddl1", "12543", 6,
+    ),
+    (
+        "msubr.h", 1, 0x003800a3, 0x00c4005c, 20, "ddd-1", "12543", 6,
+    ),
+    (
+        "msubr.h", 1, 0x003c00a3, 0x00c0005c, 20, "ddd+1", "12543", 6,
+    ),
+    (
+        "msubr.q", 1, 0x00180063, 0x00e4009c, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "msubr.q", 1, 0x00180063, 0x00e4009c, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "msubr.q", 1, 0x001c0063, 0x00e0009c, 20, "ddgg1", "12543", 6,
+    ),
+    (
+        "msubrs.h", 1, 0x00f80063, 0x0004009c, 20, "dDdd1", "12543", 1,
+    ),
+    (
+        "msubrs.h", 1, 0x00f80063, 0x0004009c, 20, "dDdL1", "12543", 6,
+    ),
+    (
+        "msubrs.h", 1, 0x00b000a3, 0x004c005c, 20, "dddL1", "12543", 6,
+    ),
+    (
+        "msubrs.h", 1, 0x00b400a3, 0x0048005c, 20, "dddl1", "12543", 6,
+    ),
+    (
+        "msubrs.h", 1, 0x00b800a3, 0x0044005c, 20, "ddd-1", "12543", 6,
+    ),
+    (
+        "msubrs.h", 1, 0x00bc00a3, 0x0040005c, 20, "ddd+1", "12543", 6,
+    ),
+    (
+        "msubrs.q", 1, 0x00980063, 0x0064009c, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "msubrs.q", 1, 0x00980063, 0x0064009c, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "msubrs.q", 1, 0x009c0063, 0x0060009c, 20, "ddgg1", "12543", 6,
+    ),
+    ("msubs", 1, 0x008a0023, 0x007500dc, 21, "dddd", "1243", 0),
+    ("msubs", 1, 0x00a00033, 0x004000cc, 11, "ddd9", "1243", 0),
+    ("msubs", 1, 0x00e00033, 0x000000cc, 11, "DDd9", "1243", 6),
+    ("msubs", 1, 0x00ea0023, 0x001500dc, 21, "DDdd", "1243", 6),
+    (
+        "msubs.h", 1, 0x00e000a3, 0x001c005c, 20, "DDdd1", "12543", 1,
+    ),
+    (
+        "msubs.h", 1, 0x00e000a3, 0x001c005c, 20, "DDdL1", "12543", 6,
+    ),
+    (
+        "msubs.h", 1, 0x00e400a3, 0x0018005c, 20, "DDdl1", "12543", 6,
+    ),
+    (
+        "msubs.h", 1, 0x00e800a3, 0x0014005c, 20, "DDd-1", "12543", 6,
+    ),
+    (
+        "msubs.h", 1, 0x00ec00a3, 0x0010005c, 20, "DDd+1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00900063, 0x006c009c, 20, "dddd1", "12543", 1,
+    ),
+    (
+        "msubs.q", 1, 0x00900063, 0x006c009c, 20, "ddGG1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00800063, 0x007c009c, 20, "dddG1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00840063, 0x0078009c, 20, "dddg1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00880063, 0x0074009c, 20, "dddd1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00940063, 0x0068009c, 20, "ddgg1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00e00063, 0x001c009c, 20, "DDdG1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00e40063, 0x0018009c, 20, "DDdg1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00ec0063, 0x0010009c, 20, "DDdd1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00f00063, 0x000c009c, 20, "DDGG1", "12543", 6,
+    ),
+    (
+        "msubs.q", 1, 0x00f40063, 0x0008009c, 20, "DDgg1", "12543", 6,
+    ),
+    ("msubs.u", 1, 0x00800033, 0x006000cc, 11, "dddn", "1243", 0),
+    ("msubs.u", 1, 0x00880023, 0x007700dc, 21, "dddd", "1243", 0),
+    ("msubs.u", 1, 0x00c00033, 0x002000cc, 11, "DDdn", "1243", 6),
+    ("msubs.u", 1, 0x00e80023, 0x001700dc, 21, "DDdd", "1243", 6),
+    ("mtcr", 1, 0x000000cd, 0xf0000032, 14, "Wd", "23", 0),
+    ("mtfr", 1, 0x01c1004b, 0xfe3e00b4, 15, "dd", "43", 4),
+    ("mul", 0, 0x000000e2, 0xffff001d, 35, "dd", "21", 0),
+    ("mul", 1, 0x00200053, 0x0fc000ac, 9, "dd9", "132", 0),
+    ("mul", 1, 0x00a00073, 0x0f5f008c, 15, "ddd", "143", 1),
+    ("mul", 1, 0x000a0073, 0x0ff5008c, 17, "ddd", "132", 6),
+    ("mul", 1, 0x00600053, 0x0f8000ac, 9, "Dd9", "132", 6),
+    ("mul", 1, 0x006a0073, 0x0f95008c, 17, "Ddd", "132", 6),
+    ("mul.f", 1, 0x0041004b, 0x0fbe00b4, 15, "ddd", "143", 6),
+    ("mul.h", 1, 0x018000b3, 0x0e7c004c, 15, "Ddd1", "1432", 1),
+    ("mul.h", 1, 0x006000b3, 0x0f9c004c, 16, "DdL1", "1432", 6),
+    ("mul.h", 1, 0x006400b3, 0x0f98004c, 16, "Ddl1", "1432", 6),
+    ("mul.h", 1, 0x006800b3, 0x0f94004c, 16, "Dd-1", "1432", 6),
+    ("mul.h", 1, 0x006c00b3, 0x0f90004c, 16, "Dd+1", "1432", 6),
+    ("mul.q", 1, 0x00400093, 0x0fbc006c, 15, "ddd1", "1432", 1),
+    ("mul.q", 1, 0x00000093, 0x0ffc006c, 16, "ddG1", "1432", 6),
+    ("mul.q", 1, 0x00040093, 0x0ff8006c, 16, "ddg1", "1432", 6),
+    ("mul.q", 1, 0x00080093, 0x0ff4006c, 16, "ddd1", "1432", 6),
+    ("mul.q", 1, 0x00100093, 0x0fec006c, 16, "dGG1", "1432", 6),
+    ("mul.q", 1, 0x00140093, 0x0fe8006c, 16, "dgg1", "1432", 6),
+    ("mul.q", 1, 0x00600093, 0x0f9c006c, 16, "DdG1", "1432", 6),
+    ("mul.q", 1, 0x00640093, 0x0f98006c, 16, "Ddg1", "1432", 6),
+    ("mul.q", 1, 0x006c0093, 0x0f90006c, 16, "Ddd1", "1432", 6),
+    ("mul.u", 1, 0x00400053, 0x0fa000ac, 9, "Ddn", "132", 6),
+    ("mul.u", 1, 0x00680073, 0x0f97008c, 17, "Ddd", "132", 6),
+    ("mulm", 1, 0x00600053, 0x0f8000ac, 9, "Dd9", "132", 1),
+    ("mulm", 1, 0x06a00073, 0x095f008c, 15, "Ddd", "143", 1),
+    ("mulm.h", 1, 0x007000b3, 0x0f8c004c, 16, "DdL1", "1432", 6),
+    ("mulm.h", 1, 0x007400b3, 0x0f88004c, 16, "Ddl1", "1432", 6),
+    ("mulm.h", 1, 0x007800b3, 0x0f84004c, 16, "Dd-1", "1432", 6),
+    ("mulm.h", 1, 0x007c00b3, 0x0f80004c, 16, "Dd+1", "1432", 6),
+    ("mulm.u", 1, 0x00400053, 0x0fa000ac, 9, "Ddn", "132", 1),
+    ("mulm.u", 1, 0x06800073, 0x097f008c, 15, "Ddd", "143", 1),
+    ("mulms.h", 1, 0x00f000b3, 0x0f0c004c, 16, "DdL1", "1432", 6),
+    ("mulms.h", 1, 0x00f400b3, 0x0f08004c, 16, "Ddl1", "1432", 6),
+    ("mulms.h", 1, 0x00f800b3, 0x0f04004c, 16, "Dd-1", "1432", 6),
+    ("mulms.h", 1, 0x00fc00b3, 0x0f00004c, 16, "Dd+1", "1432", 6),
+    ("mulr.h", 1, 0x00c000b3, 0x0f3c004c, 15, "ddd1", "1432", 1),
+    ("mulr.h", 1, 0x003000b3, 0x0fcc004c, 16, "ddL1", "1432", 6),
+    ("mulr.h", 1, 0x003400b3, 0x0fc8004c, 16, "ddl1", "1432", 6),
+    ("mulr.h", 1, 0x003800b3, 0x0fc4004c, 16, "dd-1", "1432", 6),
+    ("mulr.h", 1, 0x003c00b3, 0x0fc0004c, 16, "dd+1", "1432", 6),
+    ("mulr.q", 1, 0x00600093, 0x0f9c006c, 15, "ddd1", "1432", 1),
+    ("mulr.q", 1, 0x00180093, 0x0fe4006c, 16, "dGG1", "1432", 6),
+    ("mulr.q", 1, 0x001c0093, 0x0fe0006c, 16, "dgg1", "1432", 6),
+    ("muls", 1, 0x00a00053, 0x0f4000ac, 9, "dd9", "132", 0),
+    ("muls", 1, 0x08a00073, 0x075f008c, 15, "ddd", "143", 1),
+    ("muls", 1, 0x008a0073, 0x0f75008c, 17, "ddd", "132", 6),
+    ("muls.u", 1, 0x00800053, 0x0f6000ac, 9, "ddn", "132", 0),
+    ("muls.u", 1, 0x08800073, 0x077f008c, 15, "ddd", "143", 1),
+    ("muls.u", 1, 0x00880073, 0x0f77008c, 17, "ddd", "132", 6),
+    ("nand", 1, 0x0090000f, 0x0f6f00f0, 15, "ddd", "143", 0),
+    ("nand", 1, 0x0120008f, 0x0ec00070, 9, "ddn", "132", 0),
+    ("nand.t", 1, 0x00000007, 0x006000f8, 3, "dd5d5", "15342", 0),
+    ("ne", 1, 0x0110000b, 0x0eef00f4, 15, "ddd", "143", 0),
+    ("ne", 1, 0x0220008b, 0x0dc00074, 9, "dd9", "132", 0),
+    ("ne.a", 1, 0x04100001, 0x0bef00fe, 15, "daa", "143", 0),
+    ("nez.a", 1, 0x04900001, 0x0b6ff0fe, 15, "da", "14", 0),
+    ("nop", 0, 0x00000000, 0xffffffff, 32, "", "", 0),
+    ("nop", 1, 0x0000000d, 0xfffffff2, 24, "", "", 0),
+    ("nor", 0, 0x00000036, 0xfffff0c9, 32, "d", "1", 1),
+    ("nor", 0, 0x00000046, 0xfffff0b9, 32, "d", "1", 6),
+    ("nor", 1, 0x00b0000f, 0x0f4f00f0, 15, "ddd", "143", 0),
+    ("nor", 1, 0x0160008f, 0x0e800070, 9, "ddn", "132", 0),
+    ("nor.t", 1, 0x00400087, 0x00200078, 3, "dd5d5", "15342", 0),
+    ("or", 0, 0x00000056, 0xffff00a9, 35, "dd", "21", 1),
+    ("or", 0, 0x000000a6, 0xffff0059, 35, "dd", "21", 6),
+    ("or", 0, 0x000000d6, 0xffff0029, 29, "i8", "01", 1),
+    ("or", 0, 0x00000096, 0xffff0069, 29, "i8", "01", 6),
+    ("or", 1, 0x00a0000f, 0x0f5f00f0, 15, "ddd", "143", 0),
+    ("or", 1, 0x0140008f, 0x0ea00070, 9, "ddn", "132", 0),
+    (
+        "or.and.t", 1, 0x000000c7, 0x00600038, 3, "dd5d5", "15342", 0,
+    ),
+    (
+        "or.andn.t",
+        1,
+        0x006000c7,
+        0x00000038,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    ("or.eq", 1, 0x0270000b, 0x0d8f00f4, 15, "ddd", "143", 0),
+    ("or.eq", 1, 0x04e0008b, 0x0b000074, 9, "dd9", "132", 0),
+    ("or.ge", 1, 0x02b0000b, 0x0d4f00f4, 15, "ddd", "143", 0),
+    ("or.ge", 1, 0x0560008b, 0x0a800074, 9, "dd9", "132", 0),
+    ("or.ge.u", 1, 0x02c0000b, 0x0d3f00f4, 15, "ddd", "143", 0),
+    ("or.ge.u", 1, 0x0580008b, 0x0a600074, 9, "ddn", "132", 0),
+    ("or.lt", 1, 0x0290000b, 0x0d6f00f4, 15, "ddd", "143", 0),
+    ("or.lt", 1, 0x0520008b, 0x0ac00074, 9, "dd9", "132", 0),
+    ("or.lt.u", 1, 0x02a0000b, 0x0d5f00f4, 15, "ddd", "143", 0),
+    ("or.lt.u", 1, 0x0540008b, 0x0aa00074, 9, "ddn", "132", 0),
+    ("or.ne", 1, 0x0280000b, 0x0d7f00f4, 15, "ddd", "143", 0),
+    ("or.ne", 1, 0x0500008b, 0x0ae00074, 9, "dd9", "132", 0),
+    (
+        "or.nor.t", 1, 0x004000c7, 0x00200038, 3, "dd5d5", "15342", 0,
+    ),
+    ("or.or.t", 1, 0x002000c7, 0x00400038, 3, "dd5d5", "15342", 0),
+    ("or.t", 1, 0x00200087, 0x00400078, 3, "dd5d5", "15342", 0),
+    ("orn", 1, 0x00f0000f, 0x0f0f00f0, 15, "ddd", "143", 0),
+    ("orn", 1, 0x01e0008f, 0x0e000070, 9, "ddn", "132", 0),
+    ("orn.t", 1, 0x00200007, 0x004000f8, 3, "dd5d5", "15342", 0),
+    ("pack", 1, 0x0000006b, 0x00fff094, 19, "dDd", "125", 0),
+    ("parity", 1, 0x0080004b, 0x0f7ff0b4, 15, "dd", "14", 1),
+    ("parity", 1, 0x0020004b, 0x0fdff0b4, 15, "dd", "14", 6),
+    ("q31tof", 1, 0x0151004b, 0x0eae00b4, 15, "ddd", "143", 6),
+    ("qseed.f", 1, 0x0191004b, 0x0e6ef0b4, 15, "dd", "14", 6),
+    ("restore", 1, 0x0380000d, 0xfc7ff0f2, 24, "d", "1", 4),
+    ("ret", 0, 0x00009000, 0xffff6fff, 32, "", "", 0),
+    ("ret", 1, 0x0140000d, 0xfebffff2, 24, "", "", 1),
+    ("ret", 1, 0x0180000d, 0xfe7ffff2, 24, "", "", 6),
+    ("rfe", 0, 0x00008000, 0xffff7fff, 32, "", "", 0),
+    ("rfe", 1, 0x0180000d, 0xfe7ffff2, 24, "", "", 1),
+    ("rfe", 1, 0x01c0000d, 0xfe3ffff2, 24, "", "", 6),
+    ("rfm", 1, 0x0140000d, 0xfebffff2, 24, "", "", 6),
+    ("rslcx", 1, 0x0240000d, 0xfdbffff2, 24, "", "", 0),
+    ("rstv", 1, 0x0000002f, 0xffffffd0, 24, "", "", 0),
+    ("rsub", 0, 0x000050d2, 0xffffa02d, 32, "d", "1", 1),
+    ("rsub", 0, 0x00005032, 0xffffa0cd, 32, "d", "1", 6),
+    ("rsub", 1, 0x0100008b, 0x0ee00074, 9, "dd9", "132", 0),
+    ("rsubs", 1, 0x0140008b, 0x0ea00074, 9, "dd9", "132", 0),
+    ("rsubs.u", 1, 0x0160008b, 0x0e800074, 9, "dd9", "132", 0),
+    ("sat.b", 0, 0x000000d2, 0xfffff02d, 32, "d", "1", 1),
+    ("sat.b", 0, 0x00000032, 0xfffff0cd, 32, "d", "1", 6),
+    ("sat.b", 1, 0x05e0000b, 0x0a1ff0f4, 15, "dd", "14", 0),
+    ("sat.bu", 0, 0x000010d2, 0xffffe02d, 32, "d", "1", 1),
+    ("sat.bu", 0, 0x00001032, 0xffffe0cd, 32, "d", "1", 6),
+    ("sat.bu", 1, 0x05f0000b, 0x0a0ff0f4, 15, "dd", "14", 0),
+    ("sat.h", 0, 0x000020d2, 0xffffd02d, 32, "d", "1", 1),
+    ("sat.h", 0, 0x00002032, 0xffffd0cd, 32, "d", "1", 6),
+    ("sat.h", 1, 0x07e0000b, 0x081ff0f4, 15, "dd", "14", 0),
+    ("sat.hu", 0, 0x000030d2, 0xffffc02d, 32, "d", "1", 1),
+    ("sat.hu", 0, 0x00003032, 0xffffc0cd, 32, "d", "1", 6),
+    ("sat.hu", 1, 0x07f0000b, 0x080ff0f4, 15, "dd", "14", 0),
+    ("sel", 1, 0x0040002b, 0x00bf00d4, 19, "dddd", "1254", 0),
+    ("sel", 1, 0x008000ab, 0x00600054, 11, "ddd9", "1243", 0),
+    ("sel.a", 1, 0x00400021, 0x00bf00de, 19, "adaa", "1254", 1),
+    ("sel.a", 1, 0x008000a1, 0x0060005e, 11, "ada9", "1243", 1),
+    ("seln", 1, 0x0050002b, 0x00af00d4, 19, "dddd", "1254", 0),
+    ("seln", 1, 0x00a000ab, 0x00400054, 11, "ddd9", "1243", 0),
+    ("seln.a", 1, 0x00500021, 0x00af00de, 19, "adaa", "1254", 1),
+    ("seln.a", 1, 0x00a000a1, 0x0040005e, 11, "ada9", "1243", 1),
+    ("sh", 0, 0x00000026, 0xffff00d9, 33, "d4", "21", 1),
+    ("sh", 0, 0x00000006, 0xffff00f9, 33, "d4", "21", 6),
+    ("sh", 1, 0x0000000f, 0x0fff00f0, 15, "ddd", "143", 0),
+    ("sh", 1, 0x0000008f, 0x0fe00070, 9, "dd9", "132", 0),
+    (
+        "sh.and.t", 1, 0x00000027, 0x006000d8, 3, "dd5d5", "15342", 0,
+    ),
+    (
+        "sh.andn.t",
+        1,
+        0x00600027,
+        0x000000d8,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    ("sh.b", 1, 0x0200000f, 0x0dff00f0, 15, "ddd", "143", 1),
+    ("sh.b", 1, 0x0400008f, 0x0be00070, 9, "dd9", "132", 1),
+    ("sh.eq", 1, 0x0370000b, 0x0c8f00f4, 15, "ddd", "143", 0),
+    ("sh.eq", 1, 0x06e0008b, 0x09000074, 9, "dd9", "132", 0),
+    ("sh.ge", 1, 0x03b0000b, 0x0c4f00f4, 15, "ddd", "143", 0),
+    ("sh.ge", 1, 0x0760008b, 0x08800074, 9, "dd9", "132", 0),
+    ("sh.ge.u", 1, 0x03c0000b, 0x0c3f00f4, 15, "ddd", "143", 0),
+    ("sh.ge.u", 1, 0x0780008b, 0x08600074, 9, "ddn", "132", 0),
+    ("sh.h", 1, 0x0400000f, 0x0bff00f0, 15, "ddd", "143", 0),
+    ("sh.h", 1, 0x0800008f, 0x07e00070, 9, "dd9", "132", 0),
+    ("sh.lt", 1, 0x0390000b, 0x0c6f00f4, 15, "ddd", "143", 0),
+    ("sh.lt", 1, 0x0720008b, 0x08c00074, 9, "dd9", "132", 0),
+    ("sh.lt.u", 1, 0x03a0000b, 0x0c5f00f4, 15, "ddd", "143", 0),
+    ("sh.lt.u", 1, 0x0740008b, 0x08a00074, 9, "ddn", "132", 0),
+    (
+        "sh.nand.t",
+        1,
+        0x000000a7,
+        0x00600058,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    ("sh.ne", 1, 0x0380000b, 0x0c7f00f4, 15, "ddd", "143", 0),
+    ("sh.ne", 1, 0x0700008b, 0x08e00074, 9, "dd9", "132", 0),
+    (
+        "sh.nor.t", 1, 0x00400027, 0x002000d8, 3, "dd5d5", "15342", 0,
+    ),
+    ("sh.or.t", 1, 0x00200027, 0x004000d8, 3, "dd5d5", "15342", 0),
+    (
+        "sh.orn.t", 1, 0x002000a7, 0x00400058, 3, "dd5d5", "15342", 0,
+    ),
+    (
+        "sh.xnor.t",
+        1,
+        0x004000a7,
+        0x00200058,
+        3,
+        "dd5d5",
+        "15342",
+        0,
+    ),
+    (
+        "sh.xor.t", 1, 0x006000a7, 0x00000058, 3, "dd5d5", "15342", 0,
+    ),
+    ("sha", 0, 0x000000a6, 0xffff0059, 33, "d4", "21", 1),
+    ("sha", 0, 0x00000086, 0xffff0079, 33, "d4", "21", 6),
+    ("sha", 1, 0x0010000f, 0x0fef00f0, 15, "ddd", "143", 0),
+    ("sha", 1, 0x0020008f, 0x0fc00070, 9, "dd9", "132", 0),
+    ("sha.b", 1, 0x0210000f, 0x0def00f0, 15, "ddd", "143", 1),
+    ("sha.b", 1, 0x0420008f, 0x0bc00070, 9, "dd9", "132", 1),
+    ("sha.h", 1, 0x0410000f, 0x0bef00f0, 15, "ddd", "143", 0),
+    ("sha.h", 1, 0x0820008f, 0x07c00070, 9, "dd9", "132", 0),
+    ("shas", 1, 0x0020000f, 0x0fdf00f0, 15, "ddd", "143", 0),
+    ("shas", 1, 0x0040008f, 0x0fa00070, 9, "dd9", "132", 0),
+    ("st.a", 0, 0x000000f8, 0xffff0007, 29, "&kI", "010", 6),
+    ("st.a", 0, 0x00000018, 0xffff00e7, 34, "@6I", "120", 1),
+    ("st.a", 0, 0x000000ec, 0xffff0013, 34, "@6I", "120", 6),
+    ("st.a", 0, 0x0000002c, 0xffff00d3, 38, "S6a", "012", 1),
+    ("st.a", 0, 0x000000e8, 0xffff0017, 38, "S6a", "012", 6),
+    ("st.a", 0, 0x00000054, 0xffff00ab, 37, ">a", "12", 1),
+    ("st.a", 0, 0x000000e4, 0xffff001b, 37, ">a", "12", 6),
+    ("st.a", 0, 0x00000084, 0xffff007b, 37, "@a", "12", 1),
+    ("st.a", 0, 0x000000f4, 0xffff000b, 37, "@a", "12", 6),
+    ("st.a", 1, 0x000000b5, 0x0000004a, 5, "@wa", "213", 4),
+    ("st.a", 1, 0x01800089, 0x0e400076, 4, ">0a", "213", 0),
+    ("st.a", 1, 0x018000a9, 0xfe7f0056, 4, "#a", "23", 0),
+    ("st.a", 1, 0x05800089, 0x0a400076, 4, "<0a", "213", 0),
+    ("st.a", 1, 0x058000a9, 0x0a400056, 4, "*0a", "213", 0),
+    ("st.a", 1, 0x080000a5, 0x0400005a, 0, "ta", "12", 0),
+    ("st.a", 1, 0x09800089, 0x06400076, 4, "@0a", "213", 0),
+    ("st.a", 1, 0x098000a9, 0xf67f0056, 4, "?a", "23", 4),
+    ("st.b", 0, 0x00000078, 0xffff0087, 37, "@d", "12", 1),
+    ("st.b", 0, 0x00000034, 0xffff00cb, 37, "@d", "12", 6),
+    ("st.b", 0, 0x0000008c, 0xffff0073, 38, "Sfd", "012", 1),
+    ("st.b", 0, 0x00000028, 0xffff00d7, 38, "Sfd", "012", 6),
+    ("st.b", 0, 0x000000a8, 0xffff0057, 34, "@fi", "120", 1),
+    ("st.b", 0, 0x0000002c, 0xffff00d3, 34, "@fi", "120", 6),
+    ("st.b", 0, 0x000000e4, 0xffff001b, 37, ">d", "12", 1),
+    ("st.b", 0, 0x00000024, 0xffff00db, 37, ">d", "12", 6),
+    ("st.b", 1, 0x00000025, 0x0c0000da, 0, "td", "12", 0),
+    ("st.b", 1, 0x000000e9, 0x00000016, 5, "@wd", "213", 0),
+    ("st.b", 1, 0x00000089, 0x0fc00076, 4, ">0d", "213", 0),
+    ("st.b", 1, 0x000000a9, 0xffff0056, 4, "#d", "23", 0),
+    ("st.b", 1, 0x04000089, 0x0bc00076, 4, "<0d", "213", 0),
+    ("st.b", 1, 0x040000a9, 0x0bc00056, 4, "*0d", "213", 0),
+    ("st.b", 1, 0x08000089, 0x07c00076, 4, "@0d", "213", 0),
+    ("st.b", 1, 0x080000a9, 0xf7ff0056, 4, "?d", "23", 4),
+    ("st.d", 1, 0x01400089, 0x0e800076, 4, ">0D", "213", 0),
+    ("st.d", 1, 0x014000a9, 0xfebf0056, 4, "#D", "23", 0),
+    ("st.d", 1, 0x040000a5, 0x0800005a, 0, "tD", "12", 0),
+    ("st.d", 1, 0x05400089, 0x0a800076, 4, "<0D", "213", 0),
+    ("st.d", 1, 0x054000a9, 0x0a800056, 4, "*0D", "213", 0),
+    ("st.d", 1, 0x09400089, 0x06800076, 4, "@0D", "213", 0),
+    ("st.d", 1, 0x094000a9, 0xf6bf0056, 4, "?D", "23", 4),
+    ("st.da", 1, 0x01c00089, 0x0e000076, 4, ">0A", "213", 0),
+    ("st.da", 1, 0x01c000a9, 0xfe3f0056, 4, "#A", "23", 0),
+    ("st.da", 1, 0x05c00089, 0x0a000076, 4, "<0A", "213", 0),
+    ("st.da", 1, 0x05c000a9, 0x0a000056, 4, "*0A", "213", 0),
+    ("st.da", 1, 0x09c00089, 0x06000076, 4, "@0A", "213", 0),
+    ("st.da", 1, 0x0c0000a5, 0x0000005a, 0, "tA", "12", 0),
+    ("st.da", 1, 0x09c000a9, 0xf63f0056, 4, "?A", "23", 4),
+    ("st.dd", 1, 0x02400089, 0x0d800076, 4, ">0D", "213", 4),
+    ("st.dd", 1, 0x024000a9, 0xfdbf0056, 4, "#D", "23", 4),
+    ("st.dd", 1, 0x06400089, 0x09800076, 4, "<0D", "213", 4),
+    ("st.dd", 1, 0x064000a9, 0x09800056, 4, "*0D", "213", 4),
+    ("st.dd", 1, 0x0a400089, 0x05800076, 4, "@0D", "213", 4),
+    ("st.dd", 1, 0x0a4000a9, 0xf5bf0056, 4, "?D", "23", 4),
+    ("st.h", 0, 0x00000014, 0xffff00eb, 37, ">d", "12", 1),
+    ("st.h", 0, 0x000000a4, 0xffff005b, 37, ">d", "12", 6),
+    ("st.h", 0, 0x0000004c, 0xffff00b3, 38, "Svd", "012", 1),
+    ("st.h", 0, 0x000000a8, 0xffff0057, 38, "Svd", "012", 6),
+    ("st.h", 0, 0x00000068, 0xffff0097, 34, "@vi", "120", 1),
+    ("st.h", 0, 0x000000ac, 0xffff0053, 34, "@vi", "120", 6),
+    ("st.h", 0, 0x000000f8, 0xffff0007, 37, "@d", "12", 1),
+    ("st.h", 0, 0x000000b4, 0xffff004b, 37, "@d", "12", 6),
+    ("st.h", 1, 0x000000f9, 0x00000006, 5, "@wd", "213", 4),
+    ("st.h", 1, 0x00800089, 0x0f400076, 4, ">0d", "213", 0),
+    ("st.h", 1, 0x008000a9, 0xff7f0056, 4, "#d", "23", 0),
+    ("st.h", 1, 0x04800089, 0x0b400076, 4, "<0d", "213", 0),
+    ("st.h", 1, 0x048000a9, 0x0b400056, 4, "*0d", "213", 0),
+    ("st.h", 1, 0x08000025, 0x040000da, 0, "td", "12", 0),
+    ("st.h", 1, 0x08800089, 0x07400076, 4, "@0d", "213", 0),
+    ("st.h", 1, 0x088000a9, 0xf77f0056, 4, "?d", "23", 4),
+    ("st.q", 1, 0x00000065, 0x0c00009a, 0, "td", "12", 0),
+    ("st.q", 1, 0x02000089, 0x0dc00076, 4, ">0d", "213", 0),
+    ("st.q", 1, 0x020000a9, 0xfdff0056, 4, "#d", "23", 0),
+    ("st.q", 1, 0x06000089, 0x09c00076, 4, "<0d", "213", 0),
+    ("st.q", 1, 0x060000a9, 0x09c00056, 4, "*0d", "213", 0),
+    ("st.q", 1, 0x0a000089, 0x05c00076, 4, "@0d", "213", 0),
+    ("st.q", 1, 0x0a0000a9, 0xf5ff0056, 4, "?d", "23", 4),
+    ("st.t", 1, 0x000000d5, 0x0c00002a, 1, "t31", "132", 0),
+    ("st.w", 0, 0x00000078, 0xffff0087, 29, "&ki", "010", 6),
+    ("st.w", 0, 0x00000004, 0xffff00fb, 37, "@d", "12", 1),
+    ("st.w", 0, 0x00000074, 0xffff008b, 37, "@d", "12", 6),
+    ("st.w", 0, 0x00000094, 0xffff006b, 37, ">d", "12", 1),
+    ("st.w", 0, 0x00000064, 0xffff009b, 37, ">d", "12", 6),
+    ("st.w", 0, 0x000000cc, 0xffff0033, 38, "S6d", "012", 1),
+    ("st.w", 0, 0x00000068, 0xffff0097, 38, "S6d", "012", 6),
+    ("st.w", 0, 0x000000e8, 0xffff0017, 34, "@6i", "120", 1),
+    ("st.w", 0, 0x0000006c, 0xffff0093, 34, "@6i", "120", 6),
+    ("st.w", 1, 0x00000059, 0x000000a6, 5, "@wd", "213", 0),
+    ("st.w", 1, 0x000000a5, 0x0c00005a, 0, "td", "12", 0),
+    ("st.w", 1, 0x01000089, 0x0ec00076, 4, ">0d", "213", 0),
+    ("st.w", 1, 0x010000a9, 0xfeff0056, 4, "#d", "23", 0),
+    ("st.w", 1, 0x05000089, 0x0ac00076, 4, "<0d", "213", 0),
+    ("st.w", 1, 0x050000a9, 0x0ac00056, 4, "*0d", "213", 0),
+    ("st.w", 1, 0x09000089, 0x06c00076, 4, "@0d", "213", 0),
+    ("st.w", 1, 0x090000a9, 0xf6ff0056, 4, "?d", "23", 4),
+    ("stlcx", 1, 0x00000015, 0x0c000fea, 0, "t", "1", 0),
+    ("stlcx", 1, 0x09800049, 0x06400fb6, 4, "@0", "21", 0),
+    ("stucx", 1, 0x04000015, 0x08000fea, 0, "t", "1", 0),
+    ("stucx", 1, 0x09c00049, 0x06000fb6, 4, "@0", "21", 0),
+    ("sub", 0, 0x00000052, 0xffff00ad, 35, "did", "201", 6),
+    ("sub", 0, 0x0000005a, 0xffff00a5, 35, "idd", "021", 0),
+    ("sub", 0, 0x000000a2, 0xffff005d, 35, "dd", "21", 0),
+    ("sub", 1, 0x0080000b, 0x0f7f00f4, 15, "ddd", "143", 0),
+    ("sub.a", 0, 0x00000040, 0xffff00bf, 29, "P8", "01", 1),
+    ("sub.a", 0, 0x00000020, 0xffff00df, 29, "P8", "01", 6),
+    ("sub.a", 1, 0x00200001, 0x0fdf00fe, 15, "aaa", "143", 0),
+    ("sub.b", 1, 0x0480000b, 0x0b7f00f4, 15, "ddd", "143", 0),
+    ("sub.f", 1, 0x0031006b, 0x00cef094, 19, "ddd", "125", 6),
+    ("sub.h", 1, 0x0680000b, 0x097f00f4, 15, "ddd", "143", 0),
+    ("subc", 1, 0x00d0000b, 0x0f2f00f4, 15, "ddd", "143", 0),
+    ("subs", 0, 0x00000062, 0xffff009d, 35, "dd", "21", 0),
+    ("subs", 1, 0x00a0000b, 0x0f5f00f4, 15, "ddd", "143", 0),
+    ("subs.b", 1, 0x04a0000b, 0x0b5f00f4, 15, "ddd", "143", 1),
+    ("subs.bu", 1, 0x04b0000b, 0x0b4f00f4, 15, "ddd", "143", 1),
+    ("subs.h", 1, 0x06a0000b, 0x095f00f4, 15, "ddd", "143", 0),
+    ("subs.hu", 1, 0x06b0000b, 0x094f00f4, 15, "ddd", "143", 0),
+    ("subs.u", 1, 0x00b0000b, 0x0f4f00f4, 15, "ddd", "143", 0),
+    ("subsc.a", 1, 0x06100001, 0x09ec00fe, 15, "aad2", "1432", 1),
+    ("subx", 1, 0x00c0000b, 0x0f3f00f4, 15, "ddd", "143", 0),
+    ("svlcx", 1, 0x0200000d, 0xfdfffff2, 24, "", "", 0),
+    ("swap.a", 1, 0x00800049, 0x0f4000b6, 4, ">0a", "213", 1),
+    ("swap.a", 1, 0x00800069, 0xff7f0096, 4, "#a", "23", 1),
+    ("swap.a", 1, 0x04800049, 0x0b4000b6, 4, "<0a", "213", 1),
+    ("swap.a", 1, 0x04800069, 0x0b400096, 4, "*0a", "213", 1),
+    ("swap.a", 1, 0x080000e5, 0x0400001a, 0, "ta", "12", 1),
+    ("swap.a", 1, 0x08800049, 0x074000b6, 4, "@0a", "213", 1),
+    ("swap.w", 1, 0x00000049, 0x0fc000b6, 4, ">0d", "213", 0),
+    ("swap.w", 1, 0x00000069, 0xffff0096, 4, "#d", "23", 0),
+    ("swap.w", 1, 0x000000e5, 0x0c00001a, 0, "td", "12", 0),
+    ("swap.w", 1, 0x04000049, 0x0bc000b6, 4, "<0d", "213", 0),
+    ("swap.w", 1, 0x04000069, 0x0bc00096, 4, "*0d", "213", 0),
+    ("swap.w", 1, 0x08000049, 0x07c000b6, 4, "@0d", "213", 0),
+    ("swap.w", 1, 0x08000069, 0xf7ff0096, 4, "?d", "23", 4),
+    ("swapmsk", 1, 0x00800049, 0x0f4000b6, 4, ">0D", "213", 4),
+    ("swapmsk", 1, 0x00800069, 0xff7f0096, 4, "#D", "23", 4),
+    ("swapmsk", 1, 0x04800049, 0x0b4000b6, 4, "<0D", "213", 4),
+    ("swapmsk", 1, 0x04800069, 0x0b400096, 4, "*0D", "213", 4),
+    ("swapmsk", 1, 0x08800049, 0x074000b6, 4, "@0D", "213", 4),
+    ("swapmsk", 1, 0x08800069, 0xf77f0096, 4, "?D", "23", 4),
+    ("syscall", 1, 0x008000ad, 0xff600f52, 9, "n", "2", 0),
+    ("tlbdemap", 1, 0x00000075, 0xfffff08a, 15, "d", "4", 6),
+    ("tlbflush.a", 1, 0x00400075, 0xffbfff8a, 15, "", "", 6),
+    ("tlbflush.b", 1, 0x00500075, 0xffafff8a, 15, "", "", 6),
+    ("tlbmap", 1, 0x04000075, 0xfbfff08a, 15, "D", "4", 6),
+    ("tlbprobe.a", 1, 0x00800075, 0xff7ff08a, 15, "d", "4", 6),
+    ("tlbprobe.i", 1, 0x00900075, 0xff6ff08a, 15, "d", "4", 6),
+    ("trapsv", 1, 0x0540000d, 0xfabffff2, 24, "", "", 0),
+    ("trapv", 1, 0x0500000d, 0xfafffff2, 24, "", "", 0),
+    ("unpack", 1, 0x0500004b, 0x0afff0b4, 15, "Dd", "14", 1),
+    ("unpack", 1, 0x0080004b, 0x0f7ff0b4, 15, "Dd", "14", 6),
+    ("updfl", 1, 0x00c1004b, 0xff3ef0b4, 15, "d", "4", 6),
+    ("utof", 1, 0x0161004b, 0x0e9ef0b4, 15, "dd", "14", 6),
+    ("xnor", 1, 0x00d0000f, 0x0f2f00f0, 15, "ddd", "143", 0),
+    ("xnor", 1, 0x01a0008f, 0x0e400070, 9, "ddn", "132", 0),
+    ("xnor.t", 1, 0x00400007, 0x002000f8, 3, "dd5d5", "15342", 0),
+    ("xor", 0, 0x000000c6, 0xffff0039, 35, "dd", "21", 6),
+    ("xor", 1, 0x00c0000f, 0x0f3f00f0, 15, "ddd", "143", 0),
+    ("xor", 1, 0x0180008f, 0x0e600070, 9, "ddn", "132", 0),
+    ("xor.eq", 1, 0x02f0000b, 0x0d0f00f4, 15, "ddd", "143", 0),
+    ("xor.eq", 1, 0x05e0008b, 0x0a000074, 9, "dd9", "132", 0),
+    ("xor.ge", 1, 0x0330000b, 0x0ccf00f4, 15, "ddd", "143", 0),
+    ("xor.ge", 1, 0x0660008b, 0x09800074, 9, "dd9", "132", 0),
+    ("xor.ge.u", 1, 0x0340000b, 0x0cbf00f4, 15, "ddd", "143", 0),
+    ("xor.ge.u", 1, 0x0680008b, 0x09600074, 9, "ddn", "132", 0),
+    ("xor.lt", 1, 0x0310000b, 0x0cef00f4, 15, "ddd", "143", 0),
+    ("xor.lt", 1, 0x0620008b, 0x09c00074, 9, "dd9", "132", 0),
+    ("xor.lt.u", 1, 0x0320000b, 0x0cdf00f4, 15, "ddd", "143", 0),
+    ("xor.lt.u", 1, 0x0640008b, 0x09a00074, 9, "ddn", "132", 0),
+    ("xor.ne", 1, 0x0300000b, 0x0cff00f4, 15, "ddd", "143", 0),
+    ("xor.ne", 1, 0x0600008b, 0x09e00074, 9, "dd9", "132", 0),
+    ("xor.t", 1, 0x00600007, 0x000000f8, 3, "dd5d5", "15342", 0),
+    ("xpose.b", 1, 0x0830000b, 0x07cf00f4, 15, "Ddd", "143", 4),
+    ("xpose.h", 1, 0x0820000b, 0x07df00f4, 15, "Ddd", "143", 4),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34152,5 +39475,37 @@ mod tests {
         let insn = decode_one(Arch::Pyc, &[0x01, 0x02], 0).unwrap();
         assert_eq!(insn.text(), "invalid");
         assert_eq!(insn.size(), 1);
+    }
+
+    #[test]
+    fn m68k_gnu_basics() {
+        let cases: &[(&[u8], &str, usize)] = &[
+            (&[0x4e, 0x71], "nop", 2),
+            (&[0x00, 0x00], ".short 0x0000", 2),
+            (&[0xff, 0xff], "breakpoint", 2),
+            // Single 0xff: candidate size 4, all-ff check over
+            // min(len, size) still yields breakpoint.
+            (&[0xff], "breakpoint", 4),
+            // Operand fetch past the plugin's 4-byte read limit.
+            (&[0x06, 0x80, 0x00, 0x01], "invalid", 1),
+            (&[0x60, 0x02], "bras 0x00000004", 2),
+            (&[0x60, 0x00], "braw 0x00000002", 4),
+            (&[0x12, 0x34], "moveb %a4@(0000000000000000,%d0:w),%d1", 4),
+        ];
+        for (bytes, text, size) in cases {
+            let insn = decode_one(Arch::M68kGnu, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{bytes:x?}");
+            assert_eq!(insn.size(), *size, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn tricore_gnu_basics() {
+        let insn = decode_one(Arch::TriCoreGnu, &[0x00, 0x00], 0).unwrap();
+        assert_eq!(insn.text(), "nop ");
+        assert_eq!(insn.size(), 2);
+        let insn = decode_one(Arch::TriCoreGnu, &[0xff, 0xff, 0xff, 0xff], 0).unwrap();
+        assert_eq!(insn.text(), "jge.u d15, 15, 0xfffffffffffffffe");
+        assert_eq!(insn.size(), 4);
     }
 }

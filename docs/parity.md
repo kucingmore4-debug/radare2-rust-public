@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-309 / 558 done.
+311 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 82 / 90 done
+- Architectures: 86 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -113,7 +113,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] lua (round 39; default cpu 5.3 table decoder incl. extraarg pairs, truncated/invalid sizes; diff_probe.py 26709/26709 with ptx/s1c88)
 - [x] m680x_cs
 - [x] m68k_cs
-- [ ] m68k_gnu
+- [x] m68k_gnu (round 49; GNU m68k-dis/opc table port, default cpu ColdFire ISA a/b/c only, plugin 4-byte read limit so longer operands are one-byte invalid, zero-padded truncated tails, all-0xff breakpoint; diff_probe.py 765589/765589 with tricore)
 - [x] malbolge (round 30; not registered in the installed reference build, like bin_ftab round 19; ported from libr/arch/p/malbolge/plugin.c, source-verified tests)
 - [x] mcore
 - [x] mcs96
@@ -148,7 +148,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] sparc_cs
 - [x] stm8 (round 41; gmtdisas table decoder incl. 72/90/91/92 prefix tables and zero-padded truncated operands; diff_probe.py 63466/63466)
 - [x] tms320
-- [ ] tricore
+- [x] tricore (round 49; GNU tricore-dis/opc port, default cpu v2, hash-bucket reverse scan, movh.a/lea symbolic state thread-local, .hword as invalid; tricore.cs remains capstone; diff_probe.py 765589/765589 with m68k.gnu)
 - [x] tricore_cs
 - [x] uxn (round 30; 256-mnemonic table + operand-length quirks from uxndisass.inc.c; diff_probe.py 22/22 with ws)
 - [x] v810

@@ -92,6 +92,8 @@ pub enum Arch {
     Nds32,
     Kvx,
     Pyc,
+    M68kGnu,
+    TriCoreGnu,
 }
 
 impl Arch {
@@ -128,7 +130,8 @@ impl Arch {
             Arch::Gb => "gb",
             Arch::Z80 => "z80",
             Arch::Sh => "sh",
-            Arch::TriCore => "tricore",
+            Arch::TriCore => "tricore.cs",
+            Arch::TriCoreGnu => "tricore",
             Arch::Java => "java",
             // The reference null arch plugin registers under the
             // arch name "none" (libr/arch/p/null/plugin.c).
@@ -188,6 +191,7 @@ impl Arch {
             Arch::Nds32 => "nds32",
             Arch::Kvx => "kvx",
             Arch::Pyc => "pyc",
+            Arch::M68kGnu => "m68k.gnu",
         }
     }
 
@@ -239,7 +243,9 @@ impl Arch {
             "nds32" => Arch::Nds32,
             "kvx" => Arch::Kvx,
             "pyc" => Arch::Pyc,
-            "tricore" | "tricore_cs" | "tc162" => Arch::TriCore,
+            "m68k.gnu" | "m68k_gnu" => Arch::M68kGnu,
+            "tricore" => Arch::TriCoreGnu,
+            "tricore.cs" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
             "none" => Arch::Null,
             "uxn" => Arch::Uxn,
@@ -364,6 +370,8 @@ impl Arch {
             | Arch::V850
             | Arch::Nds32
             | Arch::Pyc
+            | Arch::M68kGnu
+            | Arch::TriCoreGnu
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -410,6 +418,7 @@ impl Arch {
             | Arch::Lanai
             | Arch::S390Gnu
             | Arch::Hppa
+            | Arch::M68kGnu
             | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
@@ -490,6 +499,8 @@ impl Arch {
                 | Arch::Nds32
                 | Arch::Kvx
                 | Arch::Pyc
+                | Arch::M68kGnu
+                | Arch::TriCoreGnu
         )
     }
 
@@ -564,6 +575,8 @@ impl Arch {
                 | Arch::Nds32
                 | Arch::Kvx
                 | Arch::Pyc
+                | Arch::M68kGnu
+                | Arch::TriCoreGnu
         )
     }
 
@@ -657,6 +670,8 @@ impl Arch {
             Arch::Nds32,
             Arch::Kvx,
             Arch::Pyc,
+            Arch::M68kGnu,
+            Arch::TriCoreGnu,
         ]
     }
 }

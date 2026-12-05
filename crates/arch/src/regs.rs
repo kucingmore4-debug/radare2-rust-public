@@ -51,7 +51,8 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "r26", "r27", "r28", "r29", "r30", "r31", "sp", "pc", "sreg",
         ],
         Arch::M6502 | Arch::M6502Cs => &["a", "x", "y", "sp", "pc", "p"],
-        Arch::M68000 => &[
+        // m68k.gnu has no regs callback; the m68k profile applies.
+        Arch::M68000 | Arch::M68kGnu => &[
             "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "a0", "a1", "a2", "a3", "a4", "a5",
             "a6", "a7", "pc", "sr",
         ],
@@ -110,6 +111,16 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13",
             "d14", "d15", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11",
             "a12", "a13", "a14", "a15", "pc", "psw",
+        ],
+        // tricore (GNU) plugin regs: a0-a15 (sp=a10), e/d pairs, pc
+        // and the special-purpose registers from tricore.c.
+        Arch::TriCoreGnu => &[
+            "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "sp", "a10", "a11", "a12",
+            "a13", "a14", "a15", "e0", "d0", "d1", "e2", "d2", "d3", "e4", "d4", "d5", "e6", "d6",
+            "d7", "e8", "d8", "d9", "e10", "d10", "d11", "e12", "d12", "d13", "e14", "d14", "d15",
+            "PSW", "PCXI", "FCX", "LCX", "ISP", "ICR", "PIPN", "BIV", "BTV", "pc", "SYSCON",
+            "DCON2", "CSP", "MMUCON", "CPU_ID", "PSWEN", "CCUDR", "IECON", "TRAPV", "BBR", "DBGSR",
+            "PCON",
         ],
         // Java bytecode (libr/arch/p/java/plugin.c regs): pc, sp, bp,
         // r0 and the sixteen locals l0-l15.
@@ -690,7 +701,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Wasm => "pc",
         Arch::Avr => "pc",
         Arch::M6502 | Arch::M6502Cs => "pc",
-        Arch::M68000 => "pc",
+        Arch::M68000 | Arch::M68kGnu => "pc",
         Arch::Xtensa => "pc",
         Arch::Bpf => "pc",
         Arch::S390 | Arch::XCore | Arch::M680x | Arch::Tms320 | Arch::Evm => "pc",
@@ -700,6 +711,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::Sh
         | Arch::ShCs
         | Arch::TriCore
+        | Arch::TriCoreGnu
         | Arch::LoongArch
         | Arch::Sbpf
         | Arch::Cris
@@ -767,7 +779,7 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Wasm => "sp",
         Arch::Avr => "sp",
         Arch::M6502 | Arch::M6502Cs => "sp",
-        Arch::M68000 => "a7",
+        Arch::M68000 | Arch::M68kGnu => "a7",
         Arch::Xtensa => "a1",
         Arch::Bpf => "r10",
         Arch::S390 => "r15",
@@ -786,7 +798,7 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Nds32 => "sp",
         Arch::Kvx => "r12",
         Arch::Pyc => "sp",
-        Arch::TriCore => "a10",
+        Arch::TriCore | Arch::TriCoreGnu => "a10",
         Arch::Java
         | Arch::Null
         | Arch::Uxn
