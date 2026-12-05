@@ -606,6 +606,24 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "sb", "sl", "fp", "ip", "sp", "lr", "pc", "r0", "r1", "r2", "r3", "r4", "r5", "r6",
             "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
         ],
+        // alpha plugin regs: r0-r31, pc, lr0/lr1, fpcr.
+        Arch::Alpha => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "r26", "r27", "r28", "r29", "r30", "r31", "pc", "lr0", "lr1", "fpcr",
+        ],
+        // hppa plugin regs, aliases included as listed.
+        Arch::Hppa => &[
+            "r0", "r1", "r2", "sp", "r3", "gp", "r4", "r5", "tp", "r6", "r7", "r8", "r9", "r10",
+            "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22",
+            "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "ep", "r31", "lp", "pc", "psw",
+        ],
+        // ppc.nz has no regs callback; the ppc profile applies.
+        Arch::PpcNz => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "r26", "r27", "r28", "r29", "r30", "r31", "lr", "ctr", "pc", "cr",
+        ],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -669,7 +687,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Rsp => "pc",
         Arch::Dalvik | Arch::DalvikNs => "ip",
         Arch::Lanai => "r2",
-        Arch::Vax | Arch::S390Gnu => "pc",
+        Arch::Vax | Arch::S390Gnu | Arch::Alpha | Arch::Hppa | Arch::PpcNz => "pc",
         Arch::BpfMr => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
@@ -729,7 +747,8 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Rsp
         | Arch::Lh5801 => "sp",
         Arch::BpfMr => "gp",
-        Arch::Lanai | Arch::Vax | Arch::S390Gnu => "sp",
+        Arch::Lanai | Arch::Vax | Arch::S390Gnu | Arch::Alpha | Arch::Hppa => "sp",
+        Arch::PpcNz => "r1",
         Arch::H8300 => "r7",
         Arch::Pic => "stkptr",
         Arch::Amd29k => "gp1",

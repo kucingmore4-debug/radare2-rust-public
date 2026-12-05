@@ -78,6 +78,9 @@ pub enum Arch {
     Lanai,
     Vax,
     S390Gnu,
+    Alpha,
+    Hppa,
+    PpcNz,
 }
 
 impl Arch {
@@ -160,6 +163,9 @@ impl Arch {
             Arch::Lanai => "lanai",
             Arch::Vax => "vax",
             Arch::S390Gnu => "s390.gnu",
+            Arch::Alpha => "alpha",
+            Arch::Hppa => "hppa",
+            Arch::PpcNz => "ppc.nz",
         }
     }
 
@@ -247,6 +253,9 @@ impl Arch {
             "lanai" => Arch::Lanai,
             "vax" => Arch::Vax,
             "s390.gnu" | "s390_gnu" => Arch::S390Gnu,
+            "alpha" => Arch::Alpha,
+            "hppa" => Arch::Hppa,
+            "ppc.nz" | "ppc_nz" => Arch::PpcNz,
             _ => return None,
         })
     }
@@ -273,7 +282,8 @@ impl Arch {
             | Arch::Pdp11
             | Arch::Msp430
             | Arch::Avr
-            | Arch::Cr16 => 16,
+            | Arch::Cr16
+            | Arch::Hppa => 16,
             Arch::X86
             | Arch::Arm
             | Arch::ArmThumb
@@ -326,6 +336,8 @@ impl Arch {
             | Arch::S390
             | Arch::PowerPc64
             | Arch::S390Gnu
+            | Arch::Alpha
+            | Arch::PpcNz
             | Arch::Ptx => 64,
         }
     }
@@ -353,6 +365,7 @@ impl Arch {
             | Arch::H8300
             | Arch::Lanai
             | Arch::S390Gnu
+            | Arch::Hppa
             | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
@@ -421,6 +434,8 @@ impl Arch {
                 | Arch::Lanai
                 | Arch::Vax
                 | Arch::S390Gnu
+                | Arch::Alpha
+                | Arch::Hppa
         )
     }
 
@@ -482,6 +497,8 @@ impl Arch {
                 | Arch::Lanai
                 | Arch::Vax
                 | Arch::S390Gnu
+                | Arch::Alpha
+                | Arch::Hppa
         )
     }
 
@@ -560,6 +577,9 @@ impl Arch {
             Arch::Lanai,
             Arch::Vax,
             Arch::S390Gnu,
+            Arch::Alpha,
+            Arch::Hppa,
+            Arch::PpcNz,
         ]
     }
 }

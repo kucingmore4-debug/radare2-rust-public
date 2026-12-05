@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-295 / 558 done.
+298 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 70 / 90 done
+- Architectures: 73 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -76,7 +76,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] 6502
 - [x] 6502_cs
 - [x] 8051 (round 40; 8051_ops.h table decoder incl. addr11/bit/offset forms, truncated as one-byte invalid; diff_probe.py 98251/98251 with pic/rsp)
-- [ ] alpha
+- [x] alpha (round 44; alpha-opc table decoder, NOPAL isa mask so EV4/5/6 PALcode never matches, invalid/truncated one-byte advance; diff_probe.py 420234/420234 with hppa/ppc_nz)
 - [x] amd29k (round 38; 207-entry table, default cpu 29000, gr/lr regs; diff_probe.py 154492/154492 with ebc/cr16)
 - [ ] any_as
 - [ ] any_vasm
@@ -100,7 +100,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] fslsp
 - [x] gb
 - [x] h8300 (round 41; h8300_disas.c port incl. 4/9-bit forms, third-byte bit-op renames, sleep size 4, trailing-space operand-less forms; diff_probe.py 63466/63466)
-- [ ] hppa
+- [x] hppa (round 44; opcode/hppa.h table + args-string printer incl. pa20w forms and zero-padded short tails; diff_probe.py 420234/420234)
 - [x] i4004
 - [x] i8080
 - [x] java (round 25; Arch::Java, 32-bit, regs pc/sp/bp/r0 + l0-l15, fallback decoder over the 256-entry reference opcode table; rasm2 -a java -d battery + pd mnemonic/size exact vs reference, see docs/round25/parity.md)
@@ -129,7 +129,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] pickle (round 37; counted/line strings, long ints, 64-byte window truncation and i32 size wrap; diff_probe.py 22983/22983 with dis/cil)
 - [x] ppc
 - [x] ppc_cs
-- [ ] ppc_nz
+- [x] ppc_nz (round 44; nzasm.c 47-mnemonic assembler with bits/endian session config, decode via ppc capstone like the reference; diff_probe.py 420234/420234)
 - [x] propeller (round 31; propeller_disas.c port incl. clkset/(null)/subx bugs and con-0 nop; diff_probe.py 64/64)
 - [x] ptx (round 39; sass table, default cpu sm_86 so sm_90/sm_110 forms invalid, 16-byte size; diff_probe.py 26709/26709)
 - [ ] pyc

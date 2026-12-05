@@ -7,6 +7,8 @@ use crate::error::{Error, Result};
 
 pub struct Assembler {
     arch: Arch,
+    bits: u32,
+    endian: crate::Endian,
 }
 
 fn parse_num(text: &str) -> Result<i64> {
@@ -102,8 +104,14 @@ fn modrm_reg_rm(reg: usize, rm: usize) -> u8 {
 
 impl Assembler {
     pub fn new(arch: Arch) -> Result<Assembler> {
+        Self::with_bits_endian(arch, arch.bits() as u32, arch.endian())
+    }
+
+    pub fn with_bits_endian(arch: Arch, bits: u32, endian: crate::Endian) -> Result<Assembler> {
         match arch {
-            Arch::X86_64 | Arch::Aarch64 | Arch::Arm | Arch::Wasm => Ok(Assembler { arch }),
+            Arch::X86_64 | Arch::Aarch64 | Arch::Arm | Arch::Wasm | Arch::PpcNz => {
+                Ok(Assembler { arch, bits, endian })
+            }
             _ => Err(Error::UnsupportedArch(format!(
                 "no assembler for {}",
                 arch.name()
@@ -128,6 +136,7 @@ impl Assembler {
                 Arch::Aarch64 => self.assemble_aarch64(line, cur)?,
                 Arch::Arm => self.assemble_arm(line, cur)?,
                 Arch::Wasm => crate::wasm::assemble_wasm(line)?,
+                Arch::PpcNz => self.assemble_ppc_nz(line, cur)?,
                 _ => unreachable!(),
             };
             cur += bytes.len() as u64;
@@ -748,6 +757,406 @@ impl Assembler {
             ))),
         }
     }
+    /// ppc.nz handmade assembler (libr/arch/p/ppc_nz/nzasm.c):
+    /// 47 mnemonics, word emitted in the session endianness.
+    /// Trailing junk after the last operand is ignored, like the
+    /// reference handlers (they never check for end of string).
+    fn assemble_ppc_nz(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
+        fn err(line: &str) -> Error {
+            Error::Assemble(format!("cannot assemble `{line}`"))
+        }
+        struct P<'a> {
+            s: &'a [u8],
+            i: usize,
+        }
+        impl P<'_> {
+            fn skip_ws(&mut self) {
+                while self.i < self.s.len() && (self.s[self.i] == b' ' || self.s[self.i] == b'\t') {
+                    self.i += 1;
+                }
+            }
+            fn eat(&mut self, c: u8) -> bool {
+                self.skip_ws();
+                if self.i < self.s.len() && self.s[self.i] == c {
+                    self.i += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn reg(&mut self) -> Option<i32> {
+                self.skip_ws();
+                let mut j = self.i;
+                if j < self.s.len() && (self.s[j] == b'r' || self.s[j] == b'R') {
+                    j += 1;
+                }
+                if j >= self.s.len() || !self.s[j].is_ascii_digit() {
+                    return None;
+                }
+                let mut n: i32 = 0;
+                while j < self.s.len() && self.s[j].is_ascii_digit() {
+                    n = n * 10 + (self.s[j] - b'0') as i32;
+                    if n > 31 {
+                        return None;
+                    }
+                    j += 1;
+                }
+                self.i = j;
+                Some(n)
+            }
+            fn imm(&mut self) -> Option<i64> {
+                // strtoll with base 0.
+                self.skip_ws();
+                let start = self.i;
+                let mut j = self.i;
+                let mut neg = false;
+                if j < self.s.len() && (self.s[j] == b'-' || self.s[j] == b'+') {
+                    neg = self.s[j] == b'-';
+                    j += 1;
+                }
+                let (radix, digits_start) = if j + 1 < self.s.len()
+                    && self.s[j] == b'0'
+                    && (self.s[j + 1] == b'x' || self.s[j + 1] == b'X')
+                {
+                    (16, j + 2)
+                } else if j < self.s.len() && self.s[j] == b'0' {
+                    (8, j)
+                } else {
+                    (10, j)
+                };
+                let mut k = digits_start;
+                let mut v: i64 = 0;
+                let mut any = false;
+                while k < self.s.len() {
+                    match (self.s[k] as char).to_digit(radix) {
+                        Some(d) => {
+                            v = v.saturating_mul(radix as i64).saturating_add(d as i64);
+                            any = true;
+                            k += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if !any {
+                    self.i = start;
+                    return None;
+                }
+                self.i = k;
+                Some(if neg { -v } else { v })
+            }
+            fn disp(&mut self) -> Option<(i64, i32)> {
+                let d = self.imm()?;
+                if !self.eat(b'(') {
+                    return None;
+                }
+                let ra = self.reg()?;
+                if !self.eat(b')') {
+                    return None;
+                }
+                Some((d, ra))
+            }
+        }
+        fn enc_d(op: u32, rt: i32, ra: i32, simm: i64) -> u32 {
+            ((op & 0x3f) << 26)
+                | (((rt & 0x1f) as u32) << 21)
+                | (((ra & 0x1f) as u32) << 16)
+                | (simm as u32 & 0xffff)
+        }
+        fn enc_ds(op: u32, rt: i32, ra: i32, ds: i64, xo: u32) -> u32 {
+            ((op & 0x3f) << 26)
+                | (((rt & 0x1f) as u32) << 21)
+                | (((ra & 0x1f) as u32) << 16)
+                | (ds as u32 & 0xfffc)
+                | (xo & 3)
+        }
+        fn enc_x(op: u32, rt: i32, ra: i32, rb: i32, xo: u32, rc: u32) -> u32 {
+            ((op & 0x3f) << 26)
+                | (((rt & 0x1f) as u32) << 21)
+                | (((ra & 0x1f) as u32) << 16)
+                | (((rb & 0x1f) as u32) << 11)
+                | ((xo & 0x3ff) << 1)
+                | (rc & 1)
+        }
+        fn enc_xo(op: u32, rt: i32, ra: i32, rb: i32, oe: u32, xo: u32, rc: u32) -> u32 {
+            ((op & 0x3f) << 26)
+                | (((rt & 0x1f) as u32) << 21)
+                | (((ra & 0x1f) as u32) << 16)
+                | (((rb & 0x1f) as u32) << 11)
+                | ((oe & 1) << 10)
+                | ((xo & 0x1ff) << 1)
+                | (rc & 1)
+        }
+        fn enc_b(op: u32, bo: u32, bi: u32, bd: i64, aa: u32, lk: u32) -> u32 {
+            ((op & 0x3f) << 26)
+                | ((bo & 0x1f) << 21)
+                | ((bi & 0x1f) << 16)
+                | (bd as u32 & 0xfffc)
+                | ((aa & 1) << 1)
+                | (lk & 1)
+        }
+        fn enc_i(op: u32, li: i64, aa: u32, lk: u32) -> u32 {
+            ((op & 0x3f) << 26) | (li as u32 & 0x3ff_fffc) | ((aa & 1) << 1) | (lk & 1)
+        }
+        fn enc_xl(op: u32, bo: u32, bi: u32, xo: u32, lk: u32) -> u32 {
+            ((op & 0x3f) << 26)
+                | ((bo & 0x1f) << 21)
+                | ((bi & 0x1f) << 16)
+                | ((xo & 0x3ff) << 1)
+                | (lk & 1)
+        }
+        fn enc_xfx(op: u32, rt: i32, spr: i32, xo: u32) -> u32 {
+            let spr_field = ((spr & 0x1f) << 5) | ((spr >> 5) & 0x1f);
+            ((op & 0x3f) << 26)
+                | (((rt & 0x1f) as u32) << 21)
+                | (((spr_field & 0x3ff) as u32) << 11)
+                | ((xo & 0x3ff) << 1)
+        }
+
+        let bytes = line.as_bytes();
+        let mut p = P { s: bytes, i: 0 };
+        p.skip_ws();
+        let m_start = p.i;
+        while p.i < bytes.len() && !bytes[p.i].is_ascii_whitespace() {
+            p.i += 1;
+        }
+        let mnem = line[m_start..p.i].to_ascii_lowercase();
+        if mnem.is_empty() || mnem.len() > 15 {
+            return Err(err(line));
+        }
+        let args = &line[p.i..];
+        let mut q = P {
+            s: args.as_bytes(),
+            i: 0,
+        };
+        let simm16 = |v: i64| (-0x8000..=0x7fff).contains(&v);
+        let word: Option<u32> = (|| {
+            let reg = |q: &mut P| q.reg();
+            match mnem.as_str() {
+                "nop" => Some(0x6000_0000),
+                "sc" => Some(0x4400_0002),
+                "trap" => Some(0x7fe0_0008),
+                "blr" => Some(enc_xl(19, 20, 0, 16, 0)),
+                "bctr" => Some(enc_xl(19, 20, 0, 528, 0)),
+                "bctrl" => Some(enc_xl(19, 20, 0, 528, 1)),
+                "li" => {
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let v = q.imm()?;
+                    simm16(v).then(|| enc_d(14, rt, 0, v))
+                }
+                "lis" => {
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let v = q.imm()?;
+                    (-0x8000..=0xffff).contains(&v).then(|| enc_d(15, rt, 0, v))
+                }
+                "addi" | "addis" => {
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let ra = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let v = q.imm()?;
+                    if mnem == "addi" {
+                        simm16(v).then(|| enc_d(14, rt, ra, v))
+                    } else {
+                        (-0x8000..=0xffff)
+                            .contains(&v)
+                            .then(|| enc_d(15, rt, ra, v))
+                    }
+                }
+                "ori" => {
+                    let ra = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let rs = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let v = q.imm()?;
+                    (0..=0xffff).contains(&v).then(|| enc_d(24, rs, ra, v))
+                }
+                "lwz" | "stw" | "stwu" | "lbz" | "stb" => {
+                    let op = match mnem.as_str() {
+                        "lwz" => 32,
+                        "stw" => 36,
+                        "stwu" => 37,
+                        "lbz" => 34,
+                        _ => 38,
+                    };
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let (d, ra) = q.disp()?;
+                    simm16(d).then(|| enc_d(op, rt, ra, d))
+                }
+                "ld" | "std" | "stdu" | "ldu" => {
+                    if self.bits != 64 {
+                        return None;
+                    }
+                    let (op, xo) = match mnem.as_str() {
+                        "ld" => (58, 0),
+                        "std" => (62, 0),
+                        "stdu" => (62, 1),
+                        _ => (58, 1),
+                    };
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let (d, ra) = q.disp()?;
+                    (d & 3 == 0 && simm16(d)).then(|| enc_ds(op, rt, ra, d, xo))
+                }
+                "cmpw" | "cmpd" => {
+                    let l = i32::from(mnem == "cmpd");
+                    let first = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let second = reg(&mut q)?;
+                    let save = q.i;
+                    if q.eat(b',') {
+                        let third = reg(&mut q)?;
+                        if first > 7 {
+                            return None;
+                        }
+                        Some(enc_x(31, first * 4 + l, second, third, 0, 0))
+                    } else {
+                        q.i = save;
+                        Some(enc_x(31, l, first, second, 0, 0))
+                    }
+                }
+                "cmpwi" | "cmpdi" => {
+                    let l = i32::from(mnem == "cmpdi");
+                    let first = reg(&mut q)?;
+                    let save = q.i;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    if let Some(maybe_ra) = reg(&mut q) {
+                        let probe = q.i;
+                        if q.eat(b',') {
+                            if first > 7 {
+                                return None;
+                            }
+                            let v = q.imm()?;
+                            return simm16(v).then(|| enc_d(11, first * 4 + l, maybe_ra, v));
+                        }
+                        q.i = probe;
+                    }
+                    q.i = save;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let v = q.imm()?;
+                    simm16(v).then(|| enc_d(11, l, first, v))
+                }
+                "and" | "or" | "xor" => {
+                    let xo = match mnem.as_str() {
+                        "and" => 28,
+                        "or" => 444,
+                        _ => 316,
+                    };
+                    let ra = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let rs = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let rb = reg(&mut q)?;
+                    Some(enc_x(31, rs, ra, rb, xo, 0))
+                }
+                "mr" => {
+                    let ra = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let rs = reg(&mut q)?;
+                    Some(enc_x(31, rs, ra, rs, 444, 0))
+                }
+                "add" | "subf" | "mullw" | "divw" | "mulld" | "divd" | "sub" => {
+                    let xo = match mnem.as_str() {
+                        "add" => 266,
+                        "subf" | "sub" => 40,
+                        "mullw" => 235,
+                        "divw" => 491,
+                        "mulld" => 233,
+                        _ => 489,
+                    };
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let ra = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let rb = reg(&mut q)?;
+                    if mnem == "sub" {
+                        Some(enc_xo(31, rt, rb, ra, 0, xo, 0))
+                    } else {
+                        Some(enc_xo(31, rt, ra, rb, 0, xo, 0))
+                    }
+                }
+                "neg" => {
+                    let rt = reg(&mut q)?;
+                    if !q.eat(b',') {
+                        return None;
+                    }
+                    let ra = reg(&mut q)?;
+                    Some(enc_xo(31, rt, ra, 0, 0, 104, 0))
+                }
+                "beq" | "bne" | "bgt" | "blt" | "bge" | "ble" => {
+                    let (bo, bi) = match mnem.as_str() {
+                        "beq" => (12, 2),
+                        "bne" => (4, 2),
+                        "bgt" => (12, 1),
+                        "blt" => (12, 0),
+                        "bge" => (4, 0),
+                        _ => (4, 1),
+                    };
+                    let tgt = q.imm()?;
+                    let disp = tgt - addr as i64;
+                    (disp & 3 == 0 && (-0x8000..0x8000).contains(&disp))
+                        .then(|| enc_b(16, bo, bi, disp, 0, 0))
+                }
+                "b" | "bl" => {
+                    let tgt = q.imm()?;
+                    let disp = tgt - addr as i64;
+                    let lim = 1i64 << 25;
+                    (disp & 3 == 0 && disp >= -lim && disp < lim)
+                        .then(|| enc_i(18, disp, 0, u32::from(mnem == "bl")))
+                }
+                "mtctr" | "mtlr" | "mfctr" | "mflr" => {
+                    let (spr, xo) = match mnem.as_str() {
+                        "mtctr" => (9, 467),
+                        "mtlr" => (8, 467),
+                        "mfctr" => (9, 339),
+                        _ => (8, 339),
+                    };
+                    let r = reg(&mut q)?;
+                    Some(enc_xfx(31, r, spr, xo))
+                }
+                _ => None,
+            }
+        })();
+        let word = word.ok_or_else(|| err(line))?;
+        Ok(match self.endian {
+            crate::Endian::Big => word.to_be_bytes().to_vec(),
+            crate::Endian::Little => word.to_le_bytes().to_vec(),
+        })
+    }
 }
 
 fn split_mnemonic(line: &str) -> (String, &str) {
@@ -776,6 +1185,13 @@ pub fn supported_mnemonics(arch: Arch) -> &'static [&'static str] {
             "movk", "movn", "add", "sub", "ldr", "str",
         ],
         Arch::Arm => &["nop", "mov", "add", "sub", "bx", "b", "bl"],
+        Arch::PpcNz => &[
+            "nop", "sc", "trap", "li", "lis", "addi", "addis", "ori", "lwz", "stw", "stwu", "lbz",
+            "stb", "ld", "std", "stdu", "ldu", "cmpwi", "cmpw", "cmpdi", "cmpd", "and", "or",
+            "xor", "mr", "add", "subf", "sub", "mullw", "divw", "mulld", "divd", "neg", "beq",
+            "bne", "bgt", "blt", "bge", "ble", "b", "bl", "blr", "bctr", "bctrl", "mtctr", "mtlr",
+            "mfctr", "mflr",
+        ],
         _ => &[],
     }
 }

@@ -1308,3 +1308,17 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   s390.gnu best-match scan from the first major-opcode entry,
   zarch filtering, under-6-byte one-byte invalid, unknown
   two-byte invalid) rather than "fixing" them.
+
+## Round 44 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 43, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- alpha/hppa/ppc_nz arch ports preserve reference behavior
+  (alpha NOPAL isa mask so EV4/5/6 PALcode never matches,
+  invalid/truncated one-byte advance; hppa pa20w forms included
+  since BFD64 is defined, `(null)` completer names, zero-padded
+  short tails; ppc.nz encode-only with decode via ppc capstone,
+  DS-form 64-bit gating, trailing-junk tolerance). Shared ppc
+  capstone text now prints generic `bc` for BO 20-23/28-31 like
+  the reference, and truncated capstone tails advance one byte.

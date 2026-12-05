@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use r2arch::{Arch, Assembler};
+use r2arch::{Arch, Assembler, Endian};
 
 use crate::error::{Error, Result};
 
@@ -12,6 +12,7 @@ fn target_arch(arch: &str, bits: u32) -> Result<Arch> {
         // The null asm plugin has no assemble callback either:
         // the reference falls back to x86 (rasm2 -a null nop = 90).
         ("null", 64) => Ok(Arch::X86_64),
+        ("ppc.nz" | "ppc_nz", _) => Ok(Arch::PpcNz),
         _ => Err(Error::Unsupported(format!(
             "assembler only supports x86/64, aarch64 and wasm, got {arch}/{bits}"
         ))),
@@ -220,8 +221,12 @@ fn db_size(ops: &[DbOperand]) -> usize {
 /// Assemble text into bytes. Labels and `db` are handled here; every
 /// instruction is encoded by the arch crate's assembler.
 pub fn assemble(arch: &str, bits: u32, text: &str) -> Result<Vec<u8>> {
+    assemble_endian(arch, bits, text, Endian::Little)
+}
+
+pub fn assemble_endian(arch: &str, bits: u32, text: &str, endian: Endian) -> Result<Vec<u8>> {
     let arch = target_arch(arch, bits)?;
-    let asm = Assembler::new(arch).map_err(arch_error)?;
+    let asm = Assembler::with_bits_endian(arch, bits, endian).map_err(arch_error)?;
     let items = parse_items(text)?;
     // First size estimate: branches at their long form, other
     // instructions assembled once with label operands set to zero.

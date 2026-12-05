@@ -98,6 +98,9 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("lanai", _) => Arch::Lanai,
         ("vax", _) => Arch::Vax,
         ("s390.gnu" | "s390_gnu", _) => Arch::S390Gnu,
+        ("alpha", _) => Arch::Alpha,
+        ("hppa", _) => Arch::Hppa,
+        ("ppc.nz" | "ppc_nz", _) => Arch::PpcNz,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

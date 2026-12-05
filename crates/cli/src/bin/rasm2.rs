@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use r2cli::read_input;
-use r2core::{Disassembler, assemble};
+use r2core::{Disassembler, assemble_endian};
 use r2util::Endian;
 
 /// rasm2: assemble and disassemble.
@@ -107,7 +107,12 @@ fn main() -> Result<()> {
         (None, Some(i)) => r2cli::split_asm_arg(i),
         (None, None) => String::from_utf8(read_input(None)?)?,
     };
-    let bytes = assemble(&args.arch, args.bits, &text)?;
+    let endian = if args.endian_big {
+        Endian::Big
+    } else {
+        Endian::Little
+    };
+    let bytes = assemble_endian(&args.arch, args.bits, &text, endian)?;
     println!("{}", r2util::hex::encode(&bytes));
     Ok(())
 }

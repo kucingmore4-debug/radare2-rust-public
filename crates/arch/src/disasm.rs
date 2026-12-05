@@ -394,7 +394,9 @@ fn build_capstone(arch: Arch, endian: Endian) -> Option<Capstone> {
         Arch::Sparc64 => {
             Capstone::new_raw(CsArch::SPARC, CsMode::V9, NO_EXTRA_MODE, Some(cs_endian))
         }
-        Arch::PowerPc => builder
+        // ppc.nz is encode-only; decoding falls back to the ppc
+        // capstone plugin, like the reference.
+        Arch::PowerPc | Arch::PpcNz => builder
             .ppc()
             .mode(ppc::ArchMode::Mode32)
             .endian(cs_endian)
@@ -574,7 +576,7 @@ impl Disassembler {
                         if self.arch == Arch::M680x && m680x_rejects(&bytes[covered..]) {
                             break;
                         }
-                        out.push(self.unswap(from_capstone(self.arch, insn)));
+                        out.push(self.unswap(from_capstone(self.arch, self.endian, insn)));
                         covered += size;
                     }
                     if covered == bytes.len() {
@@ -619,7 +621,7 @@ impl Disassembler {
                 return Ok(insns
                     .iter()
                     .filter(|i| i.mnemonic().unwrap_or("") != ".byte")
-                    .map(|i| self.unswap(from_capstone(self.arch, i)))
+                    .map(|i| self.unswap(from_capstone(self.arch, self.endian, i)))
                     .collect());
             }
         }
@@ -658,7 +660,7 @@ impl Disassembler {
             Arch::Tms320 => 2,
             Arch::Bpf => 8,
             Arch::Sh | Arch::TriCore => 2,
-            Arch::Sparc | Arch::Sparc64 | Arch::PowerPc | Arch::PowerPc64 => 4,
+            Arch::Sparc | Arch::Sparc64 | Arch::PowerPc | Arch::PowerPc64 | Arch::PpcNz => 4,
             _ => 1,
         }
     }
@@ -716,7 +718,7 @@ impl Disassembler {
                                 break;
                             }
                             expected += size as u64;
-                            out.push(self.unswap(from_capstone(self.arch, insn)));
+                            out.push(self.unswap(from_capstone(self.arch, self.endian, insn)));
                         }
                         if out.len() >= count {
                             return Ok(out);
@@ -789,7 +791,15 @@ impl Disassembler {
                     out.push(insn);
                 }
                 _ => {
-                    let step = self.invalid_step().min(bytes.len() - offset);
+                    // A truncated tail shorter than the fixed
+                    // invalid step advances one byte at a time
+                    // (the reference decode fails per byte).
+                    let remaining = bytes.len() - offset;
+                    let step = if remaining < self.invalid_step() {
+                        1
+                    } else {
+                        self.invalid_step()
+                    };
                     out.push(Instruction::new(
                         base + offset as u64,
                         bytes[offset..offset + step].to_vec(),
@@ -883,7 +893,11 @@ impl Disassembler {
             && let Ok(mut iter) = cs.disasm_iter(&self.capstone_view(bytes), base)
             && let Some(insn) = iter.next()
         {
-            return Ok(Some(self.unswap(from_capstone(self.arch, &insn))));
+            return Ok(Some(self.unswap(from_capstone(
+                self.arch,
+                self.endian,
+                &insn,
+            ))));
         }
         if self.arch.fallback_supported() {
             return Ok(Some(fallback::decode_one(self.arch, bytes, base)?));
@@ -1019,7 +1033,7 @@ fn split_mnemonic(line: &str) -> (String, String) {
     }
 }
 
-fn from_capstone(arch: Arch, insn: &capstone::Insn) -> Instruction {
+fn from_capstone(arch: Arch, endian: Endian, insn: &capstone::Insn) -> Instruction {
     let mut mnemonic = insn.mnemonic().unwrap_or("invalid").to_string();
     let mut operands = normalize_operands(arch, insn.op_str().unwrap_or(""));
     match arch {
@@ -1106,6 +1120,30 @@ fn from_capstone(arch: Arch, insn: &capstone::Insn) -> Instruction {
         Arch::TriCore => {
             let line = join_mnemonic(&mnemonic, &operands).replace('#', "");
             (mnemonic, operands) = split_mnemonic(&line);
+        }
+        // Bundled capstone aliases bc with BO 20-23/28-31 to
+        // bdnz/bdz; the reference's capstone prints the generic
+        // bc form for those (canonical bdnz/bdz BO is 16-19).
+        Arch::PowerPc | Arch::PowerPc64 | Arch::PpcNz
+            if mnemonic.starts_with("bdnz") || mnemonic.starts_with("bdz") =>
+        {
+            let b = insn.bytes();
+            if b.len() == 4 {
+                let word = match endian {
+                    Endian::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                    Endian::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                };
+                let bo = (word >> 21) & 0x1f;
+                if matches!(bo, 20..=23 | 28..=31) {
+                    let bi = (word >> 16) & 0x1f;
+                    let suffix = mnemonic
+                        .strip_prefix("bdnz")
+                        .or_else(|| mnemonic.strip_prefix("bdz"))
+                        .unwrap_or("");
+                    mnemonic = format!("bc{suffix}");
+                    operands = format!("{bo}, {bi}, {operands}");
+                }
+            }
         }
         _ => {}
     }
