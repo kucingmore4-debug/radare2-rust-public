@@ -4,11 +4,11 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-274 / 558 done.
+277 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 49 / 90 done
+- Architectures: 52 / 90 done
 - Binary formats: 67 / 95 done (includes 9 demanglers and 8 writers/extractors)
 - IO backends: 13 / 53 done
 - Assembler plugins: 5 / 42 done
@@ -87,13 +87,13 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [ ] bpf
 - [x] bpf_cs
 - [x] chip8
-- [ ] cil
+- [x] cil (round 37; table decoder incl. 0xfe extended ops, switch, ill/truncated forms; diff_probe.py 22983/22983 with dis/pickle)
 - [x] cosmac
 - [ ] cr16
 - [ ] cris
 - [ ] dalvik
 - [ ] dalvik_ns
-- [ ] dis
+- [x] dis (round 37; Inferno Dis VM operand encoding incl. ut8 truncation quirks; diff_probe.py 22983/22983 with cil/pickle)
 - [x] e0c62
 - [ ] ebc
 - [x] evm
@@ -126,7 +126,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] or1k
 - [x] pdp11
 - [ ] pic
-- [ ] pickle
+- [x] pickle (round 37; counted/line strings, long ints, 64-byte window truncation and i32 size wrap; diff_probe.py 22983/22983 with dis/cil)
 - [x] ppc
 - [x] ppc_cs
 - [ ] ppc_nz

@@ -58,6 +58,9 @@ pub enum Arch {
     V810,
     Nios2,
     Lh5801,
+    Dis,
+    Cil,
+    Pickle,
 }
 
 impl Arch {
@@ -120,6 +123,9 @@ impl Arch {
             Arch::V810 => "v810",
             Arch::Nios2 => "nios2",
             Arch::Lh5801 => "lh5801",
+            Arch::Dis => "dis",
+            Arch::Cil => "cil",
+            Arch::Pickle => "pickle",
         }
     }
 
@@ -187,6 +193,9 @@ impl Arch {
             "v810" => Arch::V810,
             "nios2" => Arch::Nios2,
             "lh5801" => Arch::Lh5801,
+            "dis" => Arch::Dis,
+            "cil" => Arch::Cil,
+            "pickle" => Arch::Pickle,
             _ => return None,
         })
     }
@@ -194,7 +203,7 @@ impl Arch {
     pub fn bits(self) -> u8 {
         match self {
             Arch::Sm5xx | Arch::I4004 => 4,
-            Arch::Cosmac | Arch::Snes | Arch::Lh5801 => 8,
+            Arch::Cosmac | Arch::Snes | Arch::Lh5801 | Arch::Pickle => 8,
             Arch::I8080
             | Arch::Gb
             | Arch::Z80
@@ -236,7 +245,9 @@ impl Arch {
             | Arch::Lm32
             | Arch::Or1k
             | Arch::V810
-            | Arch::Nios2 => 32,
+            | Arch::Nios2
+            | Arch::Dis
+            | Arch::Cil => 32,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -267,6 +278,7 @@ impl Arch {
             | Arch::M68000
             | Arch::Mcore
             | Arch::Lm32
+            | Arch::Dis
             | Arch::I4004 => Endian::Big,
             _ => Endian::Little,
         }
@@ -315,6 +327,9 @@ impl Arch {
                 | Arch::V810
                 | Arch::Nios2
                 | Arch::Lh5801
+                | Arch::Dis
+                | Arch::Cil
+                | Arch::Pickle
         )
     }
 
@@ -355,6 +370,9 @@ impl Arch {
                 | Arch::V810
                 | Arch::Nios2
                 | Arch::Lh5801
+                | Arch::Dis
+                | Arch::Cil
+                | Arch::Pickle
         )
     }
 
@@ -413,6 +431,9 @@ impl Arch {
             Arch::V810,
             Arch::Nios2,
             Arch::Lh5801,
+            Arch::Dis,
+            Arch::Cil,
+            Arch::Pickle,
         ]
     }
 }

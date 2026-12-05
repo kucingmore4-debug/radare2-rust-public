@@ -1212,3 +1212,16 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   table in order with `0xfd` prefix, zero-filled truncated
   immediates, `BUG: unknown format` print for `ldi s, imm16`)
   rather than "fixing" them.
+
+## Round 37 differential decisions (2026-12-05)
+- No `aaa` code landed; fresh local `aaa; afl` on the four
+  libgame/libcocos fixtures is byte-identical to round 36, so
+  symdiff stays 3,397. Block-splitting claiming + AArch64 ICOD
+  follow remain the walk-pipeline prerequisites.
+- dis/cil/pickle arch ports preserve reference behavior (dis
+  ut8 truncation in 2/4-byte operands; cil `ill 0x..` unknown
+  opcodes, window-bounded `switch`, operand-less
+  `leave`/`leave.s`; pickle 64-byte window truncation with
+  `truncated` suffix, i32 size wrap for huge counts, and
+  window-wide `invalid` from the -1-returning string/long/
+  float handlers) rather than "fixing" them.

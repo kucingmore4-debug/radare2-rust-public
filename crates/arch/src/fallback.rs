@@ -38,6 +38,9 @@ pub fn decode_one(arch: Arch, bytes: &[u8], base: u64) -> Result<Instruction> {
         Arch::V810 => decode_v810(bytes, base),
         Arch::Nios2 => decode_nios2(bytes, base),
         Arch::Lh5801 => decode_lh5801(bytes, base),
+        Arch::Dis => decode_dis(bytes, base),
+        Arch::Cil => decode_cil(bytes, base),
+        Arch::Pickle => decode_pickle(bytes, base),
         Arch::Wasm => crate::wasm::decode_wasm(bytes, base),
         // The null arch has no decode callback: every byte is a
         // one-byte invalid instruction, as in the reference.
@@ -8868,6 +8871,1010 @@ const LH5801_DESCS: &[(&str, u8, u16)] = &[
     ("rti", 0x8a, 0x0000),
 ];
 
+// Inferno Dis VM (libr/arch/p/dis/{plugin.c,dis.c}): opcode byte,
+// address-mode byte (mmode/smode/dmode), then middle, source and
+// destination operands in that read order, printed source, middle,
+// destination. Operand integers use the reference's variable-length
+// signed encoding, including its ut8 truncation in the 2/4-byte
+// forms. Invalid or truncated forms are one-byte `invalid`.
+fn decode_dis(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let invalid = || Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    let opcode = get(bytes, 0)? as usize;
+    if opcode >= DIS_OPS.len() || bytes.len() < 2 {
+        return invalid();
+    }
+    let mode = bytes[1];
+    // (kind, imm1, imm2): kind 0 none, 1 imm, 2 ind fp, 3 ind mp,
+    // 4 dind fp, 5 dind mp, as in enum dis_operand.
+    let mut pos = 2usize;
+    let read_operand = |pos: &mut usize| -> Option<i32> {
+        let c = *bytes.get(*pos)?;
+        *pos += 1;
+        match c & 0xc0 {
+            0x00 => Some(c as i32),
+            0x40 => Some(c as i32 | !0x7f),
+            0x80 => {
+                let b = *bytes.get(*pos)?;
+                *pos += 1;
+                let hi = if c & 0x20 != 0 { c | 0xc0 } else { c & 0x3f };
+                Some(((hi as i32) << 8) | b as i32)
+            }
+            _ => {
+                let k = bytes.get(*pos..*pos + 3)?;
+                *pos += 3;
+                let hi = if c & 0x20 != 0 { c | 0xc0 } else { c & 0x3f };
+                Some(
+                    (((hi as u32) << 24)
+                        | ((k[0] as u32) << 16)
+                        | ((k[1] as u32) << 8)
+                        | k[2] as u32) as i32,
+                )
+            }
+        }
+    };
+    let operand = |kind: u8, pos: &mut usize| -> Option<(u8, i32, i32)> {
+        if kind == 0 {
+            return Some((0, 0, 0));
+        }
+        let imm1 = read_operand(pos)?;
+        let imm2 = if kind >= 4 { read_operand(pos)? } else { 0 };
+        Some((kind, imm1, imm2))
+    };
+    let mmode = (mode >> 6) & 3;
+    let smode = (mode >> 3) & 7;
+    let dmode = mode & 7;
+    let mkind = [0, 1, 2, 3][mmode as usize];
+    let skind = match smode {
+        0 => 3,
+        1 => 2,
+        2 => 1,
+        4 => 5,
+        5 => 4,
+        _ => 0,
+    };
+    let dkind = match dmode {
+        0 => 3,
+        1 => 2,
+        2 => 1,
+        4 => 5,
+        5 => 4,
+        _ => 0,
+    };
+    let Some(mop) = operand(mkind, &mut pos) else {
+        return invalid();
+    };
+    let Some(sop) = operand(skind, &mut pos) else {
+        return invalid();
+    };
+    let Some(dop) = operand(dkind, &mut pos) else {
+        return invalid();
+    };
+    let fmt_op = |(kind, imm1, imm2): (u8, i32, i32)| match kind {
+        1 => format!("$0x{:x}", imm1 as u32),
+        2 => format!("{imm1}(fp)"),
+        3 => format!("{imm1}(mp)"),
+        4 => format!("{imm2}({imm1}(fp))"),
+        _ => format!("{imm2}({imm1}(mp))"),
+    };
+    let mut text = DIS_OPS[opcode].to_string();
+    if sop.0 != 0 {
+        text.push_str(&format!(" {}", fmt_op(sop)));
+        if mop.0 != 0 || dop.0 != 0 {
+            text.push(',');
+        }
+    }
+    if mop.0 != 0 {
+        text.push_str(&format!(" {}", fmt_op(mop)));
+        if dop.0 != 0 {
+            text.push(',');
+        }
+    }
+    if dop.0 != 0 {
+        text.push_str(&format!(" {}", fmt_op(dop)));
+    }
+    Ok(split_text(base, bytes, pos, text))
+}
+
+// CIL (libr/arch/p/cil/{plugin.c,cil.inc.c}): one-byte opcodes plus
+// the 0xfe extended table; operand kinds are the CilOperandType
+// values in the tables below. Unknown opcodes print `ill 0x..`;
+// truncated forms (including an over-long switch for the 64-byte
+// decode window) are one-byte `invalid`, as rasm2 shows them.
+fn fmt_c_float(v: f64) -> String {
+    if v.is_nan() {
+        "nan".to_string()
+    } else if v.is_infinite() {
+        if v < 0.0 { "-inf" } else { "inf" }.to_string()
+    } else {
+        format!("{v:.6}")
+    }
+}
+
+fn decode_cil(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let invalid = || Ok(split_text(base, bytes, 1, "invalid".to_string()));
+    let opcode = get(bytes, 0)?;
+    let len = bytes.len().min(64);
+    let extended = opcode == 0xfe;
+    let (mnem, size, operand) = if extended {
+        if len < 2 {
+            return invalid();
+        }
+        match CIL_FE_OPS[bytes[1] as usize] {
+            Some(e) => e,
+            None => {
+                return Ok(split_text(
+                    base,
+                    bytes,
+                    2,
+                    format!("ill 0xfe{:02x}", bytes[1]),
+                ));
+            }
+        }
+    } else {
+        match CIL_OPS[opcode as usize] {
+            Some(e) => e,
+            None => {
+                return Ok(split_text(base, bytes, 1, format!("ill 0x{opcode:02x}")));
+            }
+        }
+    };
+    let mut size = size as usize;
+    if opcode == 0x45 {
+        // switch: variable size, count then that many i32 offsets.
+        if len < 5 {
+            return invalid();
+        }
+        let count = get_u32(bytes, 1)? as usize;
+        if count > (len - 5) / 4 {
+            return invalid();
+        }
+        size = 5 + 4 * count;
+        let mut text = mnem.to_string();
+        for i in 0..count {
+            let offset = get_u32(bytes, 5 + i * 4)? as i32 as i64;
+            let target = base.wrapping_add(size as u64).wrapping_add(offset as u64);
+            text.push_str(&format!(
+                "{}0x{target:08x}",
+                if i == 0 { " " } else { ", " }
+            ));
+        }
+        return Ok(split_text(base, bytes, size, text));
+    }
+    if len < size {
+        return invalid();
+    }
+    let text = match operand {
+        1 => format!("{mnem} {}", bytes[size - 1] as i8),
+        2 => format!("{mnem} 0x{:08x}", get_u32(bytes, 1)?),
+        3 => format!("{mnem} 0x{:016x}", get_u64(bytes, 1)?),
+        4 => format!(
+            "{mnem} {}",
+            fmt_c_float(f32::from_bits(get_u32(bytes, 1)?) as f64)
+        ),
+        5 => format!("{mnem} {}", fmt_c_float(f64::from_bits(get_u64(bytes, 1)?))),
+        6 => {
+            let target = base
+                .wrapping_add(size as u64)
+                .wrapping_add(bytes[size - 1] as i8 as i64 as u64);
+            format!("{mnem} 0x{target:08x}")
+        }
+        7 => {
+            let target = base
+                .wrapping_add(size as u64)
+                .wrapping_add(get_u32(bytes, 1)? as i32 as i64 as u64);
+            format!("{mnem} 0x{target:08x}")
+        }
+        8 => format!(
+            "{mnem} 0x{:08x}",
+            get_u32(bytes, if extended { 2 } else { 1 })?
+        ),
+        9 => format!("{mnem} {}", bytes[size - 1]),
+        10 => format!("{mnem} {}", get_u16(bytes, 2)?),
+        _ => mnem.to_string(),
+    };
+    Ok(split_text(base, bytes, size, text))
+}
+
+// Python pickle (libr/arch/p/pickle/{plugin.c,dis_helper.inc}).
+// The reference decodes from a 64-byte window: counted strings are
+// truncated to what fits (with a `truncated` suffix), sizes wrap
+// through a 32-bit int, and the string/long/float handlers that
+// return -1 report `invalid` over the whole window. Other failures
+// are one-byte `invalid`.
+fn pickle_escape(buf: &[u8]) -> String {
+    let mut out = String::new();
+    for &c in buf {
+        match c {
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            0x0b => out.push_str("\\v"),
+            0x0c => out.push_str("\\f"),
+            b'\r' => out.push_str("\\r"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(c as char),
+            _ => out.push_str(&format!("\\x{c:02x}")),
+        }
+    }
+    out
+}
+
+fn decode_pickle(bytes: &[u8], base: u64) -> Result<Instruction> {
+    let op = get(bytes, 0)?;
+    let win = &bytes[..bytes.len().min(64)];
+    let invalid = |size: usize| Ok(split_text(base, bytes, size, "invalid".to_string()));
+    let num = |buf: &[u8]| -> u64 {
+        buf.iter()
+            .enumerate()
+            .fold(0u64, |v, (i, &b)| v | ((b as u64) << (8 * i)))
+    };
+    // handle_int: little-endian unsigned of sz bytes.
+    let handle_int = |name: &str, sz: usize| -> Result<Instruction> {
+        if sz > win.len() - 1 {
+            return invalid(1);
+        }
+        Ok(split_text(
+            base,
+            bytes,
+            sz + 1,
+            format!("{name} 0x{:x}", num(&win[1..1 + sz])),
+        ))
+    };
+    // get_line: newline-terminated ASCII (a NUL ends the C string
+    // first, so a newline after it is not found).
+    let get_line = |buf: &[u8]| -> Option<String> {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let nl = buf[..end].iter().position(|&c| c == b'\n')?;
+        if buf[..nl].iter().any(|&c| c >= 0x80) {
+            return None;
+        }
+        Some(buf[..nl].iter().map(|&c| c as char).collect())
+    };
+    // get_two_lines: two newline-terminated printable, space-free
+    // lines joined by a space.
+    let get_two_lines = |buf: &[u8]| -> Option<String> {
+        let mut out = String::new();
+        let mut lines = 0;
+        for &c in buf {
+            if c == b'\n' {
+                lines += 1;
+                if lines >= 2 {
+                    return Some(out);
+                }
+                out.push(' ');
+            } else if !(0x21..=0x7e).contains(&c) {
+                return None;
+            } else {
+                out.push(c as char);
+            }
+        }
+        None
+    };
+    let handle_lines = |name: &str, two: bool| -> Result<Instruction> {
+        if win.len() < 2 {
+            return invalid(1);
+        }
+        let found = if two {
+            get_two_lines(&win[1..])
+        } else {
+            get_line(&win[1..])
+        };
+        match found {
+            Some(s) => {
+                let size = s.len() + 2;
+                Ok(split_text(base, bytes, size, format!("{name} \"{s}\"")))
+            }
+            None => invalid(1),
+        }
+    };
+    // cnt_str: counted string; ptrsize is a ut32, size wraps i32.
+    let cnt_str = |name: &str, sz: usize| -> Result<Instruction> {
+        if sz > win.len() - 1 {
+            return invalid(1);
+        }
+        let ptrsize = num(&win[1..1 + sz]) as u32;
+        let size = (1 + sz as i32).wrapping_add(ptrsize as i32);
+        if size <= 0 {
+            return invalid(1);
+        }
+        let avail = win.len() - 1 - sz;
+        let max = avail.min(128);
+        let (readlen, trunc) = if ptrsize as usize > max {
+            (max, "truncated")
+        } else {
+            (ptrsize as usize, "")
+        };
+        let text = format!(
+            "{name} \"{}\"{}",
+            pickle_escape(&win[1 + sz..1 + sz + readlen]),
+            trunc
+        );
+        Ok(split_text(base, bytes, (size as usize).min(64), text))
+    };
+    let handle_long = |sz: usize| -> Result<Instruction> {
+        if sz >= win.len() {
+            return invalid(win.len());
+        }
+        let longlen = num(&win[1..1 + sz]);
+        let size = (sz as i32 + 1).wrapping_add(longlen as i32);
+        // buflen in the reference is op->size - sz + 1 (sic).
+        if longlen <= 8 && longlen as usize <= win.len() - sz + 1 {
+            let buf = &win[1 + sz..];
+            let byte = |i: usize| buf.get(i).copied().unwrap_or(0);
+            let mut val: i64 = 0;
+            if longlen > 0 {
+                let neg = byte(longlen as usize - 1) & 0x80 != 0;
+                let mut out: u64 = 0;
+                for i in 0..longlen as usize {
+                    let v = if neg { !byte(i) } else { byte(i) };
+                    out = out.wrapping_add((v as u64) << (8 * i));
+                }
+                val = if neg {
+                    (out as i64).wrapping_neg().wrapping_sub(1)
+                } else {
+                    out as i64
+                };
+            }
+            if size <= 0 {
+                return invalid(1);
+            }
+            Ok(split_text(
+                base,
+                bytes,
+                (size as usize).min(64),
+                format!("long{sz} {val}"),
+            ))
+        } else {
+            if size <= 0 {
+                return invalid(1);
+            }
+            Ok(split_text(
+                base,
+                bytes,
+                (size as usize).min(64),
+                format!("long{sz} <{longlen} bytes long int too big>"),
+            ))
+        }
+    };
+    let single = |name: &str| Ok(split_text(base, bytes, 1, name.to_string()));
+    match op {
+        b'(' => single("mark"),
+        b'.' => single("stop"),
+        b'0' => single("pop"),
+        b'1' => single("pop_mark"),
+        b'2' => single("dup"),
+        b'F' => handle_lines("float", false),
+        b'I' => handle_lines("int", false),
+        b'J' => handle_int("binint", 4),
+        b'K' => handle_int("binint1", 1),
+        b'L' => handle_lines("long", false),
+        b'M' => handle_int("binint2", 2),
+        b'N' => single("none"),
+        b'P' => handle_lines("persid", false),
+        b'Q' => single("binpersid"),
+        b'R' => single("reduce"),
+        b'S' => {
+            // handle_opstring: 'text'\n, failure is window-wide.
+            if win.len() < 2 || win[1] != b'\'' {
+                return invalid(win.len());
+            }
+            match get_line(&win[2..]) {
+                Some(s) if s.ends_with('\'') => {
+                    let inner = &s[..s.len() - 1];
+                    Ok(split_text(
+                        base,
+                        bytes,
+                        inner.len() + 4,
+                        format!("string \"{inner}\""),
+                    ))
+                }
+                _ => invalid(win.len()),
+            }
+        }
+        b'T' => cnt_str("binstring", 4),
+        b'U' => cnt_str("short_binstring", 1),
+        b'V' => handle_lines("unicode", false),
+        b'X' => cnt_str("binunicode", 4),
+        b'a' => single("append"),
+        b'b' => single("build"),
+        b'c' => handle_lines("global", true),
+        b'd' => single("dict"),
+        b'}' => single("empty_dict"),
+        b'e' => single("appends"),
+        b'g' => handle_lines("get", false),
+        b'h' => handle_int("binget", 1),
+        b'i' => handle_lines("inst", true),
+        b'j' => handle_int("long_binget", 4),
+        b'l' => single("list"),
+        b']' => single("empty_list"),
+        b'o' => single("obj"),
+        b'p' => handle_lines("put", false),
+        b'q' => handle_int("binput", 1),
+        b'r' => handle_int("long_binput", 4),
+        b's' => single("setitem"),
+        b't' => single("tuple"),
+        b')' => single("empty_tuple"),
+        b'u' => single("setitems"),
+        b'G' => {
+            if win.len() < 9 {
+                return invalid(win.len());
+            }
+            let raw = u64::from_be_bytes(win[1..9].try_into().unwrap());
+            Ok(split_text(
+                base,
+                bytes,
+                9,
+                format!("binfloat {}", fmt_c_float(f64::from_bits(raw))),
+            ))
+        }
+        0x80 => handle_int("proto", 1),
+        0x81 => single("newobj"),
+        0x82 => handle_int("ext1", 1),
+        0x83 => handle_int("ext2", 2),
+        0x84 => handle_int("ext4", 4),
+        0x85 => single("tuple1"),
+        0x86 => single("tuple2"),
+        0x87 => single("tuple3"),
+        0x88 => single("newtrue"),
+        0x89 => single("newfalse"),
+        0x8a => handle_long(1),
+        0x8b => handle_long(4),
+        b'B' => cnt_str("binbytes", 4),
+        b'C' => cnt_str("short_binbytes", 1),
+        0x8c => cnt_str("short_binunicode", 1),
+        0x8d => cnt_str("binunicode8", 8),
+        0x8e => cnt_str("binbytes8", 8),
+        0x8f => single("empty_set"),
+        0x90 => single("additems"),
+        0x91 => single("frozenset"),
+        0x92 => single("newobj_ex"),
+        0x93 => single("stack_global"),
+        0x94 => single("memoize"),
+        0x95 => handle_int("frame", 8),
+        0x96 => cnt_str("bytearray8", 8),
+        0x97 => single("next_buffer"),
+        0x98 => single("readonly_buffer"),
+        _ => invalid(1),
+    }
+}
+
+const DIS_OPS: &[&str] = &[
+    "nop", "alt", "nbalt", "goto", "call", "frame", "spawn", "runt", "load", "mcall", "mspawn",
+    "mframe", "ret", "jmp", "case", "exit", "new", "newa", "newcb", "newcw", "newcf", "newcp",
+    "newcm", "newcmp", "send", "recv", "consb", "consw", "consp", "consf", "consm", "consmp",
+    "headb", "headw", "headp", "headf", "headm", "headmp", "tail", "lea", "indx", "movp", "movm",
+    "movmp", "movb", "movw", "movf", "cvtbw", "cvtwb", "cvtfw", "cvtwf", "cvtca", "cvtac", "cvtwc",
+    "cvtcw", "cvtfc", "cvtcf", "addb", "addw", "addf", "subb", "subw", "subf", "mulb", "mulw",
+    "mulf", "divb", "divw", "divf", "modw", "modb", "andb", "andw", "orb", "orw", "xorb", "xorw",
+    "shlb", "shlw", "shrb", "shrw", "insc", "indc", "addc", "lenc", "lena", "lenl", "beqb", "bneb",
+    "bltb", "bleb", "bgtb", "bgeb", "beqw", "bnew", "bltw", "blew", "bgtw", "bgew", "beqf", "bnef",
+    "bltf", "blef", "bgtf", "bgef", "beqc", "bnec", "bltc", "blec", "bgtc", "bgec", "slicea",
+    "slicela", "slicec", "indw", "indf", "indb", "negf", "movl", "addl", "subl", "divl", "modl",
+    "mull", "andl", "orl", "xorl", "shll", "shrl", "bnel", "bltl", "blel", "bgtl", "bgel", "beql",
+    "cvtlf", "cvtfl", "cvtlw", "cvtwl", "cvtlc", "cvtcl", "headl", "consl", "newcl", "casec",
+    "indl", "movpc", "tcmp", "mnewz", "cvtrf", "cvtfr", "cvtws", "cvtsw", "lsrw", "lsrl", "eclr",
+    "newz", "newaz", "raise", "casel", "mulx", "divx", "cvtxx", "mulx0", "divx0", "cvtxx0",
+    "mulx1", "divx1", "cvtxx1", "cvtfx", "cvtxf", "expw", "expl", "expf", "self",
+];
+const CIL_OPS: &[Option<(&str, u8, u8)>] = &[
+    Some(("nop", 1, 0)),
+    Some(("break", 1, 0)),
+    Some(("ldarg.0", 1, 0)),
+    Some(("ldarg.1", 1, 0)),
+    Some(("ldarg.2", 1, 0)),
+    Some(("ldarg.3", 1, 0)),
+    Some(("ldloc.0", 1, 0)),
+    Some(("ldloc.1", 1, 0)),
+    Some(("ldloc.2", 1, 0)),
+    Some(("ldloc.3", 1, 0)),
+    Some(("stloc.0", 1, 0)),
+    Some(("stloc.1", 1, 0)),
+    Some(("stloc.2", 1, 0)),
+    Some(("stloc.3", 1, 0)),
+    Some(("ldarg.s", 2, 9)),
+    Some(("ldarga.s", 2, 9)),
+    Some(("starg.s", 2, 9)),
+    Some(("ldloc.s", 2, 9)),
+    Some(("ldloca.s", 2, 9)),
+    Some(("stloc.s", 2, 9)),
+    Some(("ldnull", 1, 0)),
+    Some(("ldc.i4.m1", 1, 0)),
+    Some(("ldc.i4.0", 1, 0)),
+    Some(("ldc.i4.1", 1, 0)),
+    Some(("ldc.i4.2", 1, 0)),
+    Some(("ldc.i4.3", 1, 0)),
+    Some(("ldc.i4.4", 1, 0)),
+    Some(("ldc.i4.5", 1, 0)),
+    Some(("ldc.i4.6", 1, 0)),
+    Some(("ldc.i4.7", 1, 0)),
+    Some(("ldc.i4.8", 1, 0)),
+    Some(("ldc.i4.s", 2, 1)),
+    Some(("ldc.i4", 5, 2)),
+    Some(("ldc.i8", 9, 3)),
+    Some(("ldc.r4", 5, 4)),
+    Some(("ldc.r8", 9, 5)),
+    None,
+    Some(("dup", 1, 0)),
+    Some(("pop", 1, 0)),
+    Some(("jmp", 5, 8)),
+    Some(("call", 5, 8)),
+    Some(("calli", 5, 8)),
+    Some(("ret", 1, 0)),
+    Some(("br.s", 2, 6)),
+    Some(("brfalse.s", 2, 6)),
+    Some(("brtrue.s", 2, 6)),
+    Some(("beq.s", 2, 6)),
+    Some(("bge.s", 2, 6)),
+    Some(("bgt.s", 2, 6)),
+    Some(("ble.s", 2, 6)),
+    Some(("blt.s", 2, 6)),
+    Some(("bne.un.s", 2, 6)),
+    Some(("bge.un.s", 2, 6)),
+    Some(("bgt.un.s", 2, 6)),
+    Some(("ble.un.s", 2, 6)),
+    Some(("blt.un.s", 2, 6)),
+    Some(("br", 5, 7)),
+    Some(("brfalse", 5, 7)),
+    Some(("brtrue", 5, 7)),
+    Some(("beq", 5, 7)),
+    Some(("bge", 5, 7)),
+    Some(("bgt", 5, 7)),
+    Some(("ble", 5, 7)),
+    Some(("blt", 5, 7)),
+    Some(("bne.un", 5, 7)),
+    Some(("bge.un", 5, 7)),
+    Some(("bgt.un", 5, 7)),
+    Some(("ble.un", 5, 7)),
+    Some(("blt.un", 5, 7)),
+    Some(("switch", 0, 0)),
+    Some(("ldind.i1", 1, 0)),
+    Some(("ldind.u1", 1, 0)),
+    Some(("ldind.i2", 1, 0)),
+    Some(("ldind.u2", 1, 0)),
+    Some(("ldind.i4", 1, 0)),
+    Some(("ldind.u4", 1, 0)),
+    Some(("ldind.i8", 1, 0)),
+    Some(("ldind.i", 1, 0)),
+    Some(("ldind.r4", 1, 0)),
+    Some(("ldind.r8", 1, 0)),
+    Some(("ldind.ref", 1, 0)),
+    Some(("stind.ref", 1, 0)),
+    Some(("stind.i1", 1, 0)),
+    Some(("stind.i2", 1, 0)),
+    Some(("stind.i4", 1, 0)),
+    Some(("stind.i8", 1, 0)),
+    Some(("stind.r4", 1, 0)),
+    Some(("stind.r8", 1, 0)),
+    Some(("add", 1, 0)),
+    Some(("sub", 1, 0)),
+    Some(("mul", 1, 0)),
+    Some(("div", 1, 0)),
+    Some(("div.un", 1, 0)),
+    Some(("rem", 1, 0)),
+    Some(("rem.un", 1, 0)),
+    Some(("and", 1, 0)),
+    Some(("or", 1, 0)),
+    Some(("xor", 1, 0)),
+    Some(("shl", 1, 0)),
+    Some(("shr", 1, 0)),
+    Some(("shr.un", 1, 0)),
+    Some(("neg", 1, 0)),
+    Some(("not", 1, 0)),
+    Some(("conv.i1", 1, 0)),
+    Some(("conv.i2", 1, 0)),
+    Some(("conv.i4", 1, 0)),
+    Some(("conv.i8", 1, 0)),
+    Some(("conv.r4", 1, 0)),
+    Some(("conv.r8", 1, 0)),
+    Some(("conv.u4", 1, 0)),
+    Some(("conv.u8", 1, 0)),
+    Some(("callvirt", 5, 8)),
+    Some(("cpobj", 5, 8)),
+    Some(("ldobj", 5, 8)),
+    Some(("ldstr", 5, 8)),
+    Some(("newobj", 5, 8)),
+    Some(("castclass", 5, 8)),
+    Some(("isinst", 5, 8)),
+    Some(("conv.r.un", 1, 0)),
+    None,
+    None,
+    Some(("unbox", 5, 8)),
+    Some(("throw", 1, 0)),
+    Some(("ldfld", 5, 8)),
+    Some(("ldflda", 5, 8)),
+    Some(("stfld", 5, 8)),
+    Some(("ldsfld", 5, 8)),
+    Some(("ldsflda", 5, 8)),
+    Some(("stsfld", 5, 8)),
+    Some(("stobj", 5, 8)),
+    Some(("conv.ovf.i1.un", 1, 0)),
+    Some(("conv.ovf.i2.un", 1, 0)),
+    Some(("conv.ovf.i4.un", 1, 0)),
+    Some(("conv.ovf.i8.un", 1, 0)),
+    Some(("conv.ovf.u1.un", 1, 0)),
+    Some(("conv.ovf.u2.un", 1, 0)),
+    Some(("conv.ovf.u4.un", 1, 0)),
+    Some(("conv.ovf.u8.un", 1, 0)),
+    Some(("conv.ovf.i.un", 1, 0)),
+    Some(("conv.ovf.u.un", 1, 0)),
+    Some(("box", 5, 8)),
+    Some(("newarr", 5, 8)),
+    Some(("ldlen", 1, 0)),
+    Some(("ldelema", 5, 8)),
+    Some(("ldelem.i1", 1, 0)),
+    Some(("ldelem.u1", 1, 0)),
+    Some(("ldelem.i2", 1, 0)),
+    Some(("ldelem.u2", 1, 0)),
+    Some(("ldelem.i4", 1, 0)),
+    Some(("ldelem.u4", 1, 0)),
+    Some(("ldelem.i8", 1, 0)),
+    Some(("ldelem.i", 1, 0)),
+    Some(("ldelem.r4", 1, 0)),
+    Some(("ldelem.r8", 1, 0)),
+    Some(("ldelem.ref", 1, 0)),
+    Some(("stelem.i", 1, 0)),
+    Some(("stelem.i1", 1, 0)),
+    Some(("stelem.i2", 1, 0)),
+    Some(("stelem.i4", 1, 0)),
+    Some(("stelem.i8", 1, 0)),
+    Some(("stelem.r4", 1, 0)),
+    Some(("stelem.r8", 1, 0)),
+    Some(("stelem.ref", 1, 0)),
+    Some(("ldelem", 5, 8)),
+    Some(("stelem", 5, 8)),
+    Some(("unbox.any", 5, 8)),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some(("conv.ovf.i1", 1, 0)),
+    Some(("conv.ovf.u1", 1, 0)),
+    Some(("conv.ovf.i2", 1, 0)),
+    Some(("conv.ovf.u2", 1, 0)),
+    Some(("conv.ovf.i4", 1, 0)),
+    Some(("conv.ovf.u4", 1, 0)),
+    Some(("conv.ovf.i8", 1, 0)),
+    Some(("conv.ovf.u8", 1, 0)),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some(("refanyval", 5, 8)),
+    Some(("ckfinite", 1, 0)),
+    None,
+    None,
+    Some(("mkrefany", 5, 8)),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some(("ldtoken", 5, 8)),
+    Some(("conv.u2", 1, 0)),
+    Some(("conv.u1", 1, 0)),
+    Some(("conv.i", 1, 0)),
+    Some(("conv.ovf.i", 1, 0)),
+    Some(("conv.ovf.u", 1, 0)),
+    Some(("add.ovf", 1, 0)),
+    Some(("add.ovf.un", 1, 0)),
+    Some(("mul.ovf", 1, 0)),
+    Some(("mul.ovf.un", 1, 0)),
+    Some(("sub.ovf", 1, 0)),
+    Some(("sub.ovf.un", 1, 0)),
+    Some(("endfinally", 1, 0)),
+    Some(("leave", 5, 0)),
+    Some(("leave.s", 2, 0)),
+    Some(("stind.i", 1, 0)),
+    Some(("conv.u", 1, 0)),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+];
+const CIL_FE_OPS: &[Option<(&str, u8, u8)>] = &[
+    Some(("arglist", 2, 0)),
+    Some(("ceq", 2, 0)),
+    Some(("cgt", 2, 0)),
+    Some(("cgt.un", 2, 0)),
+    Some(("clt", 2, 0)),
+    Some(("clt.un", 2, 0)),
+    Some(("ldftn", 6, 8)),
+    Some(("ldvirtftn", 6, 8)),
+    None,
+    Some(("ldarg", 4, 10)),
+    Some(("ldarga", 4, 10)),
+    Some(("starg", 4, 10)),
+    Some(("ldloc", 4, 10)),
+    Some(("ldloca", 4, 10)),
+    Some(("stloc", 4, 10)),
+    Some(("localloc", 2, 0)),
+    None,
+    Some(("endfilter", 2, 0)),
+    Some(("unaligned.", 3, 1)),
+    Some(("volatile.", 2, 0)),
+    Some(("tail.", 2, 0)),
+    Some(("initobj", 6, 8)),
+    Some(("constrained.", 6, 8)),
+    Some(("cpblk", 2, 0)),
+    Some(("initblk", 2, 0)),
+    Some(("no.", 3, 1)),
+    Some(("rethrow", 2, 0)),
+    None,
+    Some(("sizeof", 6, 8)),
+    Some(("refanytype", 2, 0)),
+    Some(("readonly.", 2, 0)),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9826,6 +10833,38 @@ mod tests {
             (Arch::Lh5801, &[0xb3, 0x34], "adi a, 34h", 2),
             (Arch::Lh5801, &[0xff], "invalid", 1),
             (Arch::Lh5801, &[0xc0], "vej c0h", 1),
+        ];
+        for (arch, bytes, text, size) in cases {
+            let insn = decode_one(*arch, bytes, 0).unwrap();
+            assert_eq!(insn.text(), *text, "{arch} {bytes:x?}");
+            assert_eq!(insn.size(), *size, "{arch} {bytes:x?}");
+        }
+    }
+    #[test]
+    fn dis_cil_pickle_basics() {
+        let cases: &[(Arch, &[u8], &str, usize)] = &[
+            (Arch::Dis, &[0x00, 0x3f], "nop", 2),
+            (Arch::Dis, &[0x00], "invalid", 1),
+            (Arch::Dis, &[0xaf, 0x3f], "invalid", 1),
+            (Arch::Dis, &[0x00, 0x7f, 0xa0, 0x00], "nop $0xe000", 4),
+            (Arch::Dis, &[0x01, 0x01, 0x02, 0x03], "alt 2(mp), 3(fp)", 4),
+            (Arch::Cil, &[0x00], "nop", 1),
+            (Arch::Cil, &[0x24], "ill 0x24", 1),
+            (Arch::Cil, &[0xfe], "invalid", 1),
+            (Arch::Cil, &[0xfe, 0x08], "ill 0xfe08", 2),
+            (Arch::Cil, &[0x1f, 0xff], "ldc.i4.s -1", 2),
+            (Arch::Cil, &[0x45, 0x00, 0x00, 0x00, 0x00], "switch", 5),
+            (Arch::Pickle, b".", "stop", 1),
+            (Arch::Pickle, b"Z.", "invalid", 1),
+            (Arch::Pickle, b"I-1\n", "int \"-1\"", 4),
+            (Arch::Pickle, b"cmod\nname\n", "global \"mod name\"", 10),
+            (
+                Arch::Pickle,
+                &[0x8c, 0x03, b'a', 0, b'b'],
+                "short_binunicode \"a\\x00b\"",
+                5,
+            ),
+            (Arch::Pickle, b"Sx.", "invalid", 3),
         ];
         for (arch, bytes, text, size) in cases {
             let insn = decode_one(*arch, bytes, 0).unwrap();

@@ -183,6 +183,19 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         Arch::Lh5801 => &[
             "PC", "A", "F", "H", "V", "Z", "C", "U", "UH", "UL", "X", "XH", "XL", "Y", "YH", "YL",
         ],
+        // dis plugin regs: pc/sp/fp/mp/r0.
+        Arch::Dis => &["pc", "sp", "fp", "mp", "r0"],
+        // cil plugin regs: pc/sp/r0/tmp plus a0-a31 and l0-l31.
+        Arch::Cil => &[
+            "pc", "sp", "r0", "tmp", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9",
+            "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21",
+            "a22", "a23", "a24", "a25", "a26", "a27", "a28", "a29", "a30", "a31", "l0", "l1", "l2",
+            "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14", "l15",
+            "l16", "l17", "l18", "l19", "l20", "l21", "l22", "l23", "l24", "l25", "l26", "l27",
+            "l28", "l29", "l30", "l31",
+        ],
+        // pickle plugin has no regs callback.
+        Arch::Pickle => &[],
         // sm5xx plugin regs callback (libr/arch/p/sm5xx/plugin.c).
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
@@ -229,7 +242,10 @@ pub fn program_counter(arch: Arch) -> &'static str {
         | Arch::Msp430
         | Arch::Snes
         | Arch::V810
-        | Arch::Nios2 => "pc",
+        | Arch::Nios2
+        | Arch::Dis
+        | Arch::Cil
+        | Arch::Pickle => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
     }
@@ -274,6 +290,9 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         | Arch::Or1k
         | Arch::Msp430
         | Arch::Snes
+        | Arch::Dis
+        | Arch::Cil
+        | Arch::Pickle
         | Arch::Lh5801 => "sp",
         Arch::V810 => "r3",
         Arch::Nios2 => "r30",

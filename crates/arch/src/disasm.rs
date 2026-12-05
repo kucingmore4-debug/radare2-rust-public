@@ -771,8 +771,13 @@ impl Disassembler {
             // Wasm instructions (v128.const) run to 18+ bytes; the
             // reference decodes from a 64-byte window.
             // Fslsp commands run to 136 bytes; the reference caps
-            // the reported size at its 64-byte decode window.
-            let window = if matches!(self.arch, Arch::Wasm | Arch::Fslsp) {
+            // the reported size at its 64-byte decode window. Dis,
+            // cil (switch) and pickle (counted strings) likewise
+            // decode from that 64-byte window.
+            let window = if matches!(
+                self.arch,
+                Arch::Wasm | Arch::Fslsp | Arch::Dis | Arch::Cil | Arch::Pickle
+            ) {
                 64
             } else {
                 16
