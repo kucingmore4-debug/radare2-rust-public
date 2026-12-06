@@ -1859,3 +1859,46 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   inside a switch on arm64 libgame, not a new function. The
   correct stp forms are 0xa9000000 / 0xa9800000 / 0xa8000000
   (bit 22 = load/store).
+
+## Round 68 decisions (2026-12-06)
+
+- No code landed: every candidate differential rule was measured
+  offline first (Python harness against round-67 our-afl vs
+  round-26 ref-afl ground truth) and every one is net-negative,
+  so none was implemented. Differential stays symdiff 2579,
+  verified by a fresh local `aaa; afl` run byte-identical to
+  round 67 on all four fixtures.
+- Blanket `b`-target seeding is a do-not-retry: all-`b` GOOD 68
+  BAD 50934 on arm64 libcocos; `b`-after-epilogue GOOD 59 BAD
+  1064; guard-back (target+4 is a strong prologue) GOOD 1
+  (0x1bb2994) BAD 6082. The two genuine leads (0x1bb2994,
+  0x2390f38) have no measured local feature separating them.
+- Blanket adrp+add / adr code-pointer seeding is a do-not-retry:
+  all GOOD 3 (the two `sub.malloc` thunks + 0x1b5eb28) BAD 1160;
+  stored-only GOOD 2 BAD 256; called-only GOOD 1 BAD 671.
+- Blanket jump-table case seeding is a do-not-retry: 544
+  byte-dispatch sites match the shape on arm64 libcocos, exactly
+  one (0x21b413c) has any good target (25 good, 0 bad ext); the
+  rest give 507 bad outside-extent targets. No measured feature
+  (cmp bound, table section, target inside another function,
+  dispatch-window tightness) separates the one good site.
+- Orphan prologues stay a do-not-retry as flag rules: plain-stp
+  frame GOOD 3 BAD 12587; sub-sp frame GOOD 1 (0x1fd856c) BAD 18,
+  and even after-`bl 0x240a108` GOOD 1 BAD 11. Both orphans need
+  block-based `aap` extents, not a prologue flag.
+- The reference's `case.*` flags exist after `af @@ sym.*`
+  alone, but the case *functions* are created by some later
+  `aaa` step: `aac`, `aar`, `aap`, `aaef`, the cumulative head
+  (`aac; aar; avrr; af @@ method.*; aap; aaef`), the same plus
+  `afva@@F`/`aaft`/`aavq`, and the entry0-first variant all give
+  0 case functions, while full `aa` gives 24. `aan` and `aav`
+  are ruled out by reading the code (rename-only; xrefs/flags
+  only). Untested for round 69: `anal.calls=false` then `aa`,
+  the `dL esil` step, plugin PRE_ANALYSIS hooks, the jacuzzi
+  tail (`flag_every_function` + noreturn propagation).
+- Two measurement bugs fixed in the harness (not in the Rust
+  code): an add-immediate mask that never matched 64-bit adds
+  (thunks are found only with the corrected mask), and a
+  `.text`-relative table offset that missed `.rodata` tables
+  (capstone also prints the extended register as `x11`, not
+  `w11` — match by register number).
