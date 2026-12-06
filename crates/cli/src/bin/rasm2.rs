@@ -151,12 +151,112 @@ fn main() -> Result<()> {
                 args.cpu.as_deref(),
                 args.syntax.as_deref(),
             );
+            // The reference (libr/asm/asm.c, `parse_asm_directive`)
+            // logs `ERROR: Unknown directive (<line>)` first when a
+            // '.' line is not one of its known directives.
+            if line.starts_with('.') && !is_known_directive(&line) {
+                eprintln!("ERROR: Unknown directive ({line})");
+            }
             eprintln!("ERROR: Cannot assemble '{line}' at line {line_no}");
             std::process::exit(1);
         }
     };
+    if bytes.is_empty() {
+        // The reference exits 1 with no output when nothing was
+        // assembled (empty input, or a line of only separators:
+        // libr/asm/asm.c skips leading IS_SEPARATOR chars, so `[`
+        // or `,` alone assemble to zero bytes silently).
+        std::process::exit(1);
+    }
     println!("{}", r2util::hex::encode(&bytes));
     Ok(())
+}
+
+/// Directives the reference (libr/asm/asm.c, `parse_asm_directive`)
+/// accepts on a '.' line. A '.' line whose first word is not one of
+/// these gets `ERROR: Unknown directive (...)` before the
+/// `Cannot assemble` error. Directives in `SPACE_REQ` need a space
+/// after the word (`.byte` alone is unknown); the others match on
+/// the word alone.
+fn is_known_directive(line: &str) -> bool {
+    const SPACE_REQ: &[&str] = &[
+        ".align",
+        ".fillvalue",
+        ".arch",
+        ".bits",
+        ".fill",
+        ".kernel",
+        ".cpu",
+        ".os",
+        ".hex",
+        ".byte",
+        ".int8",
+        ".int16",
+        ".short",
+        ".int32",
+        ".int64",
+        ".db",
+        ".word",
+        ".dw",
+        ".dword",
+        ".dd",
+        ".qword",
+        ".dq",
+        ".uint8",
+        ".uint16",
+        ".uint32",
+        ".uint64",
+        ".equ",
+        ".org",
+        ".offset",
+        ".cfloat",
+        ".float",
+        ".double",
+        ".bf16",
+        ".incbin",
+    ];
+    const WORD_ONLY: &[&str] = &[
+        ".intel_syntax",
+        ".att_syntax",
+        ".endian",
+        ".big_endian",
+        ".lil_endian",
+        "little_endian",
+        ".extern",
+        ".library",
+        ".arm64",
+        ".arm",
+        ".thumb",
+        ".charset",
+        ".ascii",
+        ".asciz",
+        ".asciiz",
+        ".string",
+        ".size",
+        ".section",
+        ".glob",
+        ".text",
+        ".data",
+        ".include",
+        ".error",
+        ".warning",
+        ".echo",
+        ".if",
+        ".ifeq",
+        ".endif",
+        ".else",
+        ".set",
+        ".get",
+    ];
+    let word = line.split([' ', '\t']).next().unwrap_or("");
+    if WORD_ONLY.contains(&word) {
+        return true;
+    }
+    if SPACE_REQ.contains(&word) {
+        let rest = &line[word.len()..];
+        return rest.starts_with([' ', '\t']);
+    }
+    false
 }
 
 /// First line of `text` that fails to assemble on its own, as

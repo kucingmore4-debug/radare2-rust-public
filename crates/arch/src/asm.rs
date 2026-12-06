@@ -502,7 +502,8 @@ impl Assembler {
             | Arch::AnyAs
             | Arch::AnyVasm
             | Arch::X86Nasm
-            | Arch::X86Nz => Ok(Assembler {
+            | Arch::X86Nz
+            | Arch::Bf => Ok(Assembler {
                 arch,
                 bits,
                 endian,
@@ -524,7 +525,30 @@ impl Assembler {
         let mut out = Vec::new();
         let mut cur = addr;
         for line in text.split(['\n', ';']) {
-            let line = line.trim();
+            // The reference (libr/asm/asm.c, `r_asm_assemble_link`)
+            // skips leading IS_SEPARATOR characters on every token
+            // (space/tab/CR, ',', ';', ':', '[', ']', '(', ')',
+            // '{', '}'), so a line of only separators is skipped
+            // silently and assembles to nothing.
+            let line = line
+                .trim_start_matches(|c: char| {
+                    matches!(
+                        c,
+                        ' ' | '\t'
+                            | '\n'
+                            | '\r'
+                            | ','
+                            | ';'
+                            | ':'
+                            | '['
+                            | ']'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                    )
+                })
+                .trim();
             let external = matches!(self.arch, Arch::AnyAs | Arch::AnyVasm | Arch::X86Nasm);
             if line.is_empty() || (!external && (line.starts_with('#') || line.starts_with("//"))) {
                 continue;
@@ -539,6 +563,7 @@ impl Assembler {
                 Arch::AnyVasm => self.assemble_any_vasm(line, cur)?,
                 Arch::X86Nasm => self.assemble_x86_nasm(line, cur)?,
                 Arch::X86Nz => self.assemble_x86_nz(line, cur)?,
+                Arch::Bf => assemble_bf(line)?,
                 _ => unreachable!(),
             };
             cur += bytes.len() as u64;
@@ -670,7 +695,6 @@ impl Assembler {
     fn assemble_x86_nz(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
         self.assemble_x86_64(line, addr)
     }
-
     /// x86.nasm (libr/arch/p/x86_nasm/plugin.c): intel syntax only,
     /// xmmword/ymmword/zmmword stripped, 512-byte output cap.
     fn assemble_x86_nasm(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
@@ -2284,6 +2308,85 @@ fn split_mnemonic(line: &str) -> (String, &str) {
     }
 }
 
+/// C `atoi` on a byte slice: optional sign, leading digits, 0 if none.
+fn atoi_bytes(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    let mut any = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        any = true;
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        i += 1;
+    }
+    if !any {
+        0
+    } else if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+/// bf assembler (libr/arch/p/bf/plugin.c `assemble()`): a prefix
+/// matcher over the disassembly mnemonics, quirks included. The
+/// reference matches case-insensitively (`Trap` -> 0xcc, `WHILE` ->
+/// 0x5b), so the line is lowercased first. If `buf[1]` is a space
+/// the first two chars are dropped; a `, N` suffix sets the repeat
+/// count (atoi); a `[` selects the bracket form. `inc`/`dec`/
+/// `while`/`loop` force n=1; `trap` emits 0xcc (while disassembly
+/// prints `trap` for 0x00/0xff); n <= 0 fails, like the reference
+/// (malloc(0)/malloc(huge) -> return 0 -> `Cannot assemble`).
+fn assemble_bf(line: &str) -> Result<Vec<u8>> {
+    let lower = line.to_ascii_lowercase();
+    let mut buf = lower.as_str();
+    let b = buf.as_bytes();
+    if b.len() >= 2 && b[1] == b' ' {
+        buf = &buf[2..];
+    }
+    let has_ref = buf.contains('[');
+    let n = match buf.find(',') {
+        Some(i) => atoi_bytes(&buf[i + 1..]),
+        None => 1,
+    };
+    let fail = || Error::Assemble(format!("cannot assemble '{line}'"));
+    let (byte, count): (u8, i64) = if buf.starts_with("trap") {
+        (0xcc, n)
+    } else if buf.starts_with("nop") {
+        (0x90, n)
+    } else if buf.starts_with("inc") {
+        (if has_ref { b'+' } else { b'>' }, 1)
+    } else if buf.starts_with("dec") {
+        (if has_ref { b'-' } else { b'<' }, 1)
+    } else if buf.starts_with("sub") {
+        (if has_ref { b'-' } else { b'<' }, n)
+    } else if buf.starts_with("add") {
+        (if has_ref { b'+' } else { b'>' }, n)
+    } else if buf.starts_with("while") {
+        (b'[', 1)
+    } else if buf.starts_with("loop") {
+        (b']', 1)
+    } else if buf.starts_with("in") {
+        (b',', n)
+    } else if buf.starts_with("out") {
+        (b'.', n)
+    } else {
+        return Err(fail());
+    };
+    if count <= 0 || count > 1_000_000 {
+        return Err(fail());
+    }
+    Ok(vec![byte; count as usize])
+}
+
 /// One-line assembly helper.
 pub fn assemble(arch: Arch, text: &str, addr: u64) -> Result<Vec<u8>> {
     Assembler::new(arch)?.assemble(text, addr)
@@ -2313,6 +2416,9 @@ pub fn supported_mnemonics(arch: Arch) -> &'static [&'static str] {
             "movk", "movn", "add", "sub", "ldr", "str",
         ],
         Arch::Arm => &["nop", "mov", "add", "sub", "bx", "b", "bl"],
+        Arch::Bf => &[
+            "trap", "nop", "inc", "dec", "sub", "add", "while", "loop", "in", "out",
+        ],
         Arch::PpcNz => &[
             "nop", "sc", "trap", "li", "lis", "addi", "addis", "ori", "lwz", "stw", "stwu", "lbz",
             "stb", "ld", "std", "stdu", "ldu", "cmpwi", "cmpw", "cmpdi", "cmpd", "and", "or",
@@ -2533,5 +2639,39 @@ mod tests {
         assert!(asm.assemble("mov rax", 0x1000).is_err());
         assert!(asm.assemble("mov foo, rax", 0x1000).is_err());
         assert!(Assembler::new(Arch::Avr).is_err());
+    }
+
+    #[test]
+    fn assemble_bf_cases() {
+        // libr/arch/p/bf/plugin.c `assemble()`, round-70 probe cases.
+        let asm = Assembler::new(Arch::Bf).unwrap();
+        let ok = |line: &str| asm.assemble(line, 0).unwrap();
+        assert_eq!(ok("inc ptr"), vec![0x3e]);
+        assert_eq!(ok("dec ptr"), vec![0x3c]);
+        assert_eq!(ok("inc [ptr]"), vec![0x2b]);
+        assert_eq!(ok("dec [ptr]"), vec![0x2d]);
+        assert_eq!(ok("add ptr, 5"), vec![0x3e; 5]);
+        assert_eq!(ok("sub [ptr], 3"), vec![0x2d; 3]);
+        assert_eq!(ok("inc ptr, 5"), vec![0x3e]); // inc forces n=1
+        assert_eq!(ok("while [ptr]"), vec![0x5b]);
+        assert_eq!(ok("loop"), vec![0x5d]);
+        assert_eq!(ok("loop begin"), vec![0x5d]);
+        assert_eq!(ok("in [ptr]"), vec![0x2c]);
+        assert_eq!(ok("out [ptr]"), vec![0x2e]);
+        assert_eq!(ok("trap, 3"), vec![0xcc; 3]);
+        assert_eq!(ok("nop, 4"), vec![0x90; 4]);
+        assert_eq!(ok("Trap"), vec![0xcc]); // case-insensitive
+        assert_eq!(ok("WHILE"), vec![0x5b]);
+        assert_eq!(ok("x inc ptr"), vec![0x3e]); // buf[1]==' ' strip
+        assert_eq!(ok("increment byte value in ptr"), vec![0x3e]);
+        assert!(asm.assemble("hello", 0).is_err());
+        assert!(asm.assemble("add ptr, 0", 0).is_err());
+        assert!(asm.assemble("add ptr, -1", 0).is_err());
+        assert!(
+            asm.assemble("read a byte from keyboard and save it in ptr", 0)
+                .is_err()
+        );
+        assert!(asm.assemble("[", 0).is_ok()); // separators only: skipped, no bytes
+        assert!(asm.assemble("[", 0).unwrap().is_empty());
     }
 }

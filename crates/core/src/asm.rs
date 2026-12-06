@@ -17,6 +17,8 @@ fn target_arch(arch: &str, bits: u32) -> Result<Arch> {
         ("any.vasm" | "any_vasm", _) => Ok(Arch::AnyVasm),
         ("x86.nasm" | "x86_nasm", _) => Ok(Arch::X86Nasm),
         ("x86.nz" | "x86_nz", _) => Ok(Arch::X86Nz),
+        // bf has a real assembler (libr/arch/p/bf/plugin.c).
+        ("bf" | "brainfuck", _) => Ok(Arch::Bf),
         _ => Err(Error::Unsupported(format!(
             "assembler only supports x86/64, aarch64 and wasm, got {arch}/{bits}"
         ))),
@@ -194,6 +196,10 @@ fn substitute(line: &str, labels: &HashMap<String, u64>) -> String {
     if rest.is_empty() {
         return line.to_string();
     }
+    // Keep a trailing comma: the reference passes the raw line to the
+    // plugin, and a dangling ',' matters (bf `add ptr,` -> atoi("") =
+    // 0 -> Cannot assemble; dropping it would assemble `add ptr`).
+    let trailing_comma = rest.trim_end().ends_with(',');
     let ops: Vec<String> = split_operands(rest)
         .into_iter()
         .map(|op| match labels.get(&op) {
@@ -201,7 +207,11 @@ fn substitute(line: &str, labels: &HashMap<String, u64>) -> String {
             None => op,
         })
         .collect();
-    format!("{mnemonic} {}", ops.join(", "))
+    let mut out = format!("{mnemonic} {}", ops.join(", "));
+    if trailing_comma {
+        out.push(',');
+    }
+    out
 }
 
 fn db_bytes(ops: &[DbOperand], out: &mut Vec<u8>) {

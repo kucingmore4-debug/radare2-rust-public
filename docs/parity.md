@@ -4,14 +4,14 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-344 / 558 done.
+345 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
 - Architectures: 89 / 90 done
 - Binary formats: 95 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 14 / 53 done
-- Assembler plugins: 5 / 42 done
+- Assembler plugins: 6 / 42 done
 - Filesystem plugins: 0 / 31 done
 - Debug backends: 0 / 13 done
 - Language plugins: 0 / 17 done
@@ -323,7 +323,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] arm
 - [ ] att2intel
 - [ ] avr
-- [ ] bf
+- [x] bf (round 70; rasm2 -a bf probe 102/102 assemble + 19/19 disassemble)
 - [ ] bpf
 - [ ] chip8
 - [ ] cil

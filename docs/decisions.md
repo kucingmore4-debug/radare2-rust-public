@@ -1945,3 +1945,55 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   the stdlib again. The replays re-confirmed phase-1 results
   and were harmless apart from one truncated evidence file,
   re-run cleanly afterwards.
+
+## Round 70 (2026-12-06)
+
+- R5 is corrected, not just re-measured: its BAD 168 were almost
+  all phantoms. The reference's TRUE resolved target sets (from
+  `case.*` flags after `aa`: 575 sites, 4,930 addresses) overlap
+  our computed sets by 0 for 14 of the 16 fired sites — our table
+  parsing (disp/table/bound) resolves different targets than the
+  reference there. `0x1bda620` has zero `case.*` flags (its table
+  is never resolved at all). The R5 net of -143 overstated the
+  cost of the order-sensitive idea; the idea is still not
+  landable.
+- R6 (fire iff the target's container exists and does not contain
+  the dispatch, our final afl, true targets) measures GOOD 25
+  BAD 34 NEUTRAL-fire 2, net -9 — **do not land** (`docs/round70/
+  measure6.py`, `target/round70/measure6.json`). With the
+  completes-gate it would be GOOD 25 BAD 0, but the gate has no
+  offline predictor yet.
+- The case-function mechanism is now proved by instrumentation
+  (patched reference COPY only, `target/round70/ref-instr/`,
+  never the reference tree): a target becomes a function iff
+  (a) the dispatch-owning function completes `R_ANAL_RET_END`
+  so its CODE refs are followed, and (b) at follow time the
+  target's container does not contain the dispatch. Default `aa`
+  on arm64 libcocos: exactly one refs-followed function (good
+  site's caller 0x21b402c, size 712 after clipping); 15
+  refs-skipped, all `fcnlen=-1` (R_ANAL_RET_ERROR); 6 of the 16
+  sites have neither line. `__core_anal_fcn` returns false via
+  its `error:` label yet still registers a partial function, so
+  the return code is not the creation signal. The R5/R6 gate is
+  real but operates on TRANSIENT extents (caller 920 B at decision
+  time vs 200 B final), which is why every final-extent proxy
+  failed.
+- `anal.brokenrefs=true` is diagnostic only: it grows the
+  reference `aa` afl 45,021 -> 56,950 lines (+11,930, mostly
+  `sym.*`) and must not be landed. Correct key is
+  `anal.brokenrefs`; `anal.followbrokenfcnsrefs` does not exist
+  (a run with it was a silent no-op, afl byte-identical to base).
+- bf assembler landed: `rasm2 -a bf` probe 102/102 assemble +
+  19/19 disassemble (`docs/round70/bf_probe.py`); parity
+  344 -> 345/558. Shared-path fixes forced by the probe: leading
+  IS_SEPARATOR strip per line, exit 1 with no output when
+  nothing assembled, unknown-directive error line for `.` lines,
+  trailing-comma preservation in `substitute`. Regression:
+  `x86.nz` probe still 257/262 (same 5 deliberate misses).
+- Round 71 lead: find an offline predictor for gate (a) in our
+  own analysis state — for each dispatch, does our walk of the
+  dispatch-owning function "complete" (vs stopping early)?
+  Measure it against the 16 sites' known gate values (1 follow,
+  9 skip, 6 neither) before landing anything. If the predictor
+  search stalls, instrument the walk-end reason for the 6
+  neither-line sites' dispatch owners.
