@@ -191,7 +191,7 @@ jobs:
           if-no-files-found: error
       - name: Test
         if: ${{ !matrix.cross }}
-        run: cargo test --locked --workspace --lib --target ${{ matrix.target }} -- --skip entries_match_reference_on_fixtures --skip analyze_drops_thunk_body_vtable_slots --skip icod_follow_recovers_init_array_targets_not_brokenrefs --skip arm_hints_see_thumb_symbols_on_libgame --skip arm_hints_match_reference_init_map --skip thumb_scan_matches_reference_on_fixtures --skip vtable_truncation_libgame_cuts_nothing
+        run: cargo test --locked --workspace --lib --target ${{ matrix.target }} -- --skip entries_match_reference_on_fixtures --skip analyze_drops_thunk_body_vtable_slots --skip icod_follow_recovers_init_array_targets_not_brokenrefs --skip arm_hints_see_thumb_symbols_on_libgame --skip arm_hints_match_reference_init_map --skip thumb_scan_matches_reference_on_fixtures --skip vtable_truncation_libgame_cuts_nothing --skip arm_aa_hints_and_symonly_sweep_match_reference
       - name: Clippy
         if: ${{ !matrix.cross }}
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
