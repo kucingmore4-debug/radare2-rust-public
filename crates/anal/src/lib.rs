@@ -1928,6 +1928,293 @@ fn dedup_calls(mut out: Vec<(u64, bool)>) -> Vec<(u64, bool)> {
     out
 }
 
+/// The reference's `fcn_walk` return value for one AArch64 function
+/// walk, as [`aarch64_walk_end`] replays it (round 71).
+///
+/// This is the completes-gate (gate (a)) of the jump-table
+/// case-function mechanism: a case target becomes a reference
+/// function iff the dispatch-owning walk returns [`Aarch64WalkEnd::End`]
+/// so its CODE refs are followed (`__core_anal_fcn`, `canal.c`).
+/// `Error` is the `refs-skipped` path (`R_ANAL_RET_ERROR`, the
+/// reference's refs are followed only with `anal.brokenrefs=true`);
+/// `Nop` is the silent `fcnlen == 0` path: a block ending in an
+/// AArch64 indirect branch (`br`, the jump-table dispatch itself)
+/// ends with `R_ANAL_RET_NOP` (`libr/anal/fcn.c`, the arm64
+/// UJMP/RJMP arm), and when that exit runs last the whole walk
+/// returns 0 and `__core_anal_fcn` takes the error path without
+/// logging either branch. Round 70's instrumented runs prove the
+/// three outcomes on arm64 libcocos (1 follow, 9 skip, 6 neither);
+/// this simulation reproduces all 16 from our own disassembly
+/// (`docs/round71/measure_gate.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aarch64WalkEnd {
+    End,
+    Error,
+    Nop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A64Succ {
+    Addr(u64),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum A64Exit {
+    End,
+    Error,
+    Nop,
+    Inherit(Vec<A64Succ>),
+}
+
+#[derive(Debug, Clone)]
+struct A64Block {
+    intervals: Vec<(u64, u64)>,
+    exit: A64Exit,
+}
+
+struct A64Cur {
+    start: u64,
+    intervals: Vec<(u64, u64)>,
+    overlapped: bool,
+}
+
+fn a64_record(blocks: &mut FxMap<A64Block>, cur: &mut Option<A64Cur>, exit: A64Exit) {
+    if let Some(cur) = cur.take() {
+        blocks.entry(cur.start).or_insert(A64Block {
+            intervals: cur.intervals,
+            exit,
+        });
+    }
+}
+
+/// Replay of [`walk_broken`] over AArch64 blocks, returning the
+/// walk's last return value instead of just whether it failed: an
+/// `Enter` for an already-decoded address assigns `Error`; an
+/// `Enter` for an address the walk never scanned is clean (`End`,
+/// the walk's own range bounds it); a non-inherit `Exit` overwrites
+/// the last value with its own (`End`, `Error`, or `Nop`).
+fn a64_walk_last_ret(blocks: &FxMap<A64Block>, entry: u64) -> Aarch64WalkEnd {
+    enum Frame {
+        Enter(u64),
+        EnterInvalid,
+        Exit { inherit: bool, ret: Aarch64WalkEnd },
+    }
+    fn contains(decoded: &[(u64, u64)], addr: u64) -> bool {
+        let i = decoded.partition_point(|(s, _)| *s <= addr);
+        i > 0 && addr < decoded[i - 1].1
+    }
+    let mut last = Aarch64WalkEnd::End;
+    let mut frames = vec![Frame::Enter(entry)];
+    let mut simulated: FxSet = FxSet::default();
+    let mut decoded: Vec<(u64, u64)> = Vec::new();
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::EnterInvalid => last = Aarch64WalkEnd::Error,
+            Frame::Enter(addr) => {
+                if simulated.contains(&addr) || contains(&decoded, addr) {
+                    last = Aarch64WalkEnd::Error;
+                    continue;
+                }
+                let Some(block) = blocks.get(&addr) else {
+                    last = Aarch64WalkEnd::End;
+                    continue;
+                };
+                simulated.insert(addr);
+                if !block.intervals.is_empty() {
+                    decoded.extend_from_slice(&block.intervals);
+                    decoded = merge_intervals(std::mem::take(&mut decoded));
+                }
+                match &block.exit {
+                    A64Exit::End => frames.push(Frame::Exit {
+                        inherit: false,
+                        ret: Aarch64WalkEnd::End,
+                    }),
+                    A64Exit::Error => frames.push(Frame::Exit {
+                        inherit: false,
+                        ret: Aarch64WalkEnd::Error,
+                    }),
+                    A64Exit::Nop => frames.push(Frame::Exit {
+                        inherit: false,
+                        ret: Aarch64WalkEnd::Nop,
+                    }),
+                    A64Exit::Inherit(succs) => {
+                        frames.push(Frame::Exit {
+                            inherit: true,
+                            ret: Aarch64WalkEnd::End,
+                        });
+                        for succ in succs.iter().rev() {
+                            match succ {
+                                A64Succ::Addr(a) => frames.push(Frame::Enter(*a)),
+                                A64Succ::Invalid => frames.push(Frame::EnterInvalid),
+                            }
+                        }
+                    }
+                }
+            }
+            Frame::Exit { inherit, ret } => {
+                if !inherit {
+                    last = ret;
+                }
+            }
+        }
+    }
+    last
+}
+
+/// AArch64 port of the [`arm_walk`] frame-machine simulation: scan
+/// the blocks reachable from `start` (following direct branches,
+/// deferring both successors of a conditional branch jump-first,
+/// stopping at a return, an indirect branch, an undecodable word,
+/// or `stop_at`) and replay the reference's `fcn_walk` over them,
+/// returning the walk's last return value (see [`Aarch64WalkEnd`]).
+///
+/// Differences from [`arm_walk`] are AArch64-only: fixed 4-byte
+/// instructions, no mode flips, no literal-pool refs, and no
+/// per-instruction cap. Decoding is one instruction at a time via
+/// `disassemble_one_flow`, which is exact for AArch64 (no IT-block
+/// state, unlike the ARM stream cursor). `stop_at` bounds the walk:
+/// pass the next known function for the conservative bound, or the
+/// section end for the unbounded walk — the 16-site gate table is
+/// the same under both (`docs/round71/measure_gate.py`). The walk
+/// does NOT model the reference's already-claimed-code bound: a
+/// covering walk that would cross a function the reference analyzed
+/// earlier (an earlier-seed symbol, `anal.symsort` defaults to
+/// bin order) ends `Error` there in the reference but `End` here,
+/// so callers using this as the completes-gate must block the walk
+/// at earlier-seed symbol starts first (the R-C rule).
+pub fn aarch64_walk_end(bytes: &[u8], base: u64, start: u64, stop_at: u64) -> Aarch64WalkEnd {
+    let mut blocks: FxMap<A64Block> = FxMap::default();
+    if bytes.is_empty() || start < base || start >= stop_at {
+        return Aarch64WalkEnd::End;
+    }
+    let end = base + bytes.len() as u64;
+    let stop_at = stop_at.min(end);
+    if start >= stop_at {
+        return Aarch64WalkEnd::End;
+    }
+    let Ok(dis) = Disassembler::new(Arch::Aarch64) else {
+        return Aarch64WalkEnd::End;
+    };
+    let mut work: Vec<u64> = vec![start];
+    let mut walked: FxSet = FxSet::default();
+    let mut seen: FxSet = FxSet::default();
+    while let Some(mut addr) = work.pop() {
+        if !walked.insert(addr) {
+            continue;
+        }
+        if seen.contains(&addr) {
+            blocks.entry(addr).or_insert(A64Block {
+                intervals: Vec::new(),
+                exit: A64Exit::Error,
+            });
+            continue;
+        }
+        let mut cur: Option<A64Cur> = Some(A64Cur {
+            start: addr,
+            intervals: Vec::new(),
+            overlapped: false,
+        });
+        while addr < stop_at {
+            let fresh = !seen.contains(&addr);
+            if !fresh && let Some(c) = cur.as_mut() {
+                c.overlapped = true;
+            }
+            let off = (addr - base) as usize;
+            if off >= bytes.len() {
+                break;
+            }
+            let chunk = &bytes[off..(off + 4).min(bytes.len())];
+            let Ok(Some(insn)) = dis.disassemble_one_flow(chunk, addr) else {
+                break;
+            };
+            seen.insert(addr);
+            let next = addr + if insn.size == 0 { 4 } else { insn.size as u64 };
+            let overlapped = cur.as_ref().map(|c| c.overlapped).unwrap_or(false);
+            if fresh
+                && !overlapped
+                && let Some(c) = cur.as_mut()
+            {
+                c.intervals.push((addr, next));
+            }
+            match insn.ty {
+                InsnType::Call => {
+                    addr = next;
+                }
+                InsnType::Jcc => {
+                    let jump = match insn.branch_target {
+                        Some(t) if t >= base && t < stop_at => A64Succ::Addr(t),
+                        _ => A64Succ::Invalid,
+                    };
+                    a64_record(
+                        &mut blocks,
+                        &mut cur,
+                        A64Exit::Inherit(vec![jump, A64Succ::Addr(next)]),
+                    );
+                    if next < stop_at && !walked.contains(&next) {
+                        work.push(next);
+                    }
+                    if let Some(t) = insn.branch_target
+                        && t >= base
+                        && t < stop_at
+                        && !walked.contains(&t)
+                    {
+                        work.push(t);
+                    }
+                    break;
+                }
+                InsnType::Jmp => {
+                    match insn.branch_target {
+                        Some(t) if !insn.conditional && t >= base && t < stop_at => {
+                            if !walked.contains(&t) {
+                                work.push(t);
+                            }
+                            a64_record(
+                                &mut blocks,
+                                &mut cur,
+                                A64Exit::Inherit(vec![A64Succ::Addr(t)]),
+                            );
+                            break;
+                        }
+                        _ if insn.conditional => {
+                            a64_record(&mut blocks, &mut cur, A64Exit::End);
+                            if next < stop_at && !walked.contains(&next) {
+                                work.push(next);
+                            }
+                            break;
+                        }
+                        _ => {
+                            // No direct target: an indirect branch
+                            // (`br`). The reference ends the block
+                            // with R_ANAL_RET_NOP, not END.
+                            a64_record(&mut blocks, &mut cur, A64Exit::Nop);
+                            break;
+                        }
+                    }
+                }
+                InsnType::Ret if insn.conditional => {
+                    a64_record(
+                        &mut blocks,
+                        &mut cur,
+                        A64Exit::Inherit(vec![A64Succ::Addr(next)]),
+                    );
+                    if next < stop_at && !walked.contains(&next) {
+                        work.push(next);
+                    }
+                    break;
+                }
+                InsnType::Ret => {
+                    a64_record(&mut blocks, &mut cur, A64Exit::End);
+                    break;
+                }
+                _ => addr = next,
+            }
+        }
+        a64_record(&mut blocks, &mut cur, A64Exit::End);
+    }
+    a64_walk_last_ret(&blocks, start)
+}
+
 /// Outcome of the ARM/Thumb mode-switch scan: the merged hint map
 /// (initial hints plus every hint the scan wrote, sorted by address)
 /// and the number of hint writes the scan made, including writes that
@@ -3348,6 +3635,83 @@ mod tests {
         ];
         let walk = arm_expand_calls_full(&bytes, 0x1000, 0x1000, true, 0x1014, usize::MAX);
         assert!(!walk.broken);
+    }
+
+    // Round 71: AArch64 walk-end tests. Bytes are hand-encoded
+    // little-endian AArch64 (verified against our rasm2 -a arm64):
+    // nop 1f 20 03 d5, ret c0 03 5f d6, br x0 00 00 1f d6,
+    // cbz x0, #T 0xB4000000 | (((T-pc)/4) << 5), b.ne #T
+    // 0x54000000 | (((T-pc)/4) << 5) | 1, b #T
+    // 0x14000000 | ((T-pc)/4 & 0x3ffffff).
+    fn a64(bytes: &[u8], stop_at: u64) -> Aarch64WalkEnd {
+        aarch64_walk_end(bytes, 0x1000, 0x1000, stop_at)
+    }
+
+    #[test]
+    fn a64_walk_straight_line_ret_is_end() {
+        // nop; nop; ret — no revisit, the walk completes.
+        let bytes: Vec<u8> = vec![
+            0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6,
+        ];
+        assert_eq!(a64(&bytes, 0x100c), Aarch64WalkEnd::End);
+    }
+
+    #[test]
+    fn a64_walk_br_block_is_nop() {
+        // nop; br x0 — the block ends in an indirect branch, so the
+        // walk returns R_ANAL_RET_NOP: the neither-line sites' exit.
+        let bytes: Vec<u8> = vec![0x1f, 0x20, 0x03, 0xd5, 0x00, 0x00, 0x1f, 0xd6];
+        assert_eq!(a64(&bytes, 0x1008), Aarch64WalkEnd::Nop);
+    }
+
+    #[test]
+    fn a64_walk_br_nop_rescued_by_ret_is_end() {
+        // The good-site caller shape: the dispatch block is the
+        // conditional branch's jump target and the fall-through
+        // returns, so the ret exit runs after the NOP exit and the
+        // walk ends END. 0x1000 cbz x0, 0x100c; 0x1004 ret;
+        // 0x1008 nop; 0x100c br x0.
+        let bytes: Vec<u8> = vec![
+            0x60, 0x00, 0x00, 0xb4, 0xc0, 0x03, 0x5f, 0xd6, 0x1f, 0x20, 0x03, 0xd5, 0x00, 0x00,
+            0x1f, 0xd6,
+        ];
+        assert_eq!(a64(&bytes, 0x1010), Aarch64WalkEnd::End);
+    }
+
+    #[test]
+    fn a64_walk_br_nop_as_last_successor_is_nop() {
+        // The neither-site shape: the dispatch block is the
+        // fall-through, so its NOP exit runs last. 0x1000 cbz x0,
+        // 0x100c; 0x1004 br x0; 0x1008 nop; 0x100c ret.
+        let bytes: Vec<u8> = vec![
+            0x60, 0x00, 0x00, 0xb4, 0x00, 0x00, 0x1f, 0xd6, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03,
+            0x5f, 0xd6,
+        ];
+        assert_eq!(a64(&bytes, 0x1010), Aarch64WalkEnd::Nop);
+    }
+
+    #[test]
+    fn a64_walk_loop_back_edge_as_last_successor_is_error() {
+        // Mirror of the ARM test: 0x1000 nop; 0x1004 b.ne 0x1004;
+        // 0x1008 b 0x1004. The back-edge error is the last
+        // successor's result, so the walk ends ERROR.
+        let bytes: Vec<u8> = vec![
+            0x1f, 0x20, 0x03, 0xd5, 0x01, 0x00, 0x00, 0x54, 0xff, 0xff, 0xff, 0x17,
+        ];
+        assert_eq!(a64(&bytes, 0x100c), Aarch64WalkEnd::Error);
+    }
+
+    #[test]
+    fn a64_walk_duplicate_target_rescued_by_ret_is_end() {
+        // Mirror of the ARM test: two conditional branches to the
+        // same target, rescued by the ret-ending fall-through.
+        // 0x1000 cbz x0, 0x1010; 0x1004 cbz x0, 0x1010; 0x1008 ret;
+        // 0x100c nop; 0x1010 ret.
+        let bytes: Vec<u8> = vec![
+            0x80, 0x00, 0x00, 0xb4, 0x60, 0x00, 0x00, 0xb4, 0xc0, 0x03, 0x5f, 0xd6, 0x1f, 0x20,
+            0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6,
+        ];
+        assert_eq!(a64(&bytes, 0x1014), Aarch64WalkEnd::End);
     }
 
     #[test]

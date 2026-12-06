@@ -2,6 +2,38 @@
 
 > Rounds 23 and older are archived in [status-archive.md](status-archive.md).
 
+## Round 71 — coordinator (2026-12-06)
+
+- Local HEAD `df349b7` + round-71 work (uncommitted at write time),
+  parity **346/558** (CHIP-8 disassembly probe 65536/65536 vs
+  reference, decode-only plugin, no code change; see
+  `docs/round71/parity.md`). Lib tests **537 pass** (was 531; +6
+  new AArch64 walk-end tests), fmt clean, clippy 0 warnings.
+- Differential: local only; symdiff unchanged **2,579** (224 / 425 /
+  1286 / 644), verified by byte-identical `aaa; afl` output vs
+  round 70 on all four fixtures. Last verified full headline
+  remains **114/120** (round 26); reference `aaa` on libUE4 not
+  run locally (known timeout). See `docs/round71/differential.md`.
+- **Predictor found (round 70's lead):** an AArch64 port of the
+  reference `fcn_walk` frame machine, landed as
+  `aarch64_walk_end()` in `crates/anal`, predicts gate (a) on all
+  16 fired sites — 1 follow (caller 0x21b402c `END`), 9 skip
+  (switchfn `ERROR`), 6 neither (switchfn `NOP`; patch 3 proves
+  they exit via `fcnlen == 0` because a `br`-ending block returns
+  `R_ANAL_RET_NOP`). R-C (seed-order-aware gate) measured on our
+  computed targets: **GOOD 25 BAD 0 net +25**. Firing itself is
+  NOT landed (needs the jump-table resolution port) — round 72.
+  See `docs/round71/analysis.md`.
+- Benchmarks: ratios vs round-28 reference legs **69.8x / 50.1x /
+  51.5x / 20.7x** (libUE4 ref not run, times out), flat within
+  noise vs round 70, RSS flat. See `docs/round71/benchmarks.md`.
+- Private repo remains unpushed; differential local only; public
+  code-only mirror synced after the round (free CI monitored).
+- Next (round 72): port reference arm64 jump-table resolution,
+  wire `aarch64_walk_end` with R-C seed-order blocking as gate
+  (a), fire R6 in `aaa`, verify full differential (expect symdiff
+  2579 → 2554). Local differential only; sync public mirror after.
+
 ## Round 36 — coordinator (2026-12-05)
 
 - Local HEAD `998244e` (code), parity **274/558** (v810/

@@ -1997,3 +1997,25 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   9 skip, 6 neither) before landing anything. If the predictor
   search stalls, instrument the walk-end reason for the 6
   neither-line sites' dispatch owners.
+- Round 71: the completes-gate predictor is an AArch64 port of the
+  reference `fcn_walk` frame machine (`aarch64_walk_end()`,
+  `crates/anal/src/lib.rs`): a block ending in an indirect branch
+  (`br`) returns `R_ANAL_RET_NOP` (0), and the walk's LAST exit
+  value is the gate. Validated 16/16 on arm64 libcocos (1 follow /
+  9 skip / 6 neither); patch 3 proves the 6 neither sites exit
+  via `fcnlen == 0` after reaching full size. The gate must be
+  evaluated on the dispatch-OWNING walk, which for the good site
+  is the CALLER (0x21b402c), not the switchfn (0x21b40f4, NOP).
+  Seed order matters: walks are blocked at earlier-seed SYMBOL
+  starts (bin order, `anal.symsort` defaults to 0); non-symbol
+  starts never block. R-C (seed-order-aware) measures GOOD 25 BAD
+  0 net +25 on our computed R5 targets; the naive any-END rule
+  (R-B) is +23 with 2 BAD at 0x19d823c (getThrustPoint false
+  positive) — do not land R-B without seed-order blocking.
+  R6 firing itself is deferred to round 72: it needs the
+  reference arm64 jump-table resolution ported first (our crates
+  have no jump-table resolution code at all).
+- Round 71: CHIP-8 parity landed by exhaustive probe only
+  (65536/65536 vs reference `rasm2 -a chip8 -d`); the plugin is
+  decode-only in the reference and our fallback decoder already
+  ports it, so no code changed. Parity 345 -> 346/558.
