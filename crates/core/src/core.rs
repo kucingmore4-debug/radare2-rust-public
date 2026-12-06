@@ -773,6 +773,14 @@ impl Core {
             .plt
             .as_ref()
             .map(|p| (p.start, p.start + p.head + p.entry * p.stubs.len() as u64));
+        // Noreturn targets for the sweep: a call to one never falls
+        // through, so the strong prologue right after it starts a new
+        // function (round 67: arm64 libcocos `bl imp.exit` at
+        // 0x23007d8, then `stp x29, x30` at 0x23007dc). Computed once
+        // here and reused by `drop_shadowed_functions` below, which
+        // already builds the same set from the same symbols.
+        let noreturn =
+            r2anal::demangle::noreturn_addrs(bin.symbols.iter().map(|s| (s.addr, s.name.as_str())));
         if arch == r2arch::Arch::Arm {
             // 32-bit ARM is reachability-only in the reference: its
             // prelude search runs only for 64-bit ARM, so there is
@@ -811,9 +819,14 @@ impl Core {
                         &owned
                     }
                 };
-                let Ok((funcs, calls, _)) =
-                    r2anal::analyze_summary_with_calls(data, arch, self.endian(), *addr, false)
-                else {
+                let Ok((funcs, calls, _)) = r2anal::analyze_summary_with_calls(
+                    data,
+                    arch,
+                    self.endian(),
+                    *addr,
+                    false,
+                    &noreturn,
+                ) else {
                     continue;
                 };
                 call_targets.extend(calls);

@@ -1822,3 +1822,40 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `#[allow(dead_code)]` items).
 - Reference `rasm2` cannot assemble arc (no encode callback),
   so the assembler-plugin `arc` parity line stays `[ ]`.
+
+## Round 67 decisions (2026-12-06)
+
+- `noreturn_addrs` (`crates/anal/src/demangle.rs`) strips a leading
+  `imp.` prefix before matching: PLT import stubs are named
+  `imp.<name>` (e.g. `imp.exit` at 0x2416420 on arm64 libcocos), and
+  a `bl` to one is a call to the import. This matches the stated
+  intent in `crates/anal/src/lib.rs:2662` (the noreturn set holds
+  "their PLT stubs for imports"). It also feeds
+  `is_shadowed_start`, which now correctly treats `bl imp.exit` as
+  non-fall-through.
+- A call to a noreturn function is a terminator for the sweep:
+  `find_starts_short` now fires the Ret/Jmp+13 first-prologue scan
+  and the strong-prologue-at-a-boundary rule after a noreturn call
+  too. The noreturn set is plumbed through
+  `analyze_summary_with_calls` (new `noreturn` parameter) from
+  `analyze_all`, which computes it once from the symbol table.
+  Measured: symdiff 2581 → 2579 (+2 on arm64 libcocos, 0x23007dc
+  and 0x2117f0c, zero over-fire); armeabi byte-identical; arm64
+  libgame address set identical, three extents tightened at
+  noreturn calls.
+- The +4 Thn-thunk discriminator is an honest non-landing: the
+  af-name (plain vs synthetic/flag) IS the discriminator, but no
+  computable proxy was found — duplicate-key + flip-shape
+  over-fires 59x, symbol size 34x false positives. Do not retry
+  the +4 flip / name-collision drop without a new discriminator
+  idea. (Full investigation in `docs/round67/analysis.md`.)
+- Plain-stp + x29-setup (`0x1cd6498`, `0x1fd856c`) is a measured
+  non-landing as a flag change: the sweep never reaches those
+  addresses (mid-stream after a returning `bl`), so it needs
+  orphan-region `aap` semantics, not a prologue flag.
+- `ldp` is an epilogue, not a `stp`: a blast-radius check that
+  matches `ldp x29,x30,[sp],#0x10` as a prologue (top-bits mask
+  including 0xa8c00000) is wrong — that word is a `b.eq` target
+  inside a switch on arm64 libgame, not a new function. The
+  correct stp forms are 0xa9000000 / 0xa9800000 / 0xa8000000
+  (bit 22 = load/store).

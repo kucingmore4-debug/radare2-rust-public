@@ -335,7 +335,15 @@ pub fn analyze_summary(
     endian: Endian,
     base: u64,
 ) -> Result<Vec<(u64, u64)>> {
-    analyze_summary_with_calls(bytes, arch, endian, base, false).map(|(fns, _, _)| fns)
+    analyze_summary_with_calls(
+        bytes,
+        arch,
+        endian,
+        base,
+        false,
+        &std::collections::HashSet::new(),
+    )
+    .map(|(fns, _, _)| fns)
 }
 
 /// (function address/size pairs, direct call targets)
@@ -360,6 +368,7 @@ pub fn analyze_summary_with_calls(
     endian: Endian,
     base: u64,
     collect_jumps: bool,
+    noreturn: &std::collections::HashSet<u64>,
 ) -> Result<SummaryWithCalls> {
     if bytes.is_empty() {
         return Err(Error::EmptyInput);
@@ -369,7 +378,7 @@ pub fn analyze_summary_with_calls(
     if insns.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    let mut starts = find_starts_short(&insns, bytes, base, arch);
+    let mut starts = find_starts_short(&insns, bytes, base, arch, noreturn);
     starts.retain(|a| *a >= base && *a < base + bytes.len() as u64);
     let end = base + bytes.len() as u64;
     let mut calls: Vec<u64> = insns
@@ -2462,7 +2471,13 @@ pub fn vtable_names(
     out
 }
 
-fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch: Arch) -> Vec<u64> {
+fn find_starts_short(
+    insns: &[r2arch::ShortInsn],
+    bytes: &[u8],
+    base: u64,
+    arch: Arch,
+    noreturn: &std::collections::HashSet<u64>,
+) -> Vec<u64> {
     use r2arch::InsnType;
     let mut starts = BTreeSet::new();
     starts.insert(base);
@@ -2501,7 +2516,20 @@ fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch:
         // The function starts at the first prologue, walked back over
         // prologue prefixes (`sub sp`, a PC-relative load) so a
         // two-instruction prologue is not split at its second half.
-        if insn.ty == InsnType::Ret || insn.ty == InsnType::Jmp {
+        // A call to a noreturn function is a terminator too: it
+        // never falls through, so the reference's function ends at
+        // the call and the next prologue starts a new function
+        // (round 67: arm64 libcocos `bl imp.exit` at 0x23007d8, then
+        // `stp x29, x30` at 0x23007dc — the reference lists it, the
+        // sweep missed it because a `bl` is not a `Ret`/`Jmp`).
+        // Measured: 1,986 such sites on arm64 libcocos, 1,985
+        // already starts, exactly one new (0x23007dc); 41 on arm64
+        // libgame, all already starts — no over-fire.
+        if insn.ty == InsnType::Ret
+            || insn.ty == InsnType::Jmp
+            || (insn.ty == InsnType::Call
+                && insn.branch_target.is_some_and(|t| noreturn.contains(&t)))
+        {
             let end = (i + 13).min(insns.len());
             let mut found = None;
             for (j, next) in insns[i + 1..end].iter().enumerate() {
@@ -2527,11 +2555,17 @@ fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch:
     // section start, right after a terminator, or after zero padding.
     // Mid-function saves (the second half of a split prologue,
     // shrink-wrapped saves) are not starts; when they really do start
-    // a function the rules above find them.
+    // a function the rules above find them. A call to a noreturn
+    // function is a terminator here too (round 67, same `bl
+    // imp.exit` / `stp x29, x30` case as above).
     for (i, insn) in insns.iter().enumerate() {
         if insn.strong_prologue
             && (i == 0
                 || matches!(insns[i - 1].ty, InsnType::Ret | InsnType::Jmp)
+                || (insns[i - 1].ty == InsnType::Call
+                    && insns[i - 1]
+                        .branch_target
+                        .is_some_and(|t| noreturn.contains(&t)))
                 || is_zero_bytes(
                     bytes,
                     base,
@@ -2796,9 +2830,15 @@ mod tests {
             0xd65f_03c0,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (fns, _, _) =
-            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
-                .unwrap();
+        let (fns, _, _) = analyze_summary_with_calls(
+            &bytes,
+            Arch::Aarch64,
+            Endian::Little,
+            0x1000,
+            false,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
         let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
         assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
         assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
@@ -2818,9 +2858,15 @@ mod tests {
             0xd65f_03c0, // ret
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (fns, _, _) =
-            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
-                .unwrap();
+        let (fns, _, _) = analyze_summary_with_calls(
+            &bytes,
+            Arch::Aarch64,
+            Endian::Little,
+            0x1000,
+            false,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
         let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
         assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
         assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
@@ -2843,12 +2889,56 @@ mod tests {
             0xd65f_03c0,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (fns, _, _) =
-            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
-                .unwrap();
+        let (fns, _, _) = analyze_summary_with_calls(
+            &bytes,
+            Arch::Aarch64,
+            Endian::Little,
+            0x1000,
+            false,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
         let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
         assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
         assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
+    }
+
+    #[test]
+    fn aarch64_noreturn_call_starts_next_prologue() {
+        // Round 67: a call to a noreturn function never falls
+        // through, so the strong prologue right after it starts a
+        // new function (`bl imp.exit` at 0x23007d8, then `stp x29,
+        // x30` at 0x23007dc on arm64 libcocos — the reference lists
+        // it, the sweep missed it because a `bl` is not a
+        // `Ret`/`Jmp`). A call to a returning function does not
+        // start one: the prologue after it is mid-stream. (The
+        // `mov` between the two calls matters: a `ret` there would
+        // make the second `stp` a start through the pre-existing
+        // after-`ret` rule instead.)
+        let words: [u32; 8] = [
+            0x9400_0006, // bl 0x1018 (noreturn)
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]! at 0x1004
+            0xaa01_03e0, // mov x0, x1
+            0x9400_0004, // bl 0x101c (returning)
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]! at 0x1010
+            0xd65f_03c0, // ret
+            0xd65f_03c0, // 0x1018: ret (noreturn target)
+            0xd65f_03c0, // 0x101c: ret (returning target)
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let noreturn: std::collections::HashSet<u64> = [0x1018].into_iter().collect();
+        let (fns, _, _) = analyze_summary_with_calls(
+            &bytes,
+            Arch::Aarch64,
+            Endian::Little,
+            0x1000,
+            false,
+            &noreturn,
+        )
+        .unwrap();
+        let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
+        assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
+        assert!(!addrs.contains(&0x1010), "starts: {addrs:x?}");
     }
 
     #[test]
@@ -2871,9 +2961,15 @@ mod tests {
             0xd65f_03c0, // 0x1020: ret
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (_, _, jumps) =
-            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, true)
-                .unwrap();
+        let (_, _, jumps) = analyze_summary_with_calls(
+            &bytes,
+            Arch::Aarch64,
+            Endian::Little,
+            0x1000,
+            true,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(jumps, vec![0x1010], "jumps: {jumps:x?}");
     }
 

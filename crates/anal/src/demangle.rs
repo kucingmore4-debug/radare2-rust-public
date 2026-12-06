@@ -275,6 +275,12 @@ where
         if addr == 0 {
             continue;
         }
+        // PLT import stubs are named `imp.<name>` (e.g. `imp.exit` at
+        // 0x2416420 on arm64 libcocos); a `bl` to one is a call to the
+        // import, so strip the prefix before matching. Round 67: the
+        // `bl imp.exit` at 0x23007d8 was missed, so the strong
+        // prologue at 0x23007dc was never a start.
+        let name = name.strip_prefix("imp.").unwrap_or(name);
         let Some(dem) = demangle(name) else {
             // Unmangled C names (`exit`, `__cxa_throw`) match as-is.
             if NORETURN.contains(&name) {
@@ -715,6 +721,24 @@ mod tests {
         assert!(addrs.contains(&0x1040));
         assert!(!addrs.contains(&0x1050));
         assert!(!addrs.contains(&0x0));
+    }
+
+    #[test]
+    fn noreturn_addrs_matches_imp_prefixed_plt_stubs() {
+        // Round 67: PLT stubs are named `imp.<name>`; a `bl` to one
+        // is a call to the import, so `imp.exit` and `imp.abort`
+        // are noreturn but `imp.malloc` is not.
+        let syms: Vec<(u64, &str)> = vec![
+            (0x1000, "imp.exit"),
+            (0x1010, "imp.abort"),
+            (0x1020, "imp.malloc"),
+            (0x1030, "imp.__cxa_throw"),
+        ];
+        let addrs = noreturn_addrs(syms);
+        assert!(addrs.contains(&0x1000));
+        assert!(addrs.contains(&0x1010));
+        assert!(!addrs.contains(&0x1020));
+        assert!(addrs.contains(&0x1030));
     }
 
     #[test]
