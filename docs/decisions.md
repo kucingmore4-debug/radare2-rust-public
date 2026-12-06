@@ -1902,3 +1902,46 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `.text`-relative table offset that missed `.rodata` tables
   (capstone also prints the extended register as `x11`, not
   `w11` — match by register number).
+
+## Round 69 decisions (2026-12-06)
+
+- No code landed: the case-function creator was isolated by
+  bisection to the reference's `cmd_aa` (symbol-table order +
+  call-following), and the order-sensitive rule it implies
+  (R5: case target inside a function registered before the
+  switch function is analyzed) was measured offline as GOOD 25
+  BAD 168, net −143 — do not land as modeled. Differential
+  stays symdiff 2579, verified by a fresh local `aaa; afl` run
+  byte-identical to round 67 on all four fixtures.
+- Ruled out by bisection (all measured, not just read):
+  `anal.calls=false` (byte-identical to `aa`), `afva@@F`,
+  `aac`/`aar`/`avrr`/`af @@ method.*`/`aap`/`aaef`, `dL esil`,
+  plugin PRE_ANALYSIS hooks, and the jacuzzi tail
+  (`flag_every_function` + noreturn propagation) — plain `aa`
+  already creates all 24 case functions, so none of the
+  post-`aa` steps can be the creator. The only PRE_ANALYSIS
+  plugins are `jni` (sdb only) and `thumb` (ineligible at
+  64-bit).
+- Order-dependence proved with two-function runs on the
+  reference: `af @ performPurchase; af @ caller` creates 9
+  case functions (exactly the targets inside performPurchase),
+  while caller-first creates 0; switch-alone and caller-alone
+  create 0. The 24 in full `aa` are 15 inside `forceUpdate`
+  (symbol index 30791) + 9 inside `performPurchase` (2824),
+  both analyzed before the caller (31164) in symbol-table
+  order.
+- `case.*` flags exist for bad sites too (verified with
+  `af @@ sym.*; f~case.…`): the switches resolve everywhere,
+  so the split gate is downstream in CODE-ref following /
+  block ownership, not in table resolution. Round 70 lead:
+  instrument the reference's `r_core_anal_fcn` decisions for
+  the 16 fired sites rather than re-measuring address-level
+  proxies.
+- Trap: never name a measurement script after a stdlib module
+  it imports. `docs/round69/bisect.py` shadowed stdlib
+  `bisect` for `measure3.py` (script dir is `sys.path[0]`),
+  so every launch of the measurement re-ran the bisection
+  instead. Renamed to `bisect_ref.py`; `bisect` resolves to
+  the stdlib again. The replays re-confirmed phase-1 results
+  and were harmless apart from one truncated evidence file,
+  re-run cleanly afterwards.
