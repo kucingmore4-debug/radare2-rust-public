@@ -114,7 +114,7 @@ fn binutils_assemble(
 }
 
 fn parse_num(text: &str) -> Result<i64> {
-    let t = text.trim().trim_start_matches('#');
+    let t = text.trim().trim_start_matches('#').trim_start_matches('+');
     let (neg, t) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t),
@@ -202,6 +202,279 @@ fn rex(w: bool, r: bool, b: bool) -> u8 {
 
 fn modrm_reg_rm(reg: usize, rm: usize) -> u8 {
     0xc0 | (((reg & 7) as u8) << 3) | ((rm & 7) as u8)
+}
+
+/// A memory operand `[base]`, `[base+disp]`, `[base-disp]` or
+/// `[rip+disp]`. Only a single base register plus displacement is
+/// supported (no scaled index); that covers the forms the x86.nz
+/// probe exercises.
+#[derive(Clone, Copy, Debug)]
+enum X86MemBase {
+    Reg(usize),
+    Rip,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct X86Mem {
+    base: X86MemBase,
+    disp: i64,
+}
+
+fn parse_x86_mem(text: &str) -> Option<X86Mem> {
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let inner = inner.trim();
+    // `[rip+0x10]`, `[rip-8]`, `[rip]`
+    if let Some(rest) = inner.strip_prefix("rip") {
+        let disp = parse_mem_disp(rest)?;
+        return Some(X86Mem {
+            base: X86MemBase::Rip,
+            disp,
+        });
+    }
+    // `[rbx]`, `[rbx+8]`, `[rax-0x10]`, `[r8+0x28]`
+    let (reg_part, disp_part) = match inner.find(['+', '-']) {
+        Some(i) => (&inner[..i], Some(&inner[i..])),
+        None => (inner, None),
+    };
+    let (idx, _) = parse_reg_x86(reg_part.trim()).ok()?;
+    let disp = match disp_part {
+        Some(d) => parse_mem_disp(d)?,
+        None => 0,
+    };
+    Some(X86Mem {
+        base: X86MemBase::Reg(idx),
+        disp,
+    })
+}
+
+fn parse_mem_disp(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Some(0);
+    }
+    parse_num(t).ok()
+}
+
+/// One operand of an x86 instruction: a register, a memory operand,
+/// or an immediate.
+#[derive(Clone, Copy, Debug)]
+enum X86Op {
+    Reg(usize, usize),
+    Mem(X86Mem),
+    Imm(i64),
+}
+
+fn parse_x86_op(text: &str) -> Result<X86Op> {
+    let t = text.trim();
+    if t.starts_with('[') {
+        return parse_x86_mem(t)
+            .map(X86Op::Mem)
+            .ok_or_else(|| Error::Assemble(format!("bad memory operand `{}`", text)));
+    }
+    if let Ok((idx, size)) = parse_reg_x86(t) {
+        return Ok(X86Op::Reg(idx, size));
+    }
+    Ok(X86Op::Imm(parse_num(t)?))
+}
+
+/// Prefix bytes (0x66 and/or REX) for a ModRM instruction with
+/// operand size `size`, reg field `reg` and r/m register `rm`
+/// (a register operand, or the base register of a memory operand;
+/// `None` for RIP-relative). A REX is emitted when the operand is
+/// 64-bit, when either register is extended (r8-r15), and — for
+/// 8-bit operands — when a low-byte register that needs REX
+/// (spl/bpl/sil/dil) is involved.
+fn x86_prefixes(size: usize, reg: usize, rm: Option<usize>) -> Vec<u8> {
+    let mut out = vec![];
+    if size == 2 {
+        out.push(0x66);
+    }
+    let need_rex = size == 8
+        || reg >= 8
+        || rm.is_some_and(|r| r >= 8)
+        || (size == 1 && (reg >= 4 || rm.is_some_and(|r| r >= 4)));
+    if need_rex {
+        out.push(rex(size == 8, reg >= 8, rm.is_some_and(|r| r >= 8)));
+    }
+    out
+}
+
+/// The ModRM byte plus any SIB/disp bytes for an r/m operand that is
+/// a register (`X86Op::Reg`) or memory (`X86Op::Mem`), with the given
+/// reg field. For RIP-relative the displacement is the value as
+/// written (nzasm emits it verbatim, no PC adjustment).
+fn x86_modrm(reg: usize, rm: X86Op) -> Result<Vec<u8>> {
+    match rm {
+        X86Op::Reg(idx, _) => Ok(vec![modrm_reg_rm(reg, idx)]),
+        X86Op::Mem(mem) => Ok(x86_modrm_mem(reg, mem)),
+        X86Op::Imm(_) => Err(Error::Assemble("immediate cannot be an r/m operand".into())),
+    }
+}
+
+fn x86_modrm_mem(reg: usize, mem: X86Mem) -> Vec<u8> {
+    let reg_field = ((reg & 7) as u8) << 3;
+    match mem.base {
+        X86MemBase::Rip => {
+            let mut out = vec![reg_field | 0x05];
+            out.extend_from_slice(&(mem.disp as i32).to_le_bytes());
+            out
+        }
+        X86MemBase::Reg(base) => {
+            let b = (base & 7) as u8;
+            let need_sib = b == 4; // rsp/r12
+            let (mode, disp_bytes): (u8, Vec<u8>) = if mem.disp == 0 && b != 5 {
+                (0x00, vec![])
+            } else if mem.disp >= i8::MIN as i64 && mem.disp <= i8::MAX as i64 {
+                (0x40, vec![mem.disp as u8])
+            } else {
+                (0x80, (mem.disp as i32).to_le_bytes().to_vec())
+            };
+            let mut out = vec![mode | reg_field | if need_sib { 0x04 } else { b }];
+            if need_sib {
+                out.push(0x20 | b);
+            }
+            out.extend_from_slice(&disp_bytes);
+            out
+        }
+    }
+}
+
+/// REX.B bit for a memory operand's base register (`false` for RIP).
+fn x86_mem_rex_b(mem: X86Mem) -> bool {
+    matches!(mem.base, X86MemBase::Reg(b) if b >= 8)
+}
+
+/// `op reg, imm` for the ALU mnemonics. `mov` to a 64-bit register
+/// uses C7 /0 with a 32-bit immediate when it fits (`mov rax, 5`
+/// -> 48 c7 c0) and movabs only otherwise; the accumulator forms
+/// (05/2d/3d/...) are used for a non-i8 immediate on eax/rax
+/// (`add eax, 0x1234` -> 05); `test` always uses F7 /0 with a
+/// full-size immediate (`test rax, 5` -> 48 f7 c0).
+fn alu_reg_imm(mnemonic: &str, dst: usize, size: usize, imm: i64, digit: u8) -> Result<Vec<u8>> {
+    if mnemonic == "mov" {
+        let mut out = vec![];
+        if size == 8 {
+            out.push(rex(true, false, dst >= 8));
+            if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 {
+                out.push(0xc7);
+                out.push(0xc0 | (dst & 7) as u8);
+                out.extend_from_slice(&(imm as i32).to_le_bytes());
+            } else {
+                out.push(0xb8 + (dst & 7) as u8);
+                out.extend_from_slice(&(imm as u64).to_le_bytes());
+            }
+        } else if size == 4 {
+            if dst >= 8 {
+                out.push(0x41);
+            }
+            out.push(0xb8 + (dst & 7) as u8);
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        } else if size == 2 {
+            out.push(0x66);
+            if dst >= 8 {
+                out.push(0x41);
+            }
+            out.push(0xb8 + (dst & 7) as u8);
+            out.extend_from_slice(&(imm as i16).to_le_bytes());
+        } else {
+            if dst >= 4 {
+                out.push(rex(false, false, dst >= 8));
+            }
+            out.push(0xb0 + (dst & 7) as u8);
+            out.push(imm as u8);
+        }
+        return Ok(out);
+    }
+    if mnemonic == "test" {
+        let mut out = x86_prefixes(size, 0, Some(dst));
+        if size == 1 {
+            out.push(0xf6);
+        } else {
+            out.push(0xf7);
+        }
+        out.push(0xc0 | (dst & 7) as u8);
+        match size {
+            1 => out.push(imm as u8),
+            2 => out.extend_from_slice(&(imm as i16).to_le_bytes()),
+            _ => out.extend_from_slice(&(imm as i32).to_le_bytes()),
+        }
+        return Ok(out);
+    }
+    if size == 1 {
+        let mut out = x86_prefixes(1, 0, Some(dst));
+        out.push(0x80);
+        out.push(0xc0 | (digit << 3) | (dst & 7) as u8);
+        out.push(imm as u8);
+        return Ok(out);
+    }
+    let mut out = x86_prefixes(size, 0, Some(dst));
+    if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
+        out.push(0x83);
+        out.push(0xc0 | (digit << 3) | (dst & 7) as u8);
+        out.push(imm as u8);
+    } else if dst == 0 {
+        // Accumulator form: add/or/adc/sbb/and/sub/xor/cmp eax, imm.
+        let acc: u8 = match mnemonic {
+            "add" => 0x05,
+            "or" => 0x0d,
+            "adc" => 0x15,
+            "sbb" => 0x1d,
+            "and" => 0x25,
+            "sub" => 0x2d,
+            "xor" => 0x35,
+            _ => 0x3d,
+        };
+        out.push(acc);
+        if size == 2 {
+            out.extend_from_slice(&(imm as i16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+    } else {
+        out.push(0x81);
+        out.push(0xc0 | (digit << 3) | (dst & 7) as u8);
+        if size == 2 {
+            out.extend_from_slice(&(imm as i16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// `op [mem], imm` for the ALU mnemonics. A bare memory operand
+/// has no size; nzasm defaults it to 64-bit.
+fn alu_mem_imm(mnemonic: &str, mem: X86Mem, imm: i64, digit: u8) -> Result<Vec<u8>> {
+    let rm_reg = match mem.base {
+        X86MemBase::Reg(b) => Some(b),
+        X86MemBase::Rip => None,
+    };
+    let mut out = x86_prefixes(8, 0, rm_reg);
+    match mnemonic {
+        "mov" => {
+            out.push(0xc7);
+            out.extend_from_slice(&x86_modrm(0, X86Op::Mem(mem))?);
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+        "test" => {
+            out.push(0xf7);
+            out.extend_from_slice(&x86_modrm(0, X86Op::Mem(mem))?);
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+        _ => {
+            if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
+                out.push(0x83);
+                out.extend_from_slice(&x86_modrm(digit as usize, X86Op::Mem(mem))?);
+                out.push(imm as u8);
+            } else {
+                out.push(0x81);
+                out.extend_from_slice(&x86_modrm(digit as usize, X86Op::Mem(mem))?);
+                out.extend_from_slice(&(imm as i32).to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Assembler {
@@ -472,11 +745,22 @@ impl Assembler {
                 need(1)?;
                 Ok(vec![0xcd, parse_num(ops[0])? as u8])
             }
-            "cdq" | "cwd" => {
+            "cdq" => {
                 need(0)?;
                 Ok(vec![0x99])
             }
-            "cbw" | "cwde" => {
+            // nzasm quirk (verified against the reference probe):
+            // `cwd`/`cbw` assemble with a 0x66 prefix, while
+            // `cdq`/`cwde` do not.
+            "cwd" => {
+                need(0)?;
+                Ok(vec![0x66, 0x99])
+            }
+            "cbw" => {
+                need(0)?;
+                Ok(vec![0x66, 0x98])
+            }
+            "cwde" => {
                 need(0)?;
                 Ok(vec![0x98])
             }
@@ -488,53 +772,116 @@ impl Assembler {
                 need(0)?;
                 Ok(vec![0xf9])
             }
+            // nzasm quirk (verified against the reference probe):
+            // `pushf`/`popf` assemble with a 0x66 prefix.
             "pushf" => {
                 need(0)?;
-                Ok(vec![0x9c])
+                Ok(vec![0x66, 0x9c])
             }
             "popf" => {
                 need(0)?;
-                Ok(vec![0x9d])
+                Ok(vec![0x66, 0x9d])
             }
             "inc" | "dec" | "not" | "neg" => {
                 need(1)?;
-                let (idx, size) = parse_reg_x86(ops[0])?;
-                if size != 8 {
-                    return Err(Error::Assemble(format!(
-                        "`{}` needs a 64-bit register",
-                        mnemonic
-                    )));
-                }
+                let op = parse_x86_op(ops[0])?;
+                // A bare memory operand has no size; nzasm
+                // defaults it to 64-bit (`inc [rax]` -> 48 ff 00).
+                let size = match op {
+                    X86Op::Reg(_, s) => s,
+                    X86Op::Mem(_) => 8,
+                    X86Op::Imm(_) => {
+                        return Err(Error::Assemble(format!(
+                            "`{}` needs a register or memory operand",
+                            mnemonic
+                        )));
+                    }
+                };
                 let ext: u8 = match mnemonic.as_str() {
                     "inc" => 0,
                     "dec" => 1,
                     "not" => 2,
                     _ => 3,
                 };
-                let mut out = vec![];
-                if idx >= 8 {
-                    out.push(0x49);
+                // 8-bit uses FE/F6, wider uses FF/F7.
+                let opcode = if size == 1 {
+                    match mnemonic.as_str() {
+                        "inc" | "dec" => 0xfe,
+                        _ => 0xf6,
+                    }
                 } else {
-                    out.push(0x48);
-                }
-                // inc/dec use FF /0,/1; not/neg use F7 /2,/3.
-                out.push(match mnemonic.as_str() {
-                    "inc" | "dec" => 0xff,
-                    _ => 0xf7,
-                });
-                out.push(0xc0 | (ext << 3) | ((idx & 7) as u8));
+                    match mnemonic.as_str() {
+                        "inc" | "dec" => 0xff,
+                        _ => 0xf7,
+                    }
+                };
+                let rm_reg = match op {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(m) => match m.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let mut out = x86_prefixes(size, 0, rm_reg);
+                out.push(opcode);
+                out.extend_from_slice(&x86_modrm(ext as usize, op)?);
                 Ok(out)
             }
             "xchg" => {
                 need(2)?;
-                let (dst, dst_size) = parse_reg_x86(ops[0])?;
-                let (src, _) = parse_reg_x86(ops[1])?;
-                let mut out = vec![];
-                if dst_size == 8 || src >= 8 || dst >= 8 {
-                    out.push(rex(dst_size == 8, src >= 8, dst >= 8));
+                let dst = parse_x86_op(ops[0])?;
+                let X86Op::Reg(src, src_size) = parse_x86_op(ops[1])? else {
+                    return Err(Error::Assemble("`xchg` needs a register source".into()));
+                };
+                let (dst_idx, dst_size) = match dst {
+                    X86Op::Reg(idx, size) => (Some(idx), size),
+                    X86Op::Mem(_) => (None, 8),
+                    X86Op::Imm(_) => {
+                        return Err(Error::Assemble(
+                            "`xchg` needs a register or memory destination".into(),
+                        ));
+                    }
+                };
+                if dst_size != src_size {
+                    return Err(Error::Assemble("`xchg` operands must match in size".into()));
                 }
-                out.push(0x87);
-                out.push(modrm_reg_rm(src, dst));
+                // Accumulator form: `xchg eax, ebx` -> 93,
+                // `xchg rax, rbx` -> 48 93.
+                if let Some(d) = dst_idx
+                    && dst_size != 1
+                {
+                    let other = if d == 0 {
+                        src
+                    } else if src == 0 {
+                        d
+                    } else {
+                        usize::MAX
+                    };
+                    if other != usize::MAX {
+                        let mut out = vec![];
+                        if dst_size == 2 {
+                            out.push(0x66);
+                        }
+                        if dst_size == 8 || other >= 8 {
+                            out.push(rex(dst_size == 8, false, other >= 8));
+                        }
+                        out.push(0x90 + (other & 7) as u8);
+                        return Ok(out);
+                    }
+                }
+                let rm_reg = match dst {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(m) => match m.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let opcode = if dst_size == 1 { 0x86 } else { 0x87 };
+                let mut out = x86_prefixes(dst_size, src, rm_reg);
+                out.push(opcode);
+                out.extend_from_slice(&x86_modrm(src, dst)?);
                 Ok(out)
             }
             "hlt" => {
@@ -559,6 +906,17 @@ impl Assembler {
                     out.push(0x50 + (idx & 7) as u8);
                     return Ok(out);
                 }
+                if let Some(mem) = parse_x86_mem(ops[0]) {
+                    // `push` is implicitly 64-bit: no REX.W, only
+                    // REX.B for an extended base register.
+                    let mut out = vec![];
+                    if x86_mem_rex_b(mem) {
+                        out.push(0x41);
+                    }
+                    out.push(0xff);
+                    out.extend_from_slice(&x86_modrm(6, X86Op::Mem(mem))?);
+                    return Ok(out);
+                }
                 let imm = parse_num(ops[0])?;
                 if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
                     Ok(vec![0x6a, imm as u8])
@@ -570,21 +928,49 @@ impl Assembler {
             }
             "pop" => {
                 need(1)?;
-                let (idx, _) = parse_reg_x86(ops[0])?;
-                let mut out = vec![];
-                if idx >= 8 {
-                    out.push(0x41);
+                if let Ok((idx, _)) = parse_reg_x86(ops[0]) {
+                    let mut out = vec![];
+                    if idx >= 8 {
+                        out.push(0x41);
+                    }
+                    out.push(0x58 + (idx & 7) as u8);
+                    return Ok(out);
                 }
-                out.push(0x58 + (idx & 7) as u8);
-                Ok(out)
+                if let Some(mem) = parse_x86_mem(ops[0]) {
+                    // Like `push`: implicitly 64-bit, no REX.W.
+                    let mut out = vec![];
+                    if x86_mem_rex_b(mem) {
+                        out.push(0x41);
+                    }
+                    out.push(0x8f);
+                    out.extend_from_slice(&x86_modrm(0, X86Op::Mem(mem))?);
+                    return Ok(out);
+                }
+                Err(Error::Assemble(format!("unknown register `{}`", ops[0])))
             }
             "call" | "jmp" => {
                 need(1)?;
-                if let Ok((_, _)) = parse_reg_x86(ops[0]) {
-                    return Err(Error::Assemble(format!(
-                        "indirect {} not supported",
-                        mnemonic
-                    )));
+                // Indirect: `jmp rax` -> ff e0, `call [rax]` -> ff 10.
+                // Implicitly 64-bit, so no REX.W, only REX.B for an
+                // extended register or base.
+                let ext: u8 = if mnemonic == "call" { 2 } else { 4 };
+                if let Ok((idx, _)) = parse_reg_x86(ops[0]) {
+                    let mut out = vec![];
+                    if idx >= 8 {
+                        out.push(0x41);
+                    }
+                    out.push(0xff);
+                    out.push(modrm_reg_rm(ext as usize, idx));
+                    return Ok(out);
+                }
+                if let Some(mem) = parse_x86_mem(ops[0]) {
+                    let mut out = vec![];
+                    if x86_mem_rex_b(mem) {
+                        out.push(0x41);
+                    }
+                    out.push(0xff);
+                    out.extend_from_slice(&x86_modrm(ext as usize, X86Op::Mem(mem))?);
+                    return Ok(out);
                 }
                 let target = parse_num(ops[0])? as u64;
                 if mnemonic == "call" {
@@ -644,93 +1030,538 @@ impl Assembler {
                 out.extend_from_slice(&(rel as i32).to_le_bytes());
                 Ok(out)
             }
-            "mov" | "xor" | "add" | "sub" | "cmp" | "and" | "or" | "test" => {
+            "mov" | "xor" | "add" | "sub" | "cmp" | "and" | "or" | "test" | "adc" | "sbb" => {
                 need(2)?;
-                let (dst, dst_size) = parse_reg_x86(ops[0])?;
-                if let Ok((src, _)) = parse_reg_x86(ops[1]) {
-                    let base_opcode: u8 = match mnemonic.as_str() {
-                        "mov" => 0x89,
-                        "xor" => 0x31,
-                        "add" => 0x01,
-                        "sub" => 0x29,
-                        "cmp" => 0x39,
-                        "and" => 0x21,
-                        "or" => 0x09,
-                        "test" => 0x85,
-                        _ => unreachable!(),
-                    };
-                    let opcode = if dst_size == 1 {
-                        base_opcode - 1
+                let dst = parse_x86_op(ops[0])?;
+                let src = parse_x86_op(ops[1])?;
+                // Group digit for the 83/81 immediate forms.
+                let digit: u8 = match mnemonic.as_str() {
+                    "add" => 0,
+                    "or" => 1,
+                    "adc" => 2,
+                    "sbb" => 3,
+                    "and" => 4,
+                    "sub" => 5,
+                    "xor" => 6,
+                    _ => 7,
+                };
+                // Opcode pairs (r/m,r) and (r,r/m) for the
+                // register/memory forms.
+                let (op_rm_r, op_r_rm): (u8, u8) = match mnemonic.as_str() {
+                    "mov" => (0x89, 0x8b),
+                    "add" => (0x01, 0x03),
+                    "or" => (0x09, 0x0b),
+                    "adc" => (0x11, 0x13),
+                    "sbb" => (0x19, 0x1b),
+                    "and" => (0x21, 0x23),
+                    "sub" => (0x29, 0x2b),
+                    "xor" => (0x31, 0x33),
+                    "cmp" => (0x39, 0x3b),
+                    _ => (0x85, 0x85),
+                };
+                match (dst, src) {
+                    (X86Op::Reg(d, dsize), X86Op::Reg(s, _)) => {
+                        let opcode = if dsize == 1 { op_rm_r - 1 } else { op_rm_r };
+                        let mut out = vec![];
+                        if dsize == 2 {
+                            out.push(0x66);
+                        }
+                        // nzasm quirk (verified against the
+                        // reference probe): a 32-bit `mov`
+                        // reg,reg carries a bare REX byte
+                        // (`mov eax, ebx` -> 40 89 d8).
+                        if mnemonic == "mov" && dsize == 4 {
+                            out.push(rex(false, s >= 8, d >= 8));
+                        } else if dsize == 8
+                            || s >= 8
+                            || d >= 8
+                            || (dsize == 1 && (s >= 4 || d >= 4))
+                        {
+                            out.push(rex(dsize == 8, s >= 8, d >= 8));
+                        }
+                        out.push(opcode);
+                        out.push(modrm_reg_rm(s, d));
+                        Ok(out)
+                    }
+                    (X86Op::Reg(d, dsize), X86Op::Mem(mem)) => {
+                        let opcode = if dsize == 1 { op_r_rm - 1 } else { op_r_rm };
+                        let rm_reg = match mem.base {
+                            X86MemBase::Reg(b) => Some(b),
+                            X86MemBase::Rip => None,
+                        };
+                        let mut out = x86_prefixes(dsize, d, rm_reg);
+                        out.push(opcode);
+                        out.extend_from_slice(&x86_modrm(d, X86Op::Mem(mem))?);
+                        Ok(out)
+                    }
+                    (X86Op::Mem(mem), X86Op::Reg(s, ssize)) => {
+                        let opcode = if ssize == 1 { op_rm_r - 1 } else { op_rm_r };
+                        let rm_reg = match mem.base {
+                            X86MemBase::Reg(b) => Some(b),
+                            X86MemBase::Rip => None,
+                        };
+                        let mut out = x86_prefixes(ssize, s, rm_reg);
+                        out.push(opcode);
+                        out.extend_from_slice(&x86_modrm(s, X86Op::Mem(mem))?);
+                        Ok(out)
+                    }
+                    (X86Op::Reg(d, dsize), X86Op::Imm(imm)) => {
+                        alu_reg_imm(&mnemonic, d, dsize, imm, digit)
+                    }
+                    (X86Op::Mem(mem), X86Op::Imm(imm)) => {
+                        // A bare memory destination has no size;
+                        // nzasm defaults it to 64-bit.
+                        alu_mem_imm(&mnemonic, mem, imm, digit)
+                    }
+                    _ => Err(Error::Assemble(format!(
+                        "`{}` cannot take these operands",
+                        mnemonic
+                    ))),
+                }
+            }
+            "shl" | "sal" | "shr" | "sar" | "rol" | "ror" => {
+                need(2)?;
+                let op = parse_x86_op(ops[0])?;
+                let (size, rm_reg) = match op {
+                    X86Op::Reg(idx, s) => (s, Some(idx)),
+                    X86Op::Mem(mem) => (
+                        8,
+                        match mem.base {
+                            X86MemBase::Reg(b) => Some(b),
+                            X86MemBase::Rip => None,
+                        },
+                    ),
+                    X86Op::Imm(_) => {
+                        return Err(Error::Assemble(
+                            "shift needs a register or memory operand".into(),
+                        ));
+                    }
+                };
+                let ext: u8 = match mnemonic.as_str() {
+                    "rol" => 0,
+                    "ror" => 1,
+                    "shl" | "sal" => 4,
+                    "shr" => 5,
+                    _ => 7,
+                };
+                let mut out = x86_prefixes(size, 0, rm_reg);
+                if ops[1] == "cl" {
+                    out.push(if size == 1 { 0xd2 } else { 0xd3 });
+                    out.extend_from_slice(&x86_modrm(ext as usize, op)?);
+                } else {
+                    let count = parse_num(ops[1])?;
+                    if count == 1 {
+                        out.push(if size == 1 { 0xd0 } else { 0xd1 });
+                        out.extend_from_slice(&x86_modrm(ext as usize, op)?);
                     } else {
-                        base_opcode
+                        out.push(if size == 1 { 0xc0 } else { 0xc1 });
+                        out.extend_from_slice(&x86_modrm(ext as usize, op)?);
+                        out.push(count as u8);
+                    }
+                }
+                Ok(out)
+            }
+            "lea" => {
+                need(2)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                if dsize == 1 {
+                    return Err(Error::Assemble(
+                        "`lea` needs a 16/32/64-bit register".into(),
+                    ));
+                }
+                let mem = parse_x86_mem(ops[1])
+                    .ok_or_else(|| Error::Assemble("`lea` needs a memory operand".into()))?;
+                let rm_reg = match mem.base {
+                    X86MemBase::Reg(b) => Some(b),
+                    X86MemBase::Rip => None,
+                };
+                let mut out = x86_prefixes(dsize, d, rm_reg);
+                out.push(0x8d);
+                out.extend_from_slice(&x86_modrm(d, X86Op::Mem(mem))?);
+                Ok(out)
+            }
+            "imul" => {
+                if ops.len() == 1 {
+                    // One-operand form: F7 /5.
+                    let op = parse_x86_op(ops[0])?;
+                    let (size, rm_reg) = match op {
+                        X86Op::Reg(idx, s) => (s, Some(idx)),
+                        X86Op::Mem(mem) => (
+                            8,
+                            match mem.base {
+                                X86MemBase::Reg(b) => Some(b),
+                                X86MemBase::Rip => None,
+                            },
+                        ),
+                        X86Op::Imm(_) => {
+                            return Err(Error::Assemble(
+                                "`imul` needs a register or memory operand".into(),
+                            ));
+                        }
                     };
-                    let wide = dst_size == 8;
-                    let mut out = vec![];
-                    if dst_size == 2 {
-                        out.push(0x66);
-                    }
-                    if wide || src >= 8 || dst >= 8 {
-                        out.push(rex(wide, src >= 8, dst >= 8));
-                    }
-                    out.push(opcode);
-                    out.push(modrm_reg_rm(src, dst));
+                    let mut out = x86_prefixes(size, 0, rm_reg);
+                    out.push(if size == 1 { 0xf6 } else { 0xf7 });
+                    out.extend_from_slice(&x86_modrm(5, op)?);
                     return Ok(out);
                 }
-                // register, immediate
-                let imm = parse_num(ops[1])?;
-                let (opcode, digit): (u8, u8) = match mnemonic.as_str() {
-                    "mov" => {
-                        let mut out = vec![];
-                        if dst_size == 8 {
-                            out.push(rex(true, false, dst >= 8));
-                            out.push(0xb8 + (dst & 7) as u8);
-                            out.extend_from_slice(&(imm as u64).to_le_bytes());
-                        } else if dst_size == 4 {
-                            if dst >= 8 {
-                                out.push(0x41);
-                            }
-                            out.push(0xb8 + (dst & 7) as u8);
-                            out.extend_from_slice(&(imm as i32).to_le_bytes());
-                        } else if dst_size == 2 {
-                            out.push(0x66);
-                            out.push(0xb8 + (dst & 7) as u8);
-                            out.extend_from_slice(&(imm as i16).to_le_bytes());
-                        } else {
-                            if dst >= 8 {
-                                out.push(0x41);
-                            }
-                            out.push(0xb0 + (dst & 7) as u8);
-                            out.push(imm as u8);
-                        }
-                        return Ok(out);
+                need(2)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                let src = parse_x86_op(ops[1])?;
+                if ops.len() == 3 {
+                    // Three-operand form: 6B /r ib or 69 /r id.
+                    let imm = parse_num(ops[2])?;
+                    let rm_reg = match src {
+                        X86Op::Reg(idx, _) => Some(idx),
+                        X86Op::Mem(mem) => match mem.base {
+                            X86MemBase::Reg(b) => Some(b),
+                            X86MemBase::Rip => None,
+                        },
+                        X86Op::Imm(_) => None,
+                    };
+                    let mut out = x86_prefixes(dsize, d, rm_reg);
+                    if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
+                        out.push(0x6b);
+                        out.extend_from_slice(&x86_modrm(d, src)?);
+                        out.push(imm as u8);
+                    } else {
+                        out.push(0x69);
+                        out.extend_from_slice(&x86_modrm(d, src)?);
+                        out.extend_from_slice(&(imm as i32).to_le_bytes());
                     }
-                    "add" => (0x83, 0),
-                    "or" => (0x83, 1),
-                    "adc" => (0x83, 2),
-                    "sbb" => (0x83, 3),
-                    "and" => (0x83, 4),
-                    "sub" => (0x83, 5),
-                    "xor" => (0x83, 6),
-                    "cmp" => (0x83, 7),
-                    "test" => {
-                        return Err(Error::Assemble("test with immediate not supported".into()));
-                    }
-                    _ => unreachable!(),
+                    return Ok(out);
+                }
+                // Two-operand form: 0F AF /r.
+                let rm_reg = match src {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
                 };
-                let wide = dst_size == 8;
+                let mut out = x86_prefixes(dsize, d, rm_reg);
+                out.push(0x0f);
+                out.push(0xaf);
+                out.extend_from_slice(&x86_modrm(d, src)?);
+                Ok(out)
+            }
+            "mul" | "div" | "idiv" => {
+                need(1)?;
+                let op = parse_x86_op(ops[0])?;
+                let (size, rm_reg) = match op {
+                    X86Op::Reg(idx, s) => (s, Some(idx)),
+                    X86Op::Mem(mem) => (
+                        8,
+                        match mem.base {
+                            X86MemBase::Reg(b) => Some(b),
+                            X86MemBase::Rip => None,
+                        },
+                    ),
+                    X86Op::Imm(_) => {
+                        return Err(Error::Assemble(format!(
+                            "`{}` needs a register or memory operand",
+                            mnemonic
+                        )));
+                    }
+                };
+                let ext: u8 = match mnemonic.as_str() {
+                    "mul" => 4,
+                    "div" => 6,
+                    _ => 7,
+                };
+                let mut out = x86_prefixes(size, 0, rm_reg);
+                out.push(if size == 1 { 0xf6 } else { 0xf7 });
+                out.extend_from_slice(&x86_modrm(ext as usize, op)?);
+                Ok(out)
+            }
+            "cdqe" => {
+                need(0)?;
+                Ok(vec![0x48, 0x98])
+            }
+            "cqo" => {
+                need(0)?;
+                Ok(vec![0x48, 0x99])
+            }
+            "seto" | "setno" | "setb" | "setc" | "setae" | "setnc" | "sete" | "setz" | "setne"
+            | "setnz" | "setbe" | "setna" | "seta" | "setnbe" | "sets" | "setns" | "setp"
+            | "setpe" | "setnp" | "setpo" | "setl" | "setnge" | "setge" | "setnl" | "setle"
+            | "setng" | "setg" | "setnle" => {
+                need(1)?;
+                let cc: u8 = match mnemonic.as_str() {
+                    "seto" => 0,
+                    "setno" => 1,
+                    "setb" | "setc" => 2,
+                    "setae" | "setnc" => 3,
+                    "sete" | "setz" => 4,
+                    "setne" | "setnz" => 5,
+                    "setbe" | "setna" => 6,
+                    "seta" | "setnbe" => 7,
+                    "sets" => 8,
+                    "setns" => 9,
+                    "setp" | "setpe" => 10,
+                    "setnp" | "setpo" => 11,
+                    "setl" | "setnge" => 12,
+                    "setge" | "setnl" => 13,
+                    "setle" | "setng" => 14,
+                    _ => 15,
+                };
+                let op = parse_x86_op(ops[0])?;
+                let rm_reg = match op {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let mut out = x86_prefixes(1, 0, rm_reg);
+                out.push(0x0f);
+                out.push(0x90 + cc);
+                out.extend_from_slice(&x86_modrm(0, op)?);
+                Ok(out)
+            }
+            "movzx" | "movsx" => {
+                need(2)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                if dsize == 1 {
+                    return Err(Error::Assemble(format!(
+                        "`{}` needs a 16/32/64-bit destination",
+                        mnemonic
+                    )));
+                }
+                let (s, ssize) = parse_reg_x86(ops[1])?;
+                if ssize != 1 && ssize != 2 {
+                    return Err(Error::Assemble(format!(
+                        "`{}` needs an 8/16-bit source",
+                        mnemonic
+                    )));
+                }
+                let opcode: u8 = match (mnemonic.as_str(), ssize) {
+                    ("movzx", 1) => 0xb6,
+                    ("movzx", _) => 0xb7,
+                    ("movsx", 1) => 0xbe,
+                    _ => 0xbf,
+                };
+                let mut out = x86_prefixes(dsize, d, Some(s));
+                out.push(0x0f);
+                out.push(opcode);
+                out.push(modrm_reg_rm(d, s));
+                Ok(out)
+            }
+            "bswap" => {
+                need(1)?;
+                let (idx, size) = parse_reg_x86(ops[0])?;
+                if size == 1 || size == 2 {
+                    return Err(Error::Assemble("`bswap` needs a 32/64-bit register".into()));
+                }
                 let mut out = vec![];
-                if wide || dst >= 8 {
-                    out.push(rex(wide, false, dst >= 8));
+                if size == 8 || idx >= 8 {
+                    out.push(rex(size == 8, false, idx >= 8));
                 }
-                if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
-                    out.push(opcode);
-                    out.push(0xc0 | (digit << 3) | (dst & 7) as u8);
-                    out.push(imm as u8);
-                } else {
-                    out.push(0x81);
-                    out.push(0xc0 | (digit << 3) | (dst & 7) as u8);
-                    out.extend_from_slice(&(imm as i32).to_le_bytes());
+                out.push(0x0f);
+                out.push(0xc8 + (idx & 7) as u8);
+                Ok(out)
+            }
+            "cmpxchg" | "xadd" => {
+                need(2)?;
+                let dst = parse_x86_op(ops[0])?;
+                let X86Op::Reg(s, ssize) = parse_x86_op(ops[1])? else {
+                    return Err(Error::Assemble(format!(
+                        "`{}` needs a register source",
+                        mnemonic
+                    )));
+                };
+                let size = match dst {
+                    X86Op::Reg(_, s) => {
+                        if s != ssize {
+                            return Err(Error::Assemble(format!(
+                                "`{}` operands must match in size",
+                                mnemonic
+                            )));
+                        }
+                        s
+                    }
+                    X86Op::Mem(_) => ssize,
+                    X86Op::Imm(_) => {
+                        return Err(Error::Assemble(format!(
+                            "`{}` needs a register or memory destination",
+                            mnemonic
+                        )));
+                    }
+                };
+                let rm_reg = match dst {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let opcode: u8 = match (mnemonic.as_str(), size == 1) {
+                    ("cmpxchg", true) => 0xb0,
+                    ("cmpxchg", false) => 0xb1,
+                    (_, true) => 0xc0,
+                    (_, false) => 0xc1,
+                };
+                let mut out = x86_prefixes(size, s, rm_reg);
+                out.push(0x0f);
+                out.push(opcode);
+                out.extend_from_slice(&x86_modrm(s, dst)?);
+                Ok(out)
+            }
+            "loop" => {
+                // nzasm truncates the rel8 instead of range-checking
+                // it (`loop 0x1000` at address 0 -> e2 fe).
+                need(1)?;
+                let target = parse_num(ops[0])? as u64;
+                let rel8 = target.wrapping_sub(addr + 2) as i64;
+                Ok(vec![0xe2, rel8 as u8])
+            }
+            "jcxz" => {
+                // Correct encoding is E3 rel8. The reference's
+                // nzasm emits garbage here (0f f3 fa 0f 00 00);
+                // that mis-encode is not reproduced.
+                need(1)?;
+                let target = parse_num(ops[0])? as u64;
+                let rel8 = target.wrapping_sub(addr + 2) as i64;
+                if rel8 < i8::MIN as i64 || rel8 > i8::MAX as i64 {
+                    return Err(Error::Assemble("jcxz target out of range".into()));
                 }
+                Ok(vec![0xe3, rel8 as u8])
+            }
+            "enter" => {
+                need(2)?;
+                let frame = parse_num(ops[0])?;
+                let level = parse_num(ops[1])?;
+                Ok(vec![0xc8, frame as u8, (frame >> 8) as u8, level as u8])
+            }
+            "cld" => {
+                need(0)?;
+                Ok(vec![0xfc])
+            }
+            "std" => {
+                need(0)?;
+                Ok(vec![0xfd])
+            }
+            "cli" => {
+                need(0)?;
+                Ok(vec![0xfa])
+            }
+            "sti" => {
+                need(0)?;
+                Ok(vec![0xfb])
+            }
+            "cmc" => {
+                need(0)?;
+                Ok(vec![0xf5])
+            }
+            "lahf" => {
+                need(0)?;
+                Ok(vec![0x9f])
+            }
+            "sahf" => {
+                need(0)?;
+                Ok(vec![0x9e])
+            }
+            "retf" => {
+                need(0)?;
+                Ok(vec![0xcb])
+            }
+            "lzcnt" | "tzcnt" | "bsr" | "bsf" => {
+                need(2)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                let src = parse_x86_op(ops[1])?;
+                let rm_reg = match src {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let opcode: u8 = match mnemonic.as_str() {
+                    "bsr" | "lzcnt" => 0xbd,
+                    _ => 0xbc,
+                };
+                let mut out = vec![];
+                if mnemonic == "lzcnt" || mnemonic == "tzcnt" {
+                    out.push(0xf3);
+                }
+                out.extend_from_slice(&x86_prefixes(dsize, d, rm_reg));
+                out.push(0x0f);
+                out.push(opcode);
+                out.extend_from_slice(&x86_modrm(d, src)?);
+                Ok(out)
+            }
+            "fadd" => {
+                need(2)?;
+                // Only `fadd st0, st(i)` is supported.
+                if ops[0] != "st0" {
+                    return Err(Error::Assemble(
+                        "`fadd` needs `st0` as the destination".into(),
+                    ));
+                }
+                let idx: u8 = ops[1]
+                    .strip_prefix("st")
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&i| i <= 7)
+                    .ok_or_else(|| Error::Assemble("`fadd` needs `st0`..`st7`".into()))?;
+                Ok(vec![0xd8, 0xc0 + idx])
+            }
+            "shlx" | "sarx" | "shrx" | "andn" | "bextr" => {
+                need(3)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                let (s1, _) = parse_reg_x86(ops[1])?;
+                let src2 = parse_x86_op(ops[2])?;
+                // VEX-encoded BMI1/BMI2, emitted per the ISA (not
+                // nzasm's swapped-operand form for shlx/sarx/shrx/
+                // bextr — see docs/decisions.md; those four stay
+                // probe misses until the quirk is decided).
+                let (opcode, pp): (u8, u8) = match mnemonic.as_str() {
+                    "shlx" => (0xf7, 1),
+                    "sarx" => (0xf7, 2),
+                    "shrx" => (0xf7, 3),
+                    "andn" => (0xf2, 0),
+                    _ => (0xf7, 0),
+                };
+                let rm_reg = match src2 {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let rm_ext = rm_reg.is_some_and(|r| r >= 8);
+                let byte2: u8 = (u8::from(d < 8) << 7) | (1 << 6) | (u8::from(!rm_ext) << 5) | 0x02;
+                let byte3: u8 = (u8::from(dsize == 8) << 7) | (((!s1) & 0xf) as u8) << 3 | pp;
+                let mut out = vec![0xc4, byte2, byte3, opcode];
+                out.extend_from_slice(&x86_modrm(d, src2)?);
+                Ok(out)
+            }
+            "blsi" | "blsmsk" | "blsr" => {
+                need(2)?;
+                let (d, dsize) = parse_reg_x86(ops[0])?;
+                let src = parse_x86_op(ops[1])?;
+                let ext: u8 = match mnemonic.as_str() {
+                    "blsi" => 3,
+                    "blsmsk" => 2,
+                    _ => 1,
+                };
+                let rm_reg = match src {
+                    X86Op::Reg(idx, _) => Some(idx),
+                    X86Op::Mem(mem) => match mem.base {
+                        X86MemBase::Reg(b) => Some(b),
+                        X86MemBase::Rip => None,
+                    },
+                    X86Op::Imm(_) => None,
+                };
+                let rm_ext = rm_reg.is_some_and(|r| r >= 8);
+                let byte2: u8 = (u8::from(d < 8) << 7) | (1 << 6) | (u8::from(!rm_ext) << 5) | 0x02;
+                // VEX.vvvv is unused (1111), pp is F3 (2).
+                let byte3: u8 = (u8::from(dsize == 8) << 7) | (0xf << 3) | 2;
+                let mut out = vec![0xc4, byte2, byte3, 0xf3];
+                out.extend_from_slice(&x86_modrm(ext as usize, src)?);
                 Ok(out)
             }
             _ => Err(Error::Assemble(format!(
@@ -1505,7 +2336,7 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0xc3]);
         let bytes = asm.assemble("mov rax, 0x2a", 0x1000).unwrap();
-        assert_eq!(bytes, [0x48, 0xb8, 0x2a, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes, [0x48, 0xc7, 0xc0, 0x2a, 0, 0, 0]);
         let bytes = asm.assemble("call 0x1005", 0x1000).unwrap();
         assert_eq!(bytes, [0xe8, 0x00, 0x00, 0x00, 0x00]);
         let bytes = asm.assemble("je 0x1002", 0x1000).unwrap();
@@ -1524,9 +2355,72 @@ mod tests {
         let bytes = asm
             .assemble("xchg rax, rbx; int 0x80; cdq; clc; pushf", 0x1000)
             .unwrap();
-        assert_eq!(bytes, [0x48, 0x87, 0xd8, 0xcd, 0x80, 0x99, 0xf8, 0x9c]);
+        assert_eq!(bytes, [0x48, 0x93, 0xcd, 0x80, 0x99, 0xf8, 0x66, 0x9c]);
         let bytes = asm.assemble("ret 8", 0x1000).unwrap();
         assert_eq!(bytes, [0xc2, 0x08, 0x00]);
+    }
+
+    #[test]
+    fn x86_64_mem_and_new_forms() {
+        // Round 64: memory operands, accumulator immediates,
+        // shifts, lea/imul/mul/div, setcc, movzx/movsx, bswap,
+        // cmpxchg/xadd, loop/enter/flags, lzcnt/bsr/bsf, VEX BMI.
+        // Expected bytes are what the reference prints for
+        // `rasm2 -a x86.nz "<insn>"` (assembled at 0x1000).
+        let asm = Assembler::new(Arch::X86_64).unwrap();
+        let case = |text: &str, want: &[u8]| {
+            let bytes = asm.assemble(text, 0x1000).unwrap();
+            assert_eq!(bytes, want, "{text}");
+        };
+        case("mov rax, [rbx]", &[0x48, 0x8b, 0x03]);
+        case("mov [rax], rbx", &[0x48, 0x89, 0x18]);
+        case("mov rax, [rbx+8]", &[0x48, 0x8b, 0x43, 0x08]);
+        case("mov [rax+16], rbx", &[0x48, 0x89, 0x58, 0x10]);
+        case("mov rax, [rip+0x10]", &[0x48, 0x8b, 0x05, 0x10, 0, 0, 0]);
+        case("add eax, 0x1234", &[0x05, 0x34, 0x12, 0, 0]);
+        case("test rax, 5", &[0x48, 0xf7, 0xc0, 0x05, 0, 0, 0]);
+        case("test [rax], 5", &[0x48, 0xf7, 0x00, 0x05, 0, 0, 0]);
+        case("inc eax", &[0xff, 0xc0]);
+        case("inc al", &[0xfe, 0xc0]);
+        case("inc [rax]", &[0x48, 0xff, 0x00]);
+        case("not ax", &[0x66, 0xf7, 0xd0]);
+        case("push [rax]", &[0xff, 0x30]);
+        case("pop [rax]", &[0x8f, 0x00]);
+        case("shl rax, 1", &[0x48, 0xd1, 0xe0]);
+        case("shl eax, cl", &[0xd3, 0xe0]);
+        case("shr rax, cl", &[0x48, 0xd3, 0xe8]);
+        case("jmp rax", &[0xff, 0xe0]);
+        case("call rax", &[0xff, 0xd0]);
+        case("call [rax]", &[0xff, 0x10]);
+        case("lea rax, [rbx+8]", &[0x48, 0x8d, 0x43, 0x08]);
+        case("imul rax, rbx", &[0x48, 0x0f, 0xaf, 0xc3]);
+        case("mul rbx", &[0x48, 0xf7, 0xe3]);
+        case("div rcx", &[0x48, 0xf7, 0xf1]);
+        case("idiv rcx", &[0x48, 0xf7, 0xf9]);
+        case("cdqe", &[0x48, 0x98]);
+        case("cqo", &[0x48, 0x99]);
+        case("setne al", &[0x0f, 0x95, 0xc0]);
+        case("movzx eax, bl", &[0x0f, 0xb6, 0xc3]);
+        case("movsx rax, bx", &[0x48, 0x0f, 0xbf, 0xc3]);
+        case("bswap eax", &[0x0f, 0xc8]);
+        case("cmpxchg rax, rbx", &[0x48, 0x0f, 0xb1, 0xd8]);
+        case("xadd rax, rbx", &[0x48, 0x0f, 0xc1, 0xd8]);
+        case("loop 0x1000", &[0xe2, 0xfe]);
+        case("enter 8, 0", &[0xc8, 0x08, 0x00, 0x00]);
+        case("cld", &[0xfc]);
+        case("retf", &[0xcb]);
+        case("lzcnt eax, ebx", &[0xf3, 0x0f, 0xbd, 0xc3]);
+        case("bsr eax, ebx", &[0x0f, 0xbd, 0xc3]);
+        case("andn eax, ebx, ecx", &[0xc4, 0xe2, 0x60, 0xf2, 0xc1]);
+        case("blsi eax, ebx", &[0xc4, 0xe2, 0x7a, 0xf3, 0xdb]);
+        case("blsr eax, ebx", &[0xc4, 0xe2, 0x7a, 0xf3, 0xcb]);
+        case("fadd st0, st1", &[0xd8, 0xc1]);
+        // nzasm quirks, verified against the reference probe.
+        case("mov eax, ebx", &[0x40, 0x89, 0xd8]);
+        case("xchg eax, ebx", &[0x93]);
+        case("cwd", &[0x66, 0x99]);
+        case("cbw", &[0x66, 0x98]);
+        case("popf", &[0x66, 0x9d]);
     }
 
     #[test]

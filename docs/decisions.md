@@ -1682,3 +1682,71 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   plus nzasm quirks (bare REX on `mov eax, ebx`, `66` prefix on
   pushf/popf/cwd/cbw, BMI1/BMI2 VEX forms). Reference quirks found
   by probing, documented in `docs/round63/parity.md`.
+
+## Round 64 differential decisions (2026-12-06)
+- Broken-walk gate stays. Removing the `if broken { continue; }`
+  gate in `expand_arm_calls_inner` was re-measured this round:
+  symdiff 2,592 -> 6,470 (armeabi libcocos only-ours 591 -> 4,484,
+  only-ref 53 -> 41, incl. 0x112bb58 recovered). Our fixed-mode
+  walk decodes garbage out of a broken walk where the reference's
+  hint-guided walk stays in sync; net-negative by ~3,900. The
+  reference's own frame machine also ends ERROR on 0x112cf08
+  (verified by hand-simulation + Python replay over its 24-block
+  graph), yet its `r_core_af` anal_calls loop still creates
+  0x112bb58 from the function's recorded CALL refs — the loop
+  follows CALL refs regardless of `fcnlen` when `anal.calls` is
+  set. Test `analyze_drops_calls_from_broken_walk` pins the gate.
+- PLT `b`-tail-call seeding stays OFF. Two attempts, both measured
+  net-negative and reverted: linear-stream `b` targets (symdiff
+  2,592 -> 5,006, +2,480 spurious stubs) and
+  control-flow-reachability-filtered `b` targets (2,592 -> 3,837,
+  +1,311 spurious). Both recovered the same 66 `sym.plt.*` on
+  arm64 libcocos. The reference lists only 66 of 1,377 `b`-reached
+  stubs and no caller-side rule separates them: all 1,377 have
+  only `b` callers (no `bl`); the 66's callers are all
+  mid-function or in gaps; the 1,311's include 72 reference
+  function starts; the reference absorbs a `b`-reached stub into
+  the caller's own blocks (`af @ 0x19a1980` walks into 0x240e120)
+  without listing it, while listing `sym.plt.__objc_exec_class`
+  (0x240ec80) whose `b` callers are all in gaps. The rule is a
+  reference-internal `aaa` sequencing detail, not yet understood.
+  The reachability walk in `analyze_summary_with_calls` stays as
+  infrastructure (tested by
+  `aarch64_summary_jumps_only_reachable`) for the AArch64
+  control-flow walk / ICOD work, behind a `collect_jumps` flag
+  that is OFF in `analyze_all`: the walk costs a visited set over
+  the whole section (round 64 measured +57 MiB peak RSS on arm64
+  libcocos, 160.8 -> 217.6 MiB) for jumps nothing consumes yet.
+  The core-side `jump_targets` plumbing was removed; the ICOD
+  work re-adds it when it consumes the jumps.
+- `aap` AArch64 prelude deferred: 5,286 prelude hits on arm64
+  libcocos `.text`, only 6 of the 110 only-ref are hits, and naive
+  gap seeding would be net +14 worse (20 of 26 gap hits are not
+  in the reference afl). Needs a block-coverage inside-check; the
+  general AArch64 control-flow walk is the prerequisite.
+- Differential unchanged: symdiff 2,592, all four afl files
+  byte-identical to round 63.
+
+## Round 64 parity decisions (2026-12-06)
+- Parity stays 343/558; `x86.nz` NOT marked `[x]`: probe
+  128/262 -> 247/262 after the shared x86_64 encoder extension
+  (memory operands, shifts, all-size single-ops, accumulator
+  immediates, lea/imul/mul/div, flags, setcc, movzx/sx, bswap,
+  cmpxchg/xadd, loop/enter, VEX BMI, lzcnt/tzcnt/bsr/bsf, fadd).
+  Remaining 15 misses: 4 VEX operand-swap + 1 `jcxz` mis-encode
+  (nzasm bugs, deliberately not reproduced — see below) and 10
+  both-fail with different error text.
+- nzasm quirks reproduced (redundant prefixes only, no semantic
+  change): bare REX `40` on 32-bit `mov` reg,reg (`mov eax, ebx`
+  -> `40 89 d8`) and `66` prefix on `pushf`/`popf`/`cwd`/`cbw`.
+  `loop` truncates rel8 instead of range-checking, as nzasm does.
+- nzasm bugs NOT reproduced (they change semantics): VEX
+  `shlx`/`sarx`/`shrx`/`bextr` swap their two sources (ref
+  `shlx eax, ebx, ecx` -> `c4e271f7c3`, which decodes as `shlx
+  eax, ecx, ebx`; ours emits the correct ISA form
+  `c4e261f7c1`); `jcxz` emits 6 garbage bytes (`0ff3fa0f0000`)
+  instead of E3 rel8. `andn`/`blsi`/`blsmsk`/`blsr` are not
+  swapped and match.
+- Probe address note: `docs/round63/x86_nz_probe.py` says addr
+  0x1000, but both binaries assemble at address 0 (verified:
+  `je 0x1002` -> `0f84fc0f0000` on both).

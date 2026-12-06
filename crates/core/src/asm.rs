@@ -335,7 +335,7 @@ mod tests {
         );
         assert_eq!(
             assemble("x86", 64, "mov rax, 0x1234").unwrap(),
-            vec![0x48, 0xb8, 0x34, 0x12, 0, 0, 0, 0, 0, 0]
+            vec![0x48, 0xc7, 0xc0, 0x34, 0x12, 0, 0]
         );
     }
 

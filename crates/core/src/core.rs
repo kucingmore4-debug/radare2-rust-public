@@ -811,8 +811,8 @@ impl Core {
                         &owned
                     }
                 };
-                let Ok((funcs, calls)) =
-                    r2anal::analyze_summary_with_calls(data, arch, self.endian(), *addr)
+                let Ok((funcs, calls, _)) =
+                    r2anal::analyze_summary_with_calls(data, arch, self.endian(), *addr, false)
                 else {
                     continue;
                 };
@@ -823,11 +823,13 @@ impl Core {
             }
         }
         // Seed PLT functions the reference lists: the resolver stub at
-        // the head of `.plt`, and every stub a direct call target. The
-        // reference lists no other stubs, so seeding the whole table
-        // would add thousands of functions it lacks. On 32-bit ARM
-        // the called set is the analysis sweep's own direct-call
-        // targets (see `seed_plt_functions`).
+        // the head of `.plt`, and every stub a direct call target — or
+        // a tail-call (`b`) target from the decoded instruction
+        // stream (see `seed_plt_functions`). The reference lists no
+        // other stubs, so seeding the whole table would add thousands
+        // of functions it lacks. On 32-bit ARM the called set is the
+        // analysis sweep's own direct-call targets (see
+        // `seed_plt_functions`).
         self.seed_plt_functions(&call_targets, &arm_hints);
         let demangle = self.config.get_bool("bin.demangle").unwrap_or(true);
         let (mut imports, mut named) = match &self.bin {
@@ -1609,7 +1611,6 @@ impl Core {
             // empty (the expansion does not collect them) and its
             // `block_starts` are never read, so both drop here.
             let targets = std::mem::take(&mut walk.calls);
-            let broken = walk.broken;
             walks.insert(
                 addr,
                 WalkRefs {
@@ -1618,18 +1619,33 @@ impl Core {
                     broken: walk.broken,
                 },
             );
-            if broken {
-                // Round 23: a broken walk's refs are NOT followed.
-                // The reference only follows a function's refs when
-                // its walk succeeds (`__core_anal_fcn`, canal.c:921:
-                // on R_ANAL_RET_ERROR the refs are followed only
-                // when `anal.brokenrefs` is set, and it defaults to
-                // false). Following calls out of broken walks decodes
-                // garbage past the failure point and seeds thousands
-                // of `.plt` stubs the reference never lists. The
-                // function itself stays registered (with its partial
-                // intervals, stored above) — only its calls are
-                // dropped.
+            // Round 23: a broken walk's refs are NOT followed.
+            // The reference only follows a function's refs when
+            // its walk succeeds (`__core_anal_fcn`, canal.c:921:
+            // on R_ANAL_RET_ERROR the refs are followed only
+            // when `anal.brokenrefs` is set, and it defaults to
+            // false). Following calls out of broken walks decodes
+            // garbage past the failure point and seeds thousands
+            // of `.plt` stubs the reference never lists. The
+            // function itself stays registered (with its partial
+            // intervals, stored above) — only its calls are
+            // dropped.
+            //
+            // Round 64 re-measured this (the reference's
+            // `r_core_af` anal_calls loop DOES follow a broken
+            // function's refs, so the gate looked wrong — and
+            // its walk of 0x112cf08 on armeabi libcocos ends
+            // ERROR yet `af @ 0x112cf08` still creates the
+            // 0x112bb58 stub): dropping the gate recovers 12
+            // only-ref on armeabi libcocos (incl. 0x112bb58)
+            // and 10 on armeabi libgame, but adds 3,893 unnamed
+            // `fcn.*` only-ours on libcocos and 7 on libgame —
+            // symdiff 2,592 -> 6,470. The gate stays: our fixed
+            // -mode walk decodes garbage out of a broken walk
+            // where the reference's hint-guided walk stays in
+            // sync, so following broken walks' calls is still
+            // net-negative by ~3,900.
+            if walk.broken {
                 continue;
             }
             for (target, mode) in targets {
@@ -1973,6 +1989,26 @@ impl Core {
     /// only in-section targets, so cross-section calls into `.plt`
     /// never appear there and the byte scan (`plt_call_targets`) is
     /// still the source.
+    /// Seed PLT stubs reached by a direct `bl` only. Tail-call
+    /// `b` targets are NOT seeded here, even though the
+    /// reference's `r_core_af` follows a function's CODE refs:
+    /// measured round 64, seeding the control-flow-reachable
+    /// `b` targets recovered 66 stubs on arm64 libcocos but
+    /// added 1,311 the reference never lists (symdiff 2592 ->
+    /// 3837). The reference lists only 66 of 1,377 `b`-reached
+    /// stubs and no caller-side rule separates them: the 66
+    /// have only `b` callers, all mid-function or in gaps, and
+    /// so do the 1,311; the reference even absorbs a `b`-reached
+    /// stub into the caller's own blocks (`af @ 0x19a1980`
+    /// walks into 0x240e120) without listing it, while listing
+    /// `sym.plt.__objc_exec_class` (0x240ec80) whose `b`
+    /// callers are all in gaps. The rule is a reference-internal
+    /// `aaa` sequencing detail, not yet understood; seeding
+    /// stays off until it is found. The reachable-`b` targets
+    /// themselves live in `analyze_summary_with_calls`
+    /// (`collect_jumps`), gated off here: the walk costs peak RSS
+    /// on large sections (round 64: +57 MiB on arm64 libcocos)
+    /// and nothing consumes the jumps yet.
     fn seed_plt_functions(
         &mut self,
         call_targets: &std::collections::HashSet<u64>,
@@ -2000,6 +2036,8 @@ impl Core {
         } else {
             self.plt_call_targets(arch, &plt, hints)
         };
+        // `b`-reached stubs are NOT seeded (see the doc comment
+        // above): round 64 measured it net-negative.
         self.seed_plt_called(&plt, &called);
     }
 
@@ -2116,11 +2154,13 @@ impl Core {
 
     /// Scan one section's bytes for direct calls to a `.plt` stub and
     /// record the targets. AArch64 `bl`, ARM `bl`, Thumb `bl`, and
-    /// x86 `call rel32` are the direct-call encodings; anything else
-    /// (indirect calls, tail jumps) cannot name a stub this way.
-    /// Tail jumps (`b`) were tried: the reference lists only a few
-    /// `b`-reached stubs (66 on arm64 libcocos) but seeding all of
-    /// them added ~2,480 stubs it does not list, so `b` is not seeded.
+    /// x86 `call rel32` are the direct-call encodings. Tail jumps
+    /// (`b`) are NOT seeded from this byte scan: a `b` byte pattern
+    /// also occurs inside literal pools and misdecoded data, and
+    /// seeding those added ~2,480 stubs the reference never lists.
+    /// Seeding `b` targets from the control-flow walk instead was
+    /// measured round 64 and is also net-negative (+1,311 stubs
+    /// for 66 recovered); see `seed_plt_functions`.
     ///
     /// On ARM the scan is mode-aware, like the reference's `aac`
     /// sweep: the ranged hint map (`hints`, last hint at or below
@@ -3334,6 +3374,39 @@ mod tests {
         assert!(
             c.functions.iter().any(|f| f.addr == 0x1020),
             "expanded call target 0x1020 missing: {:?}",
+            c.functions.iter().map(|f| f.addr).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn analyze_drops_calls_from_broken_walk() {
+        // Round 64: a broken walk's calls are NOT followed, even
+        // though the reference's `r_core_af` anal_calls loop
+        // follows a broken function's refs. Dropping the gate
+        // was re-measured this round: it recovers 12 only-ref
+        // on armeabi libcocos (incl. the 0x112bb58 jump-alias
+        // stub, whose caller walk 0x112cf08 the reference's
+        // `af` follows despite ending ERROR) but adds 3,893
+        // unnamed `fcn.*` only-ours there — symdiff 2,592 ->
+        // 6,470. Our fixed-mode walk decodes garbage out of a
+        // broken walk where the reference's hint-guided walk
+        // stays in sync. Same shape as
+        // `analyze_expands_thumb_function_missed_by_sweep`, but
+        // the Thumb function at 0x100a ends in a self-loop
+        // (`b 0x100e` at 0x100e), so its walk is broken and the
+        // `bl 0x1020` must NOT be followed.
+        let mut code = vec![0u8; 0x24];
+        code[0..4].copy_from_slice(&[0x00, 0x00, 0xa0, 0xe1]); // 0x1000 mov r0, r0
+        code[4..8].copy_from_slice(&[0xff, 0xff, 0xff, 0xfb]); // 0x1004 blx 0x100a
+        code[8..12].copy_from_slice(&[0x1e, 0xff, 0x2f, 0xe1]); // 0x1008 bx lr
+        code[0xa..0xe].copy_from_slice(&[0x00, 0xf0, 0x09, 0xf8]); // 0x100a bl 0x1020
+        code[0xe..0x10].copy_from_slice(&[0xfe, 0xe7]); // 0x100e b 0x100e (self-loop)
+        code[0x20..0x22].copy_from_slice(&[0x70, 0x47]); // 0x1020 bx lr
+        let mut c = arm_core(code, vec![]);
+        c.analyze_all();
+        assert!(
+            !c.functions.iter().any(|f| f.addr == 0x1020),
+            "call target of broken walk 0x100a must be dropped: {:?}",
             c.functions.iter().map(|f| f.addr).collect::<Vec<_>>()
         );
     }

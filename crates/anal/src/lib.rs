@@ -335,18 +335,31 @@ pub fn analyze_summary(
     endian: Endian,
     base: u64,
 ) -> Result<Vec<(u64, u64)>> {
-    analyze_summary_with_calls(bytes, arch, endian, base).map(|(fns, _)| fns)
+    analyze_summary_with_calls(bytes, arch, endian, base, false).map(|(fns, _, _)| fns)
 }
 
 /// (function address/size pairs, direct call targets)
-pub type SummaryWithCalls = (Vec<(u64, u64)>, Vec<u64>);
+pub type SummaryWithCalls = (Vec<(u64, u64)>, Vec<u64>, Vec<u64>);
 
-/// Like `analyze_summary`, plus the direct call targets found in the sweep.
+/// Like `analyze_summary`, plus the direct call targets found in the sweep
+/// and — only when `collect_jumps` is set — the control-flow-reachable
+/// unconditional-jump targets (`b`, not `bl`): a `b` counts only if the
+/// control-flow walk from a function start reaches it (a `b` byte pattern
+/// in a literal pool or misdecoded data is not a real branch). The walk
+/// costs a visited set over the whole section (round 64 measured +57 MiB
+/// peak RSS on arm64 libcocos), so callers that do not need the jumps
+/// pass `false` and skip it. The jumps are currently not consumed for
+/// seeding (measured net-negative, see `seed_plt_functions` in r2core);
+/// they are kept for the AArch64 control-flow walk / ICOD work. Jump
+/// targets are returned unfiltered (they may lie outside the swept
+/// section, in `.plt`); call targets are filtered to the section, as
+/// before.
 pub fn analyze_summary_with_calls(
     bytes: &[u8],
     arch: Arch,
     endian: Endian,
     base: u64,
+    collect_jumps: bool,
 ) -> Result<SummaryWithCalls> {
     if bytes.is_empty() {
         return Err(Error::EmptyInput);
@@ -354,7 +367,7 @@ pub fn analyze_summary_with_calls(
     let dis = Disassembler::with_endian(arch, endian)?;
     let insns = dis.disassemble_tolerant_short(bytes, base)?;
     if insns.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let mut starts = find_starts_short(&insns, bytes, base, arch);
     starts.retain(|a| *a >= base && *a < base + bytes.len() as u64);
@@ -367,6 +380,61 @@ pub fn analyze_summary_with_calls(
         .collect();
     calls.sort_unstable();
     calls.dedup();
+    // Unconditional jumps only, and only from instructions the
+    // control-flow walk reaches from a function start (see
+    // below): a conditional branch to a stub is a tail call the
+    // reference also follows, but no fixture shows one (all 66
+    // `b`-reached stubs on arm64 libcocos are plain `b`).
+    // Reachability matters: the linear stream decodes literal
+    // pools and misdecoded data as instructions, so a `b` byte
+    // pattern there is not a real branch — seeding those added
+    // ~2,480 stubs the reference never lists. The reference
+    // follows a `b` CODE ref only from a function its `af`
+    // analyzed, i.e. from control-flow-reachable code.
+    // Skipped unless the caller asked for jumps: the walk costs
+    // a visited set over the whole section (round 64: +57 MiB
+    // peak RSS on arm64 libcocos) and nothing consumes the
+    // jumps yet.
+    let mut jumps: Vec<u64> = Vec::new();
+    if collect_jumps {
+        let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut stack: Vec<u64> = starts.clone();
+        while let Some(addr) = stack.pop() {
+            if !visited.insert(addr) {
+                continue;
+            }
+            let Ok(idx) = insns.binary_search_by_key(&addr, |i| i.address) else {
+                continue;
+            };
+            let insn = &insns[idx];
+            match insn.ty {
+                InsnType::Call => {
+                    // Calls return: only the fall-through is
+                    // reachable here (the callee is its own
+                    // start, walked from there).
+                    stack.push(insn.end_address());
+                }
+                InsnType::Jcc => {
+                    if let Some(t) = insn.branch_target {
+                        stack.push(t);
+                    }
+                    stack.push(insn.end_address());
+                }
+                InsnType::Jmp => {
+                    if let Some(t) = insn.branch_target {
+                        jumps.push(t);
+                        stack.push(t);
+                    }
+                }
+                InsnType::Ret => {}
+                _ => {
+                    stack.push(insn.end_address());
+                }
+            }
+        }
+    }
+    jumps.sort_unstable();
+    jumps.dedup();
     let mut out = Vec::with_capacity(starts.len());
     let mut sizes = vec![0u64; starts.len()];
     let mut cur = 0usize;
@@ -383,7 +451,7 @@ pub fn analyze_summary_with_calls(
             out.push((start, sizes[i]));
         }
     }
-    Ok((out, calls))
+    Ok((out, calls, jumps))
 }
 
 /// Linear call-target sweep mirroring the reference's `_anal_calls`
@@ -2703,11 +2771,38 @@ mod tests {
             0xd65f_03c0,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (fns, _) =
-            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000).unwrap();
+        let (fns, _, _) =
+            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
+                .unwrap();
         let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
         assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
         assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
+    }
+
+    #[test]
+    fn aarch64_summary_jumps_only_reachable() {
+        // Round 64: `b 0x1010` at the section base is reachable
+        // and its target is a jump; the `b 0x1020` after the
+        // `ret` is dead code (a literal-pool word decodes the
+        // same way) and must NOT be collected. Seeding the dead
+        // one added ~2,480 stubs the reference never lists on
+        // arm64 libcocos.
+        let words: [u32; 9] = [
+            0x1400_0004, // b 0x1010
+            0xd65f_03c0, // ret
+            0x1400_0008, // b 0x1020 (unreachable)
+            0xd65f_03c0, // ret
+            0xd65f_03c0, // 0x1010: ret
+            0xd65f_03c0,
+            0xd65f_03c0,
+            0xd65f_03c0,
+            0xd65f_03c0, // 0x1020: ret
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (_, _, jumps) =
+            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, true)
+                .unwrap();
+        assert_eq!(jumps, vec![0x1010], "jumps: {jumps:x?}");
     }
 
     #[test]
