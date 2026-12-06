@@ -902,6 +902,7 @@ impl Disassembler {
             Arch::Sh | Arch::ShCs | Arch::TriCore | Arch::Cris | Arch::V850 | Arch::Nds32 => 2,
             Arch::Sbpf => 8,
             Arch::LoongArch => 4,
+            Arch::MipsGnu => 4,
             Arch::Sparc | Arch::Sparc64 | Arch::PowerPc | Arch::PowerPc64 | Arch::PpcNz => 4,
             _ => 1,
         }

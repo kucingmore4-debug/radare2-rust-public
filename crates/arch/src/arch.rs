@@ -94,6 +94,7 @@ pub enum Arch {
     Pyc,
     M68kGnu,
     TriCoreGnu,
+    MipsGnu,
 }
 
 impl Arch {
@@ -192,6 +193,7 @@ impl Arch {
             Arch::Kvx => "kvx",
             Arch::Pyc => "pyc",
             Arch::M68kGnu => "m68k.gnu",
+            Arch::MipsGnu => "mips.gnu",
         }
     }
 
@@ -244,6 +246,7 @@ impl Arch {
             "kvx" => Arch::Kvx,
             "pyc" => Arch::Pyc,
             "m68k.gnu" | "m68k_gnu" => Arch::M68kGnu,
+            "mips.gnu" | "mips_gnu" => Arch::MipsGnu,
             "tricore" => Arch::TriCoreGnu,
             "tricore.cs" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
@@ -372,6 +375,7 @@ impl Arch {
             | Arch::Pyc
             | Arch::M68kGnu
             | Arch::TriCoreGnu
+            | Arch::MipsGnu
             | Arch::Rsp => 32,
             Arch::X86_64
             | Arch::Null
@@ -501,6 +505,7 @@ impl Arch {
                 | Arch::Pyc
                 | Arch::M68kGnu
                 | Arch::TriCoreGnu
+                | Arch::MipsGnu
                 | Arch::Xtensa
         )
     }
@@ -578,6 +583,7 @@ impl Arch {
                 | Arch::Pyc
                 | Arch::M68kGnu
                 | Arch::TriCoreGnu
+                | Arch::MipsGnu
                 | Arch::Xtensa
         )
     }
@@ -674,6 +680,7 @@ impl Arch {
             Arch::Pyc,
             Arch::M68kGnu,
             Arch::TriCoreGnu,
+            Arch::MipsGnu,
         ]
     }
 }

@@ -11,6 +11,8 @@ pub mod error;
 pub mod fallback;
 pub mod insn;
 mod java_ops;
+pub mod mips_gnu;
+mod mips_gnu_gen;
 pub mod regs;
 pub mod wasm;
 mod wasm_ops;

@@ -1600,3 +1600,43 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   vtable pointers, `af@@@i`, `aar`); the rule needs
   walk-reachability from the round-26 block-split claiming
   model. Full investigation in `docs/round61/differential.md`.
+
+## Round 62 differential decisions (2026-12-06)
+- Second ARM expansion pass from vtable seeds lands: symdiff
+  3,396 -> 3,367 (−29). `name_vtables` returns the added
+  `method.*` addresses; `expand_arm_calls_from_seeds` walks them
+  (ARM only), then `arm_icod_follow`, PLT re-seed and a second
+  `drop_shadowed_functions` that only re-judges newly added
+  functions (the `only` filter fixed a regression that dropped
+  0x16d488/0x16f60c/0x205674 on armeabi libgame).
+  `drop_shadowed_functions` also gains a call-target exemption
+  (the reference `aac` analyzes every `bl` target as its own
+  function even inside another span — block split). Residual:
+  ~89 method-called only-ref still missing on armeabi libcocos;
+  their callers' walks run and find the call but are
+  `broken=true`, so the round-23 broken-walk gate drops them.
+  Next lead is our divergent aa-hints (e.g. Thumb hint
+  0x1113fac); the reference's own sweep strands the same way, so
+  stranding itself is faithful.
+
+## Round 62 parity decisions (2026-12-06)
+- mips_gnu lands as arch 88/90 (342 -> 343/558), probe
+  263885/263885. Tables dumped verbatim from the C sources by a
+  small C program compiled against the reference headers;
+  operand decoders parsed from the `decode_*_operand` switches.
+  microMIPS is generated but unwired (no cpu plumbing for
+  disassembly); its items carry `#[allow(dead_code)]`.
+- PCREL targets print `0x%08x` (the reference's
+  `generic_print_address_func`), not `0x%x`.
+- Short tails decode as one `invalid` consuming the whole tail
+  (the reference's `MINOP_SIZE` advance), implemented by
+  returning `Ok(invalid)` from the decoder rather than `Err`.
+- Reference quirks found by probing, documented in
+  `docs/round62/parity.md`: `rasm2 -d` ignores `-s` (pc always
+  0); MIPS16 is unreachable in the reference's public paths (the
+  codealign gate returns `unaligned` before the plugin's
+  odd-address dispatch runs, in both the asm and anal layers).
+  The mips16 decoder stays wired to odd addresses in
+  `decode_mips_gnu` (faithful port of `print_insn_mips16`;
+  matching the reference exactly needs the cross-arch codealign
+  gate, which no arch in our codebase implements).

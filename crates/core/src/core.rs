@@ -1024,16 +1024,56 @@ impl Core {
             // `seed_plt_called` drops addresses already present.
             self.seed_plt_functions(&call_targets, &arm_hints);
         }
-        self.drop_shadowed_functions(arch);
+        self.drop_shadowed_functions(arch, &call_targets, &std::collections::HashSet::new(), None);
         self.name_init_array();
         // The `aar` xref scan runs before `avrr` in the reference,
         // and its xrefs truncate vtable runs (see `vtable_names`).
         // Computed here, after the sweep and expansion, from the
         // `aar`-time hint map, which `aac` does not change.
         let xref_targets = self.arm_xref_targets(&arm_hints);
-        self.name_vtables(&call_targets, &xref_targets);
+        let vtable_added = self.name_vtables(&call_targets, &xref_targets);
         if arch == r2arch::Arch::Aarch64 {
             self.seed_reloc_prologue_functions();
+        }
+        // Second expansion (round 62, ARM only): the reference's
+        // `af @@ method.*` analyzes every vtable method `avrr`
+        // added and follows its calls — the first expansion never
+        // sees those methods because they do not exist yet when it
+        // runs, so their `bl` targets (108 only-ref on armeabi
+        // libcocos, all called from `method.*` functions) are
+        // missed. Vtable slots hold even addresses, so the methods
+        // run ARM. The new calls re-seed `.plt`, the ICOD follow
+        // runs again from the new walks, and the shadow-drop runs
+        // again with the vtable methods exempt (the reference
+        // lists them even when one sits a few bytes inside
+        // another's span) and call targets exempt (see
+        // `drop_shadowed_functions`).
+        if arch == r2arch::Arch::Arm && !vtable_added.is_empty() {
+            let keep: std::collections::HashSet<u64> = vtable_added.iter().copied().collect();
+            let before: std::collections::HashSet<u64> =
+                self.functions.iter().map(|f| f.addr).collect();
+            let mut seeds2: Vec<(u64, bool)> = vtable_added.iter().map(|a| (*a, false)).collect();
+            let mut walks2 = self.expand_arm_calls_from_seeds(
+                &sections,
+                &mut seeds2,
+                &mut call_targets,
+                &mut Vec::new(),
+            );
+            self.store_walk_extents(&mut walks2);
+            self.truncate_extents();
+            self.arm_icod_follow(&sections, &mut walks2, &arm_hints, &mut call_targets);
+            self.store_walk_extents(&mut walks2);
+            self.truncate_extents();
+            self.seed_plt_functions(&call_targets, &arm_hints);
+            // Only the functions the second pass added are
+            // drop candidates (see `drop_shadowed_functions`).
+            let added2: std::collections::HashSet<u64> = self
+                .functions
+                .iter()
+                .map(|f| f.addr)
+                .filter(|a| !before.contains(a))
+                .collect();
+            self.drop_shadowed_functions(arch, &call_targets, &keep, Some(&added2));
         }
         // Estimate sizes from the next function's address, where the
         // analysis did not already measure one. A walked function
@@ -1429,7 +1469,24 @@ impl Core {
         call_targets: &mut std::collections::HashSet<u64>,
         found: &mut Vec<(u64, bool)>,
     ) -> std::collections::HashMap<u64, WalkRefs> {
-        self.expand_arm_calls_inner(sections, seeds, call_targets, found)
+        self.expand_arm_calls_inner(sections, seeds, call_targets, found, false)
+    }
+
+    /// Second expansion pass (round 62): walk ONLY the given
+    /// seeds — no symbol/entry re-seeding, so the first pass's
+    /// walks are not redone. Used for the vtable methods
+    /// `name_vtables` adds after the first expansion: the
+    /// reference's `af @@ method.*` analyzes each of them and
+    /// follows their calls, which the first pass never sees
+    /// because the methods do not exist yet when it runs.
+    fn expand_arm_calls_from_seeds(
+        &mut self,
+        sections: &[(u64, u64, u64)],
+        seeds: &mut Vec<(u64, bool)>,
+        call_targets: &mut std::collections::HashSet<u64>,
+        found: &mut Vec<(u64, bool)>,
+    ) -> std::collections::HashMap<u64, WalkRefs> {
+        self.expand_arm_calls_inner(sections, seeds, call_targets, found, true)
     }
 
     fn expand_arm_calls_inner(
@@ -1438,6 +1495,7 @@ impl Core {
         seeds: &mut Vec<(u64, bool)>,
         call_targets: &mut std::collections::HashSet<u64>,
         found: &mut Vec<(u64, bool)>,
+        seeds_only: bool,
     ) -> std::collections::HashMap<u64, WalkRefs> {
         let mut walks: std::collections::HashMap<u64, WalkRefs> = std::collections::HashMap::new();
         // Section bytes, loaded once.
@@ -1455,9 +1513,11 @@ impl Core {
         // low bit) beats the sweep's caller mode for the same
         // address — a Thumb function called from ARM code via `blx`
         // is seeded Thumb by its symbol, not ARM by its caller.
+        // With `seeds_only` (second pass) the given seeds are the
+        // whole worklist: no symbol/entry re-seeding.
         let mut seed_modes: std::collections::HashMap<u64, bool> =
             std::mem::take(seeds).into_iter().collect();
-        if let Some(bin) = &self.bin {
+        if !seeds_only && let Some(bin) = &self.bin {
             for s in bin
                 .symbols
                 .iter()
@@ -2293,8 +2353,29 @@ impl Core {
     /// the reference analyzes every valid symbol as its own function,
     /// so a tiny fall-through stub (libgcc `__subdf3`, one `eor` that
     /// flips a sign bit before falling into `__adddf3`) and the
-    /// function it falls into are both listed, not merged.
-    fn drop_shadowed_functions(&mut self, arch: r2arch::Arch) {
+    /// function it falls into are both listed, not merged. A start
+    /// that is a direct call target is never dropped either (round
+    /// 62): the reference's `aac` analyzes every `bl` target as its
+    /// own function even when it sits a few bytes inside another
+    /// function's span (block split), so a called prologue a few
+    /// bytes after the previous start is a real function, not a
+    /// shadow — the fall-through frame saves this pass targets are
+    /// never called. `keep` exempts further addresses (the vtable
+    /// methods `name_vtables` adds: the reference's `avrr` lists
+    /// them even when one sits a few bytes inside another's span).
+    /// `only` restricts the drop to the given addresses: the
+    /// second run (after the vtable expansion) must not re-judge
+    /// functions the first run already kept — a new function
+    /// inserted just before one would shadow it, and the
+    /// reference lists both (round 62: 0x16d488/0x16f60c/0x205674
+    /// on armeabi libgame were lost to exactly that).
+    fn drop_shadowed_functions(
+        &mut self,
+        arch: r2arch::Arch,
+        call_targets: &std::collections::HashSet<u64>,
+        keep: &std::collections::HashSet<u64>,
+        only: Option<&std::collections::HashSet<u64>>,
+    ) {
         let Some(bin) = &self.bin else {
             return;
         };
@@ -2325,6 +2406,17 @@ impl Core {
                 .collect();
             for w in addrs.windows(2) {
                 if symbol_addrs.contains(&w[1]) {
+                    continue;
+                }
+                if keep.contains(&w[1]) {
+                    continue;
+                }
+                if let Some(only) = only
+                    && !only.contains(&w[1])
+                {
+                    continue;
+                }
+                if call_targets.contains(&w[1]) {
                     continue;
                 }
                 if r2anal::is_shadowed_start(
@@ -2501,7 +2593,7 @@ impl Core {
         &mut self,
         call_targets: &std::collections::HashSet<u64>,
         xrefs: &std::collections::HashSet<u64>,
-    ) {
+    ) -> Vec<u64> {
         let pairs = self.vtable_name_pairs(xrefs);
         let pair_addrs: std::collections::HashSet<u64> =
             pairs.iter().map(|(addr, _)| *addr).collect();
@@ -2523,6 +2615,13 @@ impl Core {
                     && self.is_thunk_body(*addr))
             })
             .collect();
+        // Addresses this pass ADDS as functions (the `method.*`
+        // names): the reference's `af @@ method.*` analyzes each
+        // of them after `avrr`, so the caller walks their calls —
+        // the second expansion pass seeds from exactly this set
+        // (round 62). Renames and call-target adds are already
+        // walked by the first expansion.
+        let mut added: Vec<u64> = Vec::new();
         for (addr, name) in pairs {
             if call_targets.contains(&addr) {
                 if !self.functions.iter().any(|f| f.addr == addr) {
@@ -2533,9 +2632,13 @@ impl Core {
             match self.functions.iter_mut().find(|f| f.addr == addr) {
                 Some(f) if f.name.starts_with("fcn.") => f.name = name,
                 Some(_) => {}
-                None => self.add_function(addr, Some(name)),
+                None => {
+                    self.add_function(addr, Some(name));
+                    added.push(addr);
+                }
             }
         }
+        added
     }
 
     /// Seed functions reached only through a `.data.rel.ro`

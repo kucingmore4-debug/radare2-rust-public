@@ -58,6 +58,7 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("kvx", _) => Arch::Kvx,
         ("pyc", _) => Arch::Pyc,
         ("m68k.gnu" | "m68k_gnu", _) => Arch::M68kGnu,
+        ("mips.gnu" | "mips_gnu", _) => Arch::MipsGnu,
         ("tricore", _) => Arch::TriCoreGnu,
         ("tricore.cs" | "tricore_cs", _) => Arch::TriCore,
         ("xtensa", _) => Arch::Xtensa,

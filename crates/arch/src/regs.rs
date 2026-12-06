@@ -23,7 +23,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
             "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25",
             "x26", "x27", "x28", "x29", "x30", "x31", "pc",
         ],
-        Arch::Mips | Arch::Mips64 => &[
+        Arch::Mips | Arch::Mips64 | Arch::MipsGnu => &[
             "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5",
             "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1",
             "gp", "sp", "fp", "ra", "pc",
@@ -695,7 +695,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::X86_64 | Arch::X86Nasm => "rip",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "pc",
         Arch::Riscv32 | Arch::Riscv64 => "pc",
-        Arch::Mips | Arch::Mips64 => "pc",
+        Arch::Mips | Arch::Mips64 | Arch::MipsGnu => "pc",
         Arch::Sparc | Arch::Sparc64 => "pc",
         Arch::PowerPc | Arch::PowerPc64 => "pc",
         Arch::Wasm => "pc",
@@ -773,7 +773,7 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::X86 | Arch::X86_64 | Arch::X86Nasm => "rsp",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "sp",
         Arch::Riscv32 | Arch::Riscv64 => "sp",
-        Arch::Mips | Arch::Mips64 => "sp",
+        Arch::Mips | Arch::Mips64 | Arch::MipsGnu => "sp",
         Arch::Sparc | Arch::Sparc64 => "sp",
         Arch::PowerPc | Arch::PowerPc64 => "r1",
         Arch::Wasm => "sp",

@@ -78,6 +78,7 @@ pub fn decode_one_endian(
         Arch::Kvx => decode_kvx(bytes, base),
         Arch::M68kGnu => decode_m68k_gnu(bytes, base),
         Arch::TriCoreGnu => decode_tricore_gnu(bytes, base),
+        Arch::MipsGnu => crate::mips_gnu::decode_mips_gnu(bytes, base, endian),
         Arch::Xtensa => crate::xtensa::decode_xtensa(bytes, base),
         // pyc decode requires a pyc bin object/code object in the
         // reference (plugin.c get_func); without one it returns

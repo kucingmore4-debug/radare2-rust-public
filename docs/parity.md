@@ -4,7 +4,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-342 / 558 done.
+343 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
@@ -118,7 +118,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] mcore
 - [x] mcs96
 - [x] mips
-- [ ] mips_gnu
+- [x] mips_gnu (round 62; GNU mips-dis/opc table port, default loongson2f ISA/ASE, oldabi GPR names, numeric FPR/CP0/CP1/HWR names, alias-first hash-start scan, validate_insn_args gate, PCREL targets 0x%08x, short tails one invalid; microMIPS table/decoder generated but unwired, no cpu plumbing; diff_probe.py 263885/263885)
 - [x] msp430
 - [x] nds32 (round 47; nds32-dis.h port, words always big-endian, 16/32-bit forms, FPU switch fallthrough to fls/fss, plugin invalid/unknown post-processing; diff_probe.py 895628/895628)
 - [x] nios2
