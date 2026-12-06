@@ -4,7 +4,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 ## Summary
 
-343 / 558 done.
+344 / 558 done.
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
@@ -80,7 +80,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] amd29k (round 38; 207-entry table, default cpu 29000, gr/lr regs; diff_probe.py 154492/154492 with ebc/cr16)
 - [x] any_as (round 45; any.as external GNU/LLVM assembler port incl. cpu x86/arm/ppc/gas/generic, syntax, endian, RASM2_AS/R2_*_AS env, BEGINMARK extraction; decode one-byte invalid; diff_probe.py 39161/39161 with any_vasm/x86_nasm)
 - [x] any_vasm (round 45; any.vasm r2pm vasm<cpu>_std delegation, cpu validated as plain name; decode one-byte invalid; diff_probe.py 39161/39161)
-- [ ] arc
+- [x] arc (round 66; ARCTangent 7087-opcode table decoder + ARCompact port, both endians, arc600/arc700/nps400/hs38, plugin size rules incl. arcompact_op 2/4/6/8; diff_probe.py 1005027/1005027)
 - [x] arm
 - [x] avr (round 42; instruction-set table decoder incl. ghost-register simplified forms, long jmp/call/lds/sts, .word/truncated invalid; diff_probe.py 404422/404422 with bpf)
 - [x] bf

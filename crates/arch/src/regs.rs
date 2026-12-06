@@ -686,6 +686,15 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         Arch::Sm5xx => &[
             "acc", "bl", "bm", "bmask", "c", "skip", "w", "r", "sp", "pc",
         ],
+        // The arc plugin's regs callback returns NULL for bits != 16;
+        // the 16-bit (ARCompact) profile lists r0-r25, gp, fp, sp,
+        // ilink1, ilink2, blink, lp_count and pcl.
+        Arch::Arc | Arch::Arc600 | Arch::Arc700 => &[],
+        Arch::ArcCompact | Arch::ArcCompact700 => &[
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
+            "gp", "fp", "sp", "ilink1", "ilink2", "blink", "lp_count", "pcl",
+        ],
     }
 }
 
@@ -765,6 +774,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
         Arch::BpfMr => "pc",
         Arch::I4004 | Arch::Lh5801 => "PC",
         Arch::Cosmac => "r0",
+        Arch::Arc | Arch::Arc600 | Arch::Arc700 | Arch::ArcCompact | Arch::ArcCompact700 => "pcl",
     }
 }
 
@@ -847,5 +857,6 @@ pub fn stack_pointer(arch: Arch) -> &'static str {
         Arch::Cosmac => "r1",
         Arch::Mcs96 => "r3",
         Arch::Mcore => "r1",
+        Arch::Arc | Arch::Arc600 | Arch::Arc700 | Arch::ArcCompact | Arch::ArcCompact700 => "sp",
     }
 }

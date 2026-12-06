@@ -62,6 +62,8 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("tricore", _) => Arch::TriCoreGnu,
         ("tricore.cs" | "tricore_cs", _) => Arch::TriCore,
         ("xtensa", _) => Arch::Xtensa,
+        ("arc", 16) => Arch::ArcCompact,
+        ("arc", _) => Arch::Arc,
         ("6502" | "m6502", _) => Arch::M6502,
         ("6502_cs" | "6502.cs", _) => Arch::M6502Cs,
         ("chip8", _) => Arch::Chip8,
@@ -158,6 +160,38 @@ impl Disassembler {
     /// or a little-endian SPARC file decodes like the reference.
     pub fn with_endian(arch: &str, bits: u32, endian: Endian) -> Result<Self> {
         let inner = ArchDisassembler::with_endian(arch_for(arch, bits)?, endian)?;
+        Ok(Self { inner })
+    }
+
+    /// Decode with an explicit CPU (reference `-c`, `asm.cpu`) and
+    /// endianness. Only `arc` uses the CPU today: `arc60*` selects
+    /// the ARC600 machine, `arc700`/`nps400` the ARC700 machine,
+    /// anything else the ARCv2 default; bits 16 selects ARCompact
+    /// regardless of CPU.
+    pub fn with_cpu_endian(
+        arch: &str,
+        bits: u32,
+        cpu: Option<&str>,
+        endian: Endian,
+    ) -> Result<Self> {
+        let mut resolved = arch_for(arch, bits)?;
+        if arch.eq_ignore_ascii_case("arc") {
+            if bits == 16 {
+                resolved = Arch::ArcCompact;
+                if let Some(cpu) = cpu
+                    && (cpu.eq_ignore_ascii_case("arc700") || cpu.eq_ignore_ascii_case("nps400"))
+                {
+                    resolved = Arch::ArcCompact700;
+                }
+            } else if let Some(cpu) = cpu {
+                if cpu.starts_with("arc60") {
+                    resolved = Arch::Arc600;
+                } else if cpu.eq_ignore_ascii_case("arc700") || cpu.eq_ignore_ascii_case("nps400") {
+                    resolved = Arch::Arc700;
+                }
+            }
+        }
+        let inner = ArchDisassembler::with_endian(resolved, endian)?;
         Ok(Self { inner })
     }
 

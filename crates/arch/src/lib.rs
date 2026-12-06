@@ -4,6 +4,9 @@
 //! AArch64 also have a hand-written decoder used as a fallback. Assembly
 //! covers common x86-64 and AArch64 encodings with numeric branch targets.
 
+pub mod arc;
+pub mod arc_compact;
+mod arc_gen;
 pub mod arch;
 pub mod asm;
 pub mod disasm;

@@ -80,6 +80,11 @@ pub fn decode_one_endian(
         Arch::TriCoreGnu => decode_tricore_gnu(bytes, base),
         Arch::MipsGnu => crate::mips_gnu::decode_mips_gnu(bytes, base, endian),
         Arch::Xtensa => crate::xtensa::decode_xtensa(bytes, base),
+        Arch::Arc => crate::arc::decode_arc(bytes, base, crate::arc::ArcMach::ArcV2, endian),
+        Arch::Arc600 => crate::arc::decode_arc(bytes, base, crate::arc::ArcMach::Arc600, endian),
+        Arch::Arc700 => crate::arc::decode_arc(bytes, base, crate::arc::ArcMach::Arc700, endian),
+        Arch::ArcCompact => crate::arc::decode_arc_compact(bytes, base, endian, false),
+        Arch::ArcCompact700 => crate::arc::decode_arc_compact(bytes, base, endian, true),
         // pyc decode requires a pyc bin object/code object in the
         // reference (plugin.c get_func); without one it returns
         // false for every byte, so rasm2 prints one-byte invalid.

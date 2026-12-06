@@ -1795,3 +1795,30 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
 - Clippy note: this cargo rejects bare `-D warnings` on
   `cargo clippy` (`unexpected argument '-D'`); use
   `cargo clippy --workspace --all-targets -- -D warnings`.
+
+## Round 66 decisions (2026-12-06)
+
+- ARC bits-16 `rasm2 -d` size comes from the plugin's
+  `arcompact_op`, not from `ARCompact_decodeInstr`: `decode`
+  disassembles for the mnemonic, then `arcompact_op` overwrites
+  the size (2 when the major opcode is >= 0x0c, else 4; 8 for
+  limm fields and genops add subopcodes 0x00/0x01/0x14/0x15/0x16;
+  6 for the 0x0e limm case; 8 for gp-relative add_s; 4 for
+  nop_s). Below 8 remaining bytes `arcompact_op` returns early
+  and the disassembler size stands. Ported as
+  `arcompact_op_size` in `crates/arch/src/arc_compact.rs`.
+  The same decode-size != disassembly-size pattern is worth
+  checking when porting other GNU-based plugins.
+- ARCompact fallthroughs matter: major-4 subopcodes 32/33 are
+  `j` (they fall through to the 34/35 arm, whose `if
+  (!instrName)` leaves `j` in place); only 34/35 are `jl`.
+- `WRITE_FORMAT_x_COMMA_LB` is `("", ", [", "", ",[")`: the
+  comma-space-bracket applies to registers, the comma-bracket
+  (no space) to immediates/limms.
+- `arc_gen.rs` carries `#![allow(unused)]` alongside
+  `#![allow(clippy::all)]`: the generated tables/extracts have
+  unused consts/muts/parens by construction (same precedent as
+  the existing clippy allow and `mips_gnu_gen.rs`
+  `#[allow(dead_code)]` items).
+- Reference `rasm2` cannot assemble arc (no encode callback),
+  so the assembler-plugin `arc` parity line stays `[ ]`.

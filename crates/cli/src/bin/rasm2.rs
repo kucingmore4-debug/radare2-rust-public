@@ -65,11 +65,16 @@ fn main() -> Result<()> {
         };
         let hex: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         let code = r2util::hex::decode(&hex)?;
-        let d = if args.endian_big {
-            Disassembler::with_endian(&args.arch, args.bits, Endian::Big)?
-        } else {
-            Disassembler::new(&args.arch, args.bits)?
-        };
+        let d = Disassembler::with_cpu_endian(
+            &args.arch,
+            args.bits,
+            args.cpu.as_deref(),
+            if args.endian_big {
+                Endian::Big
+            } else {
+                Endian::Little
+            },
+        )?;
         if args.json {
             let insns = d.disasm(&code, offset, usize::MAX)?;
             println!("{}", serde_json::to_string_pretty(&insns)?);

@@ -96,6 +96,11 @@ pub enum Arch {
     M68kGnu,
     TriCoreGnu,
     MipsGnu,
+    Arc,
+    Arc600,
+    Arc700,
+    ArcCompact,
+    ArcCompact700,
 }
 
 impl Arch {
@@ -196,6 +201,11 @@ impl Arch {
             Arch::Pyc => "pyc",
             Arch::M68kGnu => "m68k.gnu",
             Arch::MipsGnu => "mips.gnu",
+            Arch::Arc => "arc",
+            Arch::Arc600 => "arc600",
+            Arch::Arc700 => "arc700",
+            Arch::ArcCompact => "arc.compact",
+            Arch::ArcCompact700 => "arc.compact700",
         }
     }
 
@@ -249,6 +259,11 @@ impl Arch {
             "pyc" => Arch::Pyc,
             "m68k.gnu" | "m68k_gnu" => Arch::M68kGnu,
             "mips.gnu" | "mips_gnu" => Arch::MipsGnu,
+            "arc" => Arch::Arc,
+            "arc600" | "arc601" => Arch::Arc600,
+            "arc700" => Arch::Arc700,
+            "arc.compact" | "arc_compact" => Arch::ArcCompact,
+            "arc.compact700" | "arc_compact700" => Arch::ArcCompact700,
             "tricore" => Arch::TriCoreGnu,
             "tricore.cs" | "tricore_cs" | "tc162" => Arch::TriCore,
             "java" => Arch::Java,
@@ -379,7 +394,11 @@ impl Arch {
             | Arch::M68kGnu
             | Arch::TriCoreGnu
             | Arch::MipsGnu
+            | Arch::Arc
+            | Arch::Arc600
+            | Arch::Arc700
             | Arch::Rsp => 32,
+            Arch::ArcCompact | Arch::ArcCompact700 => 16,
             Arch::X86_64
             | Arch::Null
             | Arch::Aarch64
@@ -511,6 +530,11 @@ impl Arch {
                 | Arch::TriCoreGnu
                 | Arch::MipsGnu
                 | Arch::Xtensa
+                | Arch::Arc
+                | Arch::Arc600
+                | Arch::Arc700
+                | Arch::ArcCompact
+                | Arch::ArcCompact700
         )
     }
 
@@ -590,6 +614,11 @@ impl Arch {
                 | Arch::TriCoreGnu
                 | Arch::MipsGnu
                 | Arch::Xtensa
+                | Arch::Arc
+                | Arch::Arc600
+                | Arch::Arc700
+                | Arch::ArcCompact
+                | Arch::ArcCompact700
         )
     }
 
@@ -687,6 +716,11 @@ impl Arch {
             Arch::M68kGnu,
             Arch::TriCoreGnu,
             Arch::MipsGnu,
+            Arch::Arc,
+            Arch::Arc600,
+            Arch::Arc700,
+            Arch::ArcCompact,
+            Arch::ArcCompact700,
         ]
     }
 }
