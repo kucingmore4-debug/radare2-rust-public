@@ -2542,6 +2542,22 @@ fn find_starts_short(insns: &[r2arch::ShortInsn], bytes: &[u8], base: u64, arch:
             starts.insert(insn.address);
         }
     }
+    // Pointer-authentication prologues (`paciasp`/`pacibsp`, the
+    // reference's `aap` exact patterns) start a function wherever
+    // they occur: compilers emit them only at function entries, so
+    // unlike `stp`/`sub sp` they are never a mid-function save.
+    // Round 65: arm64 libcocos `fcn.0240a9fc` opens with `pacibsp`
+    // after three `bl`s — no terminator before it, so none of the
+    // rules above fire — and the reference (via `aap`) lists it.
+    // The other four reference exact patterns are register-form
+    // PACIA/AUTIA, which can occur mid-function, so they stay out.
+    if arch == Arch::Aarch64 {
+        for insn in insns {
+            if matches!(word(insn.address), Some(0xd503_237f) | Some(0xd503_233f)) {
+                starts.insert(insn.address);
+            }
+        }
+    }
     starts.into_iter().collect()
 }
 
@@ -2610,6 +2626,15 @@ fn find_starts(insns: &[Instruction], bytes: &[u8], base: u64) -> Vec<u64> {
                 || matches!(insns[i - 1].ty, InsnType::Ret | InsnType::Jmp)
                 || is_zero_bytes(bytes, base, insns[i - 1].address, insns[i - 1].size()))
         {
+            starts.insert(insn.address);
+        }
+    }
+    // Pointer-authentication prologues (`paciasp`/`pacibsp`) start a
+    // function wherever they occur (see `find_starts_short`): the
+    // reference lists `fcn.0240a9fc` on arm64 libcocos, whose
+    // `pacibsp` follows three `bl`s with no terminator before it.
+    for insn in insns {
+        if insn.mnemonic == "paciasp" || insn.mnemonic == "pacibsp" {
             starts.insert(insn.address);
         }
     }
@@ -2768,6 +2793,53 @@ mod tests {
             0xf81c_0ff9,
             0xa901_5ff8,
             0xa902_57f6,
+            0xd65f_03c0,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (fns, _, _) =
+            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
+                .unwrap();
+        let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
+        assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
+        assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
+    }
+
+    #[test]
+    fn aarch64_pacibsp_prologue_starts_at_pacibsp() {
+        // Round 65: ret; pacibsp; stp x29, x30, [sp, #-16]!; ret.
+        // The function starts at the `pacibsp`, not at the `stp` 4
+        // bytes later: all 29 pacibsp words in arm64 libcocos
+        // `.text` are reference function starts, and 6 were missed
+        // because the sweep only saw the following `stp`.
+        let words: [u32; 4] = [
+            0xd65f_03c0, // ret
+            0xd503_233f, // pacibsp
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0xd65f_03c0, // ret
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (fns, _, _) =
+            analyze_summary_with_calls(&bytes, Arch::Aarch64, Endian::Little, 0x1000, false)
+                .unwrap();
+        let addrs: Vec<u64> = fns.iter().map(|(a, _)| *a).collect();
+        assert!(addrs.contains(&0x1004), "starts: {addrs:x?}");
+        assert!(!addrs.contains(&0x1008), "starts: {addrs:x?}");
+    }
+
+    #[test]
+    fn aarch64_pacibsp_prologue_starts_mid_stream() {
+        // Round 65: `bl; bl; bl; pacibsp; stp x29, x30, [sp, #-16]!`
+        // — the `pacibsp` follows calls, not a terminator, so none
+        // of the after-terminator rules fire. The reference lists
+        // `fcn.0240a9fc` here (arm64 libcocos). The `pacibsp` word
+        // itself is the start; the `bl` targets are not starts
+        // (they are outside this byte range).
+        let words: [u32; 6] = [
+            0x9400_0001, // bl 0x1004 (self-range, harmless)
+            0xd503_233f, // pacibsp at 0x1004
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0xd65f_03c0, // ret
+            0xd65f_03c0,
             0xd65f_03c0,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

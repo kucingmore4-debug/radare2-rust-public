@@ -523,7 +523,22 @@ pub fn prologue_flags(mnemonic: &str, operands: &str) -> (bool, bool) {
         || (mnemonic == "push" && operands.contains("lr"))
         || (mnemonic == "stp" && operands.contains("x29"))
         || (mnemonic == "addiu" && operands.starts_with("sp"));
+    // AArch64 pointer-authentication prologues (`paciasp`/`pacibsp`,
+    // the reference's `aap` exact prelude patterns `7f2303d5` /
+    // `3f2303d5`): a function that signs its return address opens
+    // with one of these, followed by the frame setup. Round 65:
+    // all 29 such words in arm64 libcocos `.text` are reference
+    // function starts and 6 were missed because the sweep only saw
+    // the following `stp` (4 bytes late). Weak only: they are never
+    // a boundary start on their own (a `paciasp` in a literal pool
+    // must not split a function the way a strong prologue would).
+    // The other four reference exact patterns (`dac1a7fe` etc.,
+    // register-form PACIA/AUTIA) are NOT prologues: capstone does
+    // not even decode them, they can occur mid-function signing a
+    // pointer, and none occurs in either AArch64 fixture.
     let weak = strong
+        || mnemonic == "paciasp"
+        || mnemonic == "pacibsp"
         || (mnemonic == "sub" && operands.starts_with("sp, sp, #"))
         || (mnemonic == "sub" && operands.starts_with("sp, #"));
     (weak, strong)

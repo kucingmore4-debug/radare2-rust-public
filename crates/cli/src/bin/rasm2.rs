@@ -120,14 +120,62 @@ fn main() -> Result<()> {
     } else {
         Endian::Little
     };
-    let bytes = assemble_cpu_syntax(
+    let bytes = match assemble_cpu_syntax(
         &args.arch,
         args.bits,
         &text,
         endian,
         args.cpu.as_deref(),
         args.syntax.as_deref(),
-    )?;
+    ) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The reference (libr/asm/asm.c, `r_asm_assemble`) logs
+            // `ERROR: Cannot assemble '<line>' at line <n>` on failure
+            // and rasm2 exits 1 with no stdout. Match that text
+            // exactly (round 65: x86.nz probe, 10 both-fail cases
+            // differed only in the error text). The failing line is
+            // the first line that fails on its own; if every line
+            // assembles alone (a cross-line label/branch failure),
+            // fall back to line 1 with the first non-empty line.
+            let (line_no, line) = failing_line(
+                &args.arch,
+                args.bits,
+                &text,
+                endian,
+                args.cpu.as_deref(),
+                args.syntax.as_deref(),
+            );
+            eprintln!("ERROR: Cannot assemble '{line}' at line {line_no}");
+            std::process::exit(1);
+        }
+    };
     println!("{}", r2util::hex::encode(&bytes));
     Ok(())
+}
+
+/// First line of `text` that fails to assemble on its own, as
+/// (1-based line number, line text). See the rasm2 error path above.
+fn failing_line(
+    arch: &str,
+    bits: u32,
+    text: &str,
+    endian: Endian,
+    cpu: Option<&str>,
+    syntax: Option<&str>,
+) -> (usize, String) {
+    let mut first = (1usize, String::new());
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if first.1.is_empty() {
+            first = (i + 1, trimmed.to_string());
+        }
+        if assemble_cpu_syntax(arch, bits, trimmed, endian, cpu, syntax).is_err() {
+            return (i + 1, trimmed.to_string());
+        }
+    }
+    first
 }

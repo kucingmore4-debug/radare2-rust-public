@@ -158,7 +158,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 - [x] ws (round 30; wsdis.c port incl. push-prints-size and flow overrun; diff_probe.py 22/22 with uxn)
 - [x] x86
 - [x] x86_nasm (round 45; x86.nasm external nasm port, intel-only, xmmword/ymmword/zmmword strip, 512-byte cap; decode via x86 capstone at 32/64 bits, 16-bit x86 decode remains the pre-existing gap; diff_probe.py 39161/39161)
-- [ ] x86_nz
+- [ ] x86_nz (round 64: probe 128/262 -> 247/262 after the shared x86_64 encoder extension; round 65: 247/262 -> 257/262 after rasm2 prints the reference `ERROR: Cannot assemble '<line>' at line 1` text on assemble failure (libr/asm/asm.c), fixing the 10 both-fail error-text cases. Remaining 5 misses are nzasm bugs deliberately not reproduced: 4 VEX operand-swap (shlx/sarx/shrx/bextr emit the swapped-source encoding) + 1 `jcxz` garbage-bytes emit)
 - [x] xap
 - [x] xcore_cs
 - [x] xtensa (round 61; GNU xtensa-modules.c table port + transpiled field/slot/operand decoders, 32-bit only, no assembler like the reference; plugin 4-byte read limit so FLIX word 1 is always zero; diff_probe.py 1056308/1056308)

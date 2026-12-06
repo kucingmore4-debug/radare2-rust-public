@@ -1750,3 +1750,48 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
 - Probe address note: `docs/round63/x86_nz_probe.py` says addr
   0x1000, but both binaries assemble at address 0 (verified:
   `je 0x1002` -> `0f84fc0f0000` on both).
+
+## Round 65 decisions (2026-12-06)
+- Parity stays 343/558; `x86.nz` NOT marked `[x]`: probe
+  247/262 -> 257/262 after rasm2 prints the reference `ERROR:
+  Cannot assemble '<line>' at line <n>` text on assemble failure
+  (`failing_line`: first line that fails on its own, else line 1
+  with the first non-empty line). Remaining 5 misses are the
+  nzasm bugs deliberately not reproduced (4 VEX operand-swap +
+  1 `jcxz` garbage-bytes emit); 257/262 is the honest ceiling.
+- `paciasp`/`pacibsp` are function starts wherever they occur
+  (arm64 libcocos: all 29 such words are reference function
+  starts; 6 recovered, symdiff 2592 -> 2581). The other four
+  reference `aap` exact patterns (register-form PACIA/AUTIA) stay
+  out: capstone does not decode them, they can occur
+  mid-function, none occurs in either AArch64 fixture.
+- DO-NOT-RETRY: `aap` phase-split PLT `b` seeding (third
+  net-negative PLT `b` attempt after round 64's two). The
+  stepwise reference probe proves `aap` creates 65/66 b-only
+  `sym.plt.*` stubs on arm64 libcocos, and raw caller data proves
+  the phase discriminator is real (53/66 true stubs have all
+  `b` callers in `aap`-added functions, 0 all-pre; 413/441
+  spurious stubs have all callers in pre-`aap` functions). But
+  our pre-`aap` set approximation differs from the reference's
+  in membership, not size (closure 41,577, +`aac` sweep targets
+  only 42,477, vs reference 59,633 pre-`aap` functions), and our
+  control-flow-walk attribution is noisier than the raw byte
+  scan (it follows `b` chains through gaps). Measured:
+  phase-split alone symdiff 2581 -> 2956 (+441 only-ours
+  `sym.plt`, all 66 recovered); phase-split + pre-caller veto
+  2581 -> 2876 (+348 only-ours, 13 mixed-caller true stubs
+  lost). Reverted in full (`seed_aap_plt_stubs`,
+  `r2anal::function_edges` + tests removed). A future attempt
+  would need the reference's exact pre-`aap` function set, not
+  an approximation. Related trap, also found while wiring it in:
+  a per-section edge walk silently drops every out-of-section
+  target — PLT stubs live in `.plt`, outside the exec sections,
+  so the first wired measurement recorded 0 stub jumps despite
+  1,134 raw `b`s to the 66 stubs.
+- `plt66_probe.py` dynsym hypothesis is unusable: its `.plt`
+  range regex reads the `readelf -SW` offset column as the size,
+  and its reference-afl regex does not strip ANSI codes (reports
+  0 reference `sym.plt` functions). Do not cite its numbers.
+- Clippy note: this cargo rejects bare `-D warnings` on
+  `cargo clippy` (`unexpected argument '-D'`); use
+  `cargo clippy --workspace --all-targets -- -D warnings`.
