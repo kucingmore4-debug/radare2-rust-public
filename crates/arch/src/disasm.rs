@@ -176,7 +176,7 @@ fn normalize_operands(arch: Arch, mnemonic: &str, operands: &str) -> String {
         // at the operand width (`add rax, 0xffffffffffffffff`,
         // `add eax, 0xffffffff`); bundled capstone prints
         // `qword ptr [rax]` and `-1`.
-        Arch::X86 | Arch::X86_64 | Arch::X86Nasm => {
+        Arch::X86 | Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz => {
             let mut ops = operands.replace(" ptr ", " ");
             if let Some(rest) = ops.strip_prefix("ptr ") {
                 ops = rest.to_string();
@@ -568,7 +568,9 @@ fn build_capstone(arch: Arch, endian: Endian) -> Option<Capstone> {
         Arch::X86 => builder.x86().mode(x86::ArchMode::Mode32).build(),
         // x86.nasm is encode-only; decoding falls back to the x86
         // capstone plugin, like the reference.
-        Arch::X86_64 | Arch::X86Nasm => builder.x86().mode(x86::ArchMode::Mode64).build(),
+        Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz => {
+            builder.x86().mode(x86::ArchMode::Mode64).build()
+        }
         Arch::Arm => builder
             .arm()
             .mode(arm::ArchMode::Arm)
@@ -801,8 +803,10 @@ impl Disassembler {
                             break;
                         }
                         if (self.arch == Arch::M680x && m680x_rejects(&bytes[covered..]))
-                            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
-                                && x86_lock_rejects(self.arch, &bytes[covered..]))
+                            || (matches!(
+                                self.arch,
+                                Arch::X86 | Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz
+                            ) && x86_lock_rejects(self.arch, &bytes[covered..]))
                         {
                             break;
                         }
@@ -957,8 +961,10 @@ impl Disassembler {
                                 break;
                             }
                             if (self.arch == Arch::M680x && m680x_rejects(&bytes[offset + start..]))
-                                || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
-                                    && x86_lock_rejects(self.arch, &bytes[offset + start..]))
+                                || (matches!(
+                                    self.arch,
+                                    Arch::X86 | Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz
+                                ) && x86_lock_rejects(self.arch, &bytes[offset + start..]))
                             {
                                 done = true;
                                 break;
@@ -1133,8 +1139,10 @@ impl Disassembler {
             return Ok(None);
         }
         if (self.arch == Arch::M680x && m680x_rejects(bytes))
-            || (matches!(self.arch, Arch::X86 | Arch::X86_64 | Arch::X86Nasm)
-                && x86_lock_rejects(self.arch, bytes))
+            || (matches!(
+                self.arch,
+                Arch::X86 | Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz
+            ) && x86_lock_rejects(self.arch, bytes))
         {
             return Err(Error::Truncated { offset: 0 });
         }

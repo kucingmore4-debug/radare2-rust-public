@@ -84,6 +84,7 @@ pub enum Arch {
     AnyAs,
     AnyVasm,
     X86Nasm,
+    X86Nz,
     ShCs,
     LoongArch,
     Sbpf,
@@ -184,6 +185,7 @@ impl Arch {
             Arch::AnyAs => "any.as",
             Arch::AnyVasm => "any.vasm",
             Arch::X86Nasm => "x86.nasm",
+            Arch::X86Nz => "x86.nz",
             Arch::ShCs => "sh.cs",
             Arch::LoongArch => "loongarch",
             Arch::Sbpf => "sbpf",
@@ -298,6 +300,7 @@ impl Arch {
             "any.as" | "any_as" => Arch::AnyAs,
             "any.vasm" | "any_vasm" => Arch::AnyVasm,
             "x86.nasm" | "x86_nasm" => Arch::X86Nasm,
+            "x86.nz" | "x86_nz" => Arch::X86Nz,
             _ => return None,
         })
     }
@@ -391,6 +394,7 @@ impl Arch {
             | Arch::AnyAs
             | Arch::AnyVasm
             | Arch::X86Nasm
+            | Arch::X86Nz
             | Arch::LoongArch
             | Arch::Sbpf
             | Arch::Kvx
@@ -573,6 +577,7 @@ impl Arch {
                 | Arch::AnyAs
                 | Arch::AnyVasm
                 | Arch::X86Nasm
+                | Arch::X86Nz
                 | Arch::Sh
                 | Arch::LoongArch
                 | Arch::Sbpf
@@ -669,6 +674,7 @@ impl Arch {
             Arch::AnyAs,
             Arch::AnyVasm,
             Arch::X86Nasm,
+            Arch::X86Nz,
             Arch::Sh,
             Arch::ShCs,
             Arch::LoongArch,

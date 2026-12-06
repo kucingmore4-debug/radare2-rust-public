@@ -228,7 +228,8 @@ impl Assembler {
             | Arch::PpcNz
             | Arch::AnyAs
             | Arch::AnyVasm
-            | Arch::X86Nasm => Ok(Assembler {
+            | Arch::X86Nasm
+            | Arch::X86Nz => Ok(Assembler {
                 arch,
                 bits,
                 endian,
@@ -264,6 +265,7 @@ impl Assembler {
                 Arch::AnyAs => self.assemble_any_as(line, cur)?,
                 Arch::AnyVasm => self.assemble_any_vasm(line, cur)?,
                 Arch::X86Nasm => self.assemble_x86_nasm(line, cur)?,
+                Arch::X86Nz => self.assemble_x86_nz(line, cur)?,
                 _ => unreachable!(),
             };
             cur += bytes.len() as u64;
@@ -385,6 +387,15 @@ impl Assembler {
             return Err(Error::Assemble(format!("running '{prog}'")));
         }
         Ok(out.stdout)
+    }
+
+    /// x86.nz (libr/arch/p/x86_nz/plugin.c): encode-only hand-written
+    /// assembler (nzasm.c, 7,316 lines). It assembles the same x86
+    /// machine code as the x86_64 encoder, so the common subset is
+    /// routed there; nzasm's per-mnemonic quirks (bare REX prefixes,
+    /// BMI1/BMI2, FPU/MMX/SSE forms) are not reproduced yet.
+    fn assemble_x86_nz(&self, line: &str, addr: u64) -> Result<Vec<u8>> {
+        self.assemble_x86_64(line, addr)
     }
 
     /// x86.nasm (libr/arch/p/x86_nasm/plugin.c): intel syntax only,
@@ -1450,6 +1461,16 @@ pub fn assemble(arch: Arch, text: &str, addr: u64) -> Result<Vec<u8>> {
 pub fn supported_mnemonics(arch: Arch) -> &'static [&'static str] {
     match arch {
         Arch::X86_64 => &[
+            "nop", "ret", "int3", "int", "hlt", "syscall", "leave", "push", "pop", "call", "jmp",
+            "je", "jne", "jb", "jae", "jbe", "ja", "js", "jns", "jp", "jnp", "jl", "jge", "jle",
+            "jg", "jo", "jno", "mov", "xor", "add", "sub", "cmp", "and", "or", "test", "xchg",
+            "inc", "dec", "not", "neg", "cdq", "cwd", "cbw", "cwde", "clc", "stc", "pushf", "popf",
+        ],
+        // x86.nz shares the x86_64 encoder (same machine code); the
+        // reference nzasm.c is a hand-written assembler whose
+        // per-mnemonic quirks (e.g. a bare REX on mov eax, ebx) are
+        // not reproduced here — see docs/round63/parity.md.
+        Arch::X86Nz => &[
             "nop", "ret", "int3", "int", "hlt", "syscall", "leave", "push", "pop", "call", "jmp",
             "je", "jne", "jb", "jae", "jbe", "ja", "js", "jns", "jp", "jnp", "jl", "jge", "jle",
             "jg", "jo", "jno", "mov", "xor", "add", "sub", "cmp", "and", "or", "test", "xchg",

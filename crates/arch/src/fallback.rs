@@ -16,7 +16,7 @@ pub fn decode_one_endian(
     endian: crate::Endian,
 ) -> Result<Instruction> {
     match arch {
-        Arch::X86_64 | Arch::X86Nasm => decode_x86_64(bytes, base),
+        Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz => decode_x86_64(bytes, base),
         Arch::Aarch64 => decode_aarch64(bytes, base),
         Arch::M6502 => decode_m6502(bytes, base),
         Arch::Chip8 => decode_chip8(bytes, base),

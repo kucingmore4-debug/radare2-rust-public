@@ -1640,3 +1640,45 @@ Full tables and caveats in docs/benchmarks.md round-20 section.
   `decode_mips_gnu` (faithful port of `print_insn_mips16`;
   matching the reference exactly needs the cross-arch codealign
   gate, which no arch in our codebase implements).
+
+## Round 63 differential decisions (2026-12-06)
+- `arm_aa_hints` seeds from `bin.entries` after the FUNC symbols,
+  as in the reference's `cmd_aa` (entry, symbols, main, entries):
+  the `.init_array` / `.fini_array` / `.preinit_array` targets.
+  Their walks write the hints the sweep needs — on armeabi
+  libcocos 657 of 1,611 init targets have no symbol, aa-hints
+  128,281 -> 129,627, symdiff 3,367 -> 2,592 (95 recovered incl.
+  0x117380c/0x1177a94, 680 spurious gone, zero new only-ours).
+  The 0x1113fac "wrong Thumb hint" lead is dead: the hint is
+  faithful (the reference's post-`aaa` `ahj` contains it; `ahl`
+  is not a command in 6.2.7). The sweep strands on the thumb-scan
+  hints, and the reference's own `aac` strands the same way on the
+  same hint map — proven by `aac*` (169,951 `af @` lines, none for
+  the four targets) and by staging.
+- Bare `aa` runs `cmd_aaa` with an empty input, so its post-`aa`
+  tail is skipped: `ref-aa.afl` (46,931) is the symbol-pass-only
+  list, not a full `aaa` list. Do not compare staging afl counts
+  against it (staging over-creates by ~12k only because it runs
+  the full tail).
+- Seeding the `arm_aa_hints` accum map from symbol hints was tried
+  and reverted: measured zero effect on libcocos (aa-hints total
+  still 128,281, Thumb still 0 — no `$t` symbols, no `blx #imm`
+  in `.text`: linear decode 285,513 `bl`, 0 `blx`). The reference
+  does consult the live map, but on a fixture with mapping
+  symbols it needs its own measurement before landing.
+- 0x112bb58 stays only-ref: the reference lists it as
+  `j.fcn.019e36a0`, a 1-block 4-byte jump alias; our pipeline does
+  not create jump-alias stubs.
+
+## Round 63 parity decisions (2026-12-06)
+- `docs/parity.md` summary fixed: arch 87 -> 88 (mips_gnu `[x]`
+  since round 62). Parity stays 343/558.
+- `x86.nz` wired (`Arch::X86Nz`, decode via x86 capstone like the
+  reference, `assemble_x86_nz` delegates to `assemble_x86_64`)
+  but NOT marked `[x]`: probe `docs/round63/x86_nz_probe.py`
+  128/262. The gaps are in the shared x86_64 encoder (no memory
+  operands, no shifts/rotates, 64-bit-only inc/dec/not/neg, no
+  accumulator immediates, no lea/imul/mul/div, no setcc/movzx/sx),
+  plus nzasm quirks (bare REX on `mov eax, ebx`, `66` prefix on
+  pushf/popf/cwd/cbw, BMI1/BMI2 VEX forms). Reference quirks found
+  by probing, documented in `docs/round63/parity.md`.

@@ -8,7 +8,7 @@ One line per item. `[x]` means implemented and covered by tests in this repo; `[
 
 - CLI tools: 8 / 19 done
 - Library modules: 14 / 25 done
-- Architectures: 87 / 90 done
+- Architectures: 88 / 90 done
 - Binary formats: 95 / 95 done (includes 9 demanglers and 11 writers/extractors)
 - IO backends: 14 / 53 done
 - Assembler plugins: 5 / 42 done

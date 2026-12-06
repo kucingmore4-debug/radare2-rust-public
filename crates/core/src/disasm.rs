@@ -120,6 +120,10 @@ fn arch_for(name: &str, bits: u32) -> Result<Arch> {
         ("any.vasm" | "any_vasm", _) => Arch::AnyVasm,
         ("x86.nasm" | "x86_nasm", 16 | 32) => Arch::X86,
         ("x86.nasm" | "x86_nasm", _) => Arch::X86Nasm,
+        // x86.nz has no decode callback; the reference falls back
+        // to the x86 capstone plugin at the configured bitness.
+        ("x86.nz" | "x86_nz", 16 | 32) => Arch::X86,
+        ("x86.nz" | "x86_nz", _) => Arch::X86Nz,
         // The null asm plugin has no disassemble callback, so the
         // reference falls back to the default x86 arch.
         ("null", 32) => Arch::X86,

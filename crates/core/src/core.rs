@@ -1283,6 +1283,27 @@ impl Core {
                 order.push((s.addr, s.thumb));
             }
         }
+        // Entries after the symbols, as in the reference's `cmd_aa`
+        // (round 63): the program entry, then main, then the
+        // `.init_array` / `.fini_array` / `.preinit_array` targets
+        // (`r_bin_get_entries`, `bin.entries`). Their walks write
+        // the hints the sweep needs: on armeabi libcocos the 657
+        // init targets with no symbol un-strand the sweep — staging4
+        // (reference, FUNC symbols + init/fini entries) creates
+        // 0x111f7d8, which the symbol-only seeds never reach, and
+        // the reference's `aa`-only afl lists 589 of the 644
+        // non-zero init/fini targets as functions. Mode follows the
+        // entry's low bit, as in `arm_hints`.
+        for e in &bin.entries {
+            let addr = e.vaddr & !1;
+            if addr == 0 {
+                continue;
+            }
+            let thumb = (e.paddr != u64::MAX && e.paddr & 1 != 0) || e.vaddr & 1 != 0;
+            if seeds.insert(addr, thumb).is_none() {
+                order.push((addr, thumb));
+            }
+        }
         let mut expanded: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut out: Vec<(u64, bool)> = Vec::new();
         // Accumulated hint map the walks consult (round 25): every
@@ -3759,5 +3780,55 @@ mod tests {
         );
         assert_eq!(sanitize_fn_name("9lives"), "_9lives");
         assert_eq!(sanitize_fn_name(""), "fcn");
+    }
+
+    #[test]
+    fn arm_aa_hints_and_symonly_sweep_match_reference() {
+        // Round 63: the linear sweep with symbol-only hints finds
+        // the calls the reference's `aac`-only run finds (0x117380c,
+        // 0x1177a94, 0x112bb58, 0x111f7d8 on armeabi libcocos), and
+        // the aa-hints walks seed from the `.init_array` /
+        // `.fini_array` entries too, as in the reference's `cmd_aa`
+        // (their walks un-strand the sweep: differential 3367 ->
+        // 2592, all on armeabi libcocos).
+        // On this fixture the aa-hints are all ARM: there are no
+        // `$t` mapping symbols, no Thumb FUNC symbols, and zero
+        // `blx #imm` in `.text` (linear decode: 285,513 `bl`, 0
+        // `blx`), so the reference's own Thumb hints here come
+        // from the thumb scan, not from `aa`.
+        let c = Core::open("../../tests/fixtures/armeabi-v7a/libcocos2dcpp.so", false).unwrap();
+        let bin = c.bin.as_ref().unwrap();
+        let sections: Vec<(u64, u64, u64)> = bin
+            .sections
+            .iter()
+            .filter(|s| s.exec && s.size > 0 && !s.name.starts_with(".plt"))
+            .map(|s| (s.offset, s.size, s.addr))
+            .collect();
+        let aa = c.arm_aa_hints(bin, &sections);
+        // 129,627 measured: 128,281 symbol-only plus 1,346 from
+        // the `.init_array` / `.fini_array` entry walks.
+        assert!(
+            (129_000..=130_500).contains(&aa.len()),
+            "aa-hints total: {}",
+            aa.len()
+        );
+        assert_eq!(
+            aa.iter().filter(|(_, t)| *t).count(),
+            0,
+            "aa-hints Thumb count"
+        );
+        let sym = Core::arm_hints(bin);
+        let mut found: Vec<u64> = Vec::new();
+        for (offset, size, addr) in &sections {
+            let Some(data) = c.section_bytes(*offset, *size) else {
+                continue;
+            };
+            for (t, _) in r2anal::arm_calls_mode_aware(&data, *addr, &sym, false) {
+                found.push(t);
+            }
+        }
+        for t in [0x117380cu64, 0x1177a94, 0x112bb58, 0x111f7d8] {
+            assert!(found.contains(&t), "sym-only sweep misses 0x{t:x}");
+        }
     }
 }

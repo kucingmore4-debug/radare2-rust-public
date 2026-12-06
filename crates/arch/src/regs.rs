@@ -638,7 +638,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
         // any.as/any.vasm have no regs callback.
         Arch::AnyAs | Arch::AnyVasm => &[],
         // x86.nasm has no regs callback; the x86 profile applies.
-        Arch::X86Nasm => &[
+        Arch::X86Nasm | Arch::X86Nz => &[
             "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11",
             "r12", "r13", "r14", "r15", "rip", "eflags",
         ],
@@ -692,7 +692,7 @@ pub fn registers(arch: Arch) -> &'static [&'static str] {
 pub fn program_counter(arch: Arch) -> &'static str {
     match arch {
         Arch::X86 => "eip",
-        Arch::X86_64 | Arch::X86Nasm => "rip",
+        Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz => "rip",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "pc",
         Arch::Riscv32 | Arch::Riscv64 => "pc",
         Arch::Mips | Arch::Mips64 | Arch::MipsGnu => "pc",
@@ -770,7 +770,7 @@ pub fn program_counter(arch: Arch) -> &'static str {
 
 pub fn stack_pointer(arch: Arch) -> &'static str {
     match arch {
-        Arch::X86 | Arch::X86_64 | Arch::X86Nasm => "rsp",
+        Arch::X86 | Arch::X86_64 | Arch::X86Nasm | Arch::X86Nz => "rsp",
         Arch::Arm | Arch::ArmThumb | Arch::Aarch64 => "sp",
         Arch::Riscv32 | Arch::Riscv64 => "sp",
         Arch::Mips | Arch::Mips64 | Arch::MipsGnu => "sp",

@@ -16,6 +16,7 @@ fn target_arch(arch: &str, bits: u32) -> Result<Arch> {
         ("any.as" | "any_as", _) => Ok(Arch::AnyAs),
         ("any.vasm" | "any_vasm", _) => Ok(Arch::AnyVasm),
         ("x86.nasm" | "x86_nasm", _) => Ok(Arch::X86Nasm),
+        ("x86.nz" | "x86_nz", _) => Ok(Arch::X86Nz),
         _ => Err(Error::Unsupported(format!(
             "assembler only supports x86/64, aarch64 and wasm, got {arch}/{bits}"
         ))),
